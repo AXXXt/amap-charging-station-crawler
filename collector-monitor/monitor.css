@@ -100,6 +100,37 @@ h2 { font-size: 16px; font-weight: 640; line-height: 1.3; }
 .tab-row { display: flex; gap: 16px; }
 .tab-row button { position: relative; min-height: 30px; padding: 0; border: 0; border-radius: 0; color: var(--muted); font-size: 13px; white-space: nowrap; }
 .tab-row button[aria-pressed="true"] { color: var(--ink); }
+.daily-ingestion { margin-bottom: var(--gap); }
+/* Two equal day columns plus their divider fill the existing full-width panel. */
+.daily-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border-top: 1px solid var(--border); }
+.daily-day { min-width: 0; padding: 12px 18px 0; }
+.daily-day + .daily-day { border-left: 1px solid var(--border); }
+.daily-heading { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.daily-heading h3 { margin: 0; font-size: 14px; font-weight: 600; }
+.daily-heading h3 span { margin-left: 5px; font-weight: 400; }
+.daily-heading h3 span, .daily-heading > span { color: var(--muted); font-size: 12px; }
+.daily-heading > span { white-space: nowrap; }
+.daily-total { display: flex; align-items: baseline; gap: 8px; margin-top: 5px; }
+.daily-total strong { font-size: 28px; font-weight: 600; line-height: 1.3; letter-spacing: -.03em; }
+.daily-total > span, .daily-coverage { color: var(--muted); font-size: 12px; }
+.daily-coverage { margin: 3px 0 9px; }
+.daily-table { table-layout: fixed; }
+.daily-table th, .daily-table td { padding: 7px 4px; }
+.daily-table th:first-child { width: 24%; padding-left: 0; }
+.daily-table th:last-child, .daily-table td:last-child { padding-right: 0; }
+.daily-table thead th { border-top: 0; }
+.daily-table tbody th { color: var(--ink); font-size: 13px; font-weight: 500; }
+.daily-ingestion > .panel-foot { margin: 0; }
+@media (max-width: 960px) {
+  .daily-grid { grid-template-columns: 1fr; }
+  .daily-day { padding-bottom: 5px; }
+  .daily-day + .daily-day { border-left: 0; border-top: 1px solid var(--border); }
+}
+@media (max-width: 620px) {
+  .daily-day { padding-inline: 12px; }
+  .daily-heading { flex-wrap: wrap; gap: 2px 8px; }
+  .daily-table th { white-space: normal; }
+}
 .speed-grid { display: grid; grid-template-columns: 1.18fr 1fr 1fr; border-top: 1px solid var(--border); }
 .metric { min-width: 0; padding: 13px 18px 15px; }
 .metric.primary { background: var(--accent-tint); border-bottom-left-radius: 7px; }

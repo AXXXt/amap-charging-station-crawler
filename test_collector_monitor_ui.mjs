@@ -60,9 +60,11 @@ function createHarness({ firstStop = 'success', platform = 'BAIDU', unclassified
     insertCell() { const cell = new Element('td'); this.append(cell); return cell; }
   }
   const root = new Element('body');
-  const ids = new Map([...html.matchAll(/\bid="([^"]+)"/g)].map(([, id]) => {
-    const node = new Element(id === 'device-table' ? 'table' : 'div'); root.append(node); return [id, node];
+  const ids = new Map([...html.matchAll(/<([a-z][\w-]*)\b[^>]*\bid="([^"]+)"/gi)].map(([, tag, id]) => {
+    const node = new Element(tag); root.append(node); return [id, node];
   }));
+  // The daily tables ship with static tbody elements in the real page.
+  for (const id of ['today-table', 'yesterday-table']) ids.get(id).createTBody();
   document = { hidden: false, activeElement: null, fonts: { ready: Promise.resolve() },
     getElementById: id => { assert.ok(ids.has(id), `Missing real page element ${id}`); return ids.get(id); },
     createElement: tag => new Element(tag), querySelectorAll: selector => root.querySelectorAll(selector) };

@@ -43,27 +43,35 @@ def demo_receipts(now):
                    "round_snapshots": 0}
                   for batch, scope, count in zip((10, 11), scopes, (1080, 138)) for number in range(count)]
     receipts = []
-    for index, member in enumerate(membership):
-        scope_index = scopes.index(member["scope_key"])
-        stamp = monitor.midnight(now) + rng.randrange(max(1, now - monitor.midnight(now)))
-        station_index = int(member["source_key"].split("-")[1])
-        # Two active series, with a small number of repeats and cross-platform receipts.
-        if station_index >= (265, 98)[scope_index]:
-            continue
+    today_start = monitor.midnight(now)
+
+    def record(member, scope_index, stamp, cross):
+        if stamp >= now:
+            return
         device_index = rng.randrange(2) if scope_index == 0 else 2
-        cross = (scope_index == 0 and index % 61 == 0) or (scope_index == 1 and station_index == 0)
         if cross:
             device_index = 2 if scope_index == 0 else 0
-        row = {"source_key": member["source_key"], "device_id": devices[device_index][0], "received_at": stamp,
-               "collector_scope": scopes[1 - scope_index if cross else scope_index],
-               "supplement_batch": member["batch_id"] if cross else None}
-        receipts.append(row)
-        if not cross:
+        receipts.append({"source_key": member["source_key"], "device_id": devices[device_index][0],
+                         "received_at": stamp, "collector_scope": scopes[1 - scope_index if cross else scope_index],
+                         "supplement_batch": member["batch_id"] if cross else None})
+        if not cross and stamp >= member["round_started_at"]:
             member["round_snapshots"] += 1
-        if station_index % 23 == 0:
-            receipts.append({**row, "received_at": now - rng.randint(25, 3800)})
-            if not cross:
-                member["round_snapshots"] += 1
+
+    for index, member in enumerate(membership):
+        scope_index = scopes.index(member["scope_key"])
+        station_index = int(member["source_key"].split("-")[1])
+        cross = (scope_index == 0 and index % 61 == 0) or (scope_index == 1 and station_index == 0)
+        # Yesterday is a full day; today's ongoing collection has fewer covered stations.
+        if station_index < (840, 119)[scope_index]:
+            stamp = today_start - monitor.DAY_SECONDS + rng.randrange(monitor.DAY_SECONDS)
+            record(member, scope_index, stamp, cross)
+            if station_index % 19 == 0:
+                record(member, scope_index, stamp, cross)
+        if station_index < (265, 98)[scope_index]:
+            stamp = today_start + rng.randrange(max(1, now - today_start))
+            record(member, scope_index, stamp, cross)
+            if station_index % 23 == 0:
+                record(member, scope_index, now - rng.randint(25, 3800), cross)
     return monitor.summarize_ingestion(now, membership, receipts, receipts, True), devices
 
 

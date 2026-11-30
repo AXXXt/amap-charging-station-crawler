@@ -16,6 +16,7 @@ from site_exploration_bridge import quote_identifier
 SCOPES = {"BAIDU_MIN240_499": "BAIDU", "AMAP_MIN240_647": "AMAP"}
 PLATFORMS = tuple(SCOPES.values())
 SHANGHAI = timezone(timedelta(hours=8))
+DAY_SECONDS = 24 * 60 * 60
 BIN_SECONDS = 300
 TREND_BINS = 24
 WINDOWS = (10, 30, 60)
@@ -76,7 +77,8 @@ def read_ingestion(connect, history_table):
                            THEN s.target_scope_key END"""
                 supplement_batch = "origin.batch_id"
             scope_args = tuple(SCOPES) if has_supplements else ()
-            earliest = min(midnight(cutoff), cutoff - BIN_SECONDS * TREND_BINS)
+            # Keep both Shanghai calendar days; window/trend metrics still use their own bounds.
+            earliest = min(midnight(cutoff) - DAY_SECONDS, cutoff - BIN_SECONDS * TREND_BINS)
             cursor.execute(f"""
                 SELECT h.source_key, h.device_id, h.received_at, {scope} AS collector_scope,
                        {supplement_batch} AS supplement_batch
@@ -135,6 +137,7 @@ def summarize_ingestion(cutoff, membership, receipts, latest, has_supplements):
     ownership = {key: platform for platform, keys in confirmed.items() for key in keys}
     unassigned = set.union(*members.values()) - ownership.keys()
     today_start = midnight(cutoff)
+    yesterday_start = today_start - DAY_SECONDS
     trend_start = cutoff - TREND_BINS * BIN_SECONDS
     trend = [{"endAt": trend_start + (i + 1) * BIN_SECONDS, "BAIDU": 0, "AMAP": 0} for i in range(TREND_BINS)]
     platform_rows = defaultdict(list)
@@ -143,7 +146,7 @@ def summarize_ingestion(cutoff, membership, receipts, latest, has_supplements):
     supplement_rows = defaultdict(list)
     for row in receipts:
         stamp = row["received_at"]
-        if stamp < min(today_start, trend_start) or stamp >= cutoff:
+        if stamp < min(yesterday_start, trend_start) or stamp >= cutoff:
             continue
         key = row["source_key"]
         owner = ownership.get(key, "UNASSIGNED" if key in unassigned else "OUTSIDE")
@@ -164,13 +167,18 @@ def summarize_ingestion(cutoff, membership, receipts, latest, has_supplements):
     def window_counts(rows):
         return {str(n): count([r for r in rows if r["received_at"] >= cutoff - 60 * n]) for n in WINDOWS}
 
+    def daily(rows, start, end):
+        return count([r for r in rows if start <= r["received_at"] < end])
+
     def today(rows):
-        return count([r for r in rows if r["received_at"] >= today_start])
+        return daily(rows, today_start, cutoff)
 
     def section(rows, stations):
-        daily = today(rows)
-        return {"windows": window_counts(rows), "today": {**daily, "stationsInScope": stations,
-                "outstanding": stations - daily["stations"]}}
+        stats = {"windows": window_counts(rows)}
+        for name, start, end in (("today", today_start, cutoff), ("yesterday", yesterday_start, today_start)):
+            totals = daily(rows, start, end)
+            stats[name] = {**totals, "stationsInScope": stations, "outstanding": stations - totals["stations"]}
+        return stats
 
     latest_device = {}
     latest_collector = {}
@@ -199,7 +207,7 @@ def summarize_ingestion(cutoff, membership, receipts, latest, has_supplements):
             "latestByPlatform": latest_by_device_platform.get(device, {}),
         }
     return {
-        "cutoff": cutoff, "dayStart": today_start,
+        "cutoff": cutoff, "dayStart": today_start, "yesterdayStart": yesterday_start,
         "batches": {p: sorted(batches[p]) for p in PLATFORMS},
         "platforms": {p: section(platform_rows[p], len(confirmed[p])) if ready[p] else None for p in PLATFORMS},
         "total": section(all_formal_rows, len(ownership)) if all_ready else None,

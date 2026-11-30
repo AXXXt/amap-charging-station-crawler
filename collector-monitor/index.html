@@ -37,6 +37,33 @@
     <div id="notice" class="notice" role="status" hidden></div>
     <div id="fleet" class="notice" role="status" hidden></div>
 
+    <section class="panel daily-ingestion" aria-labelledby="daily-title" aria-describedby="daily-note">
+      <div class="panel-head">
+        <div><h2 id="daily-title">每日入库</h2><p>北京时间自然日 · 当前正式名单 · 含跨端补采</p></div>
+      </div>
+      <div class="daily-grid">
+        <section class="daily-day" aria-labelledby="today-title">
+          <div class="daily-heading"><h3 id="today-title">今日 <span id="today-date">—</span></h3><span id="today-window">等待入库数据</span></div>
+          <div class="daily-total"><strong class="digits" id="today-snapshots">—</strong><span>条入库记录</span></div>
+          <p class="daily-coverage digits" id="today-coverage">等待核实正式名单和入库记录</p>
+          <table class="daily-table" id="today-table" aria-label="今日按任务归属统计入库">
+            <thead><tr><th scope="col">任务归属</th><th scope="col" class="number">入库条数</th><th scope="col" class="number">入库站点</th><th scope="col" class="number">未入库站点</th></tr></thead>
+            <tbody><tr><th scope="row">百度</th><td class="number digits">—</td><td class="number digits">—</td><td class="number digits">—</td></tr><tr><th scope="row">高德</th><td class="number digits">—</td><td class="number digits">—</td><td class="number digits">—</td></tr></tbody>
+          </table>
+        </section>
+        <section class="daily-day" aria-labelledby="yesterday-title">
+          <div class="daily-heading"><h3 id="yesterday-title">昨日 <span id="yesterday-date">—</span></h3><span id="yesterday-window">等待入库数据</span></div>
+          <div class="daily-total"><strong class="digits" id="yesterday-snapshots">—</strong><span>条入库记录</span></div>
+          <p class="daily-coverage digits" id="yesterday-coverage">等待核实正式名单和入库记录</p>
+          <table class="daily-table" id="yesterday-table" aria-label="昨日按任务归属统计入库">
+            <thead><tr><th scope="col">任务归属</th><th scope="col" class="number">入库条数</th><th scope="col" class="number">入库站点</th><th scope="col" class="number">未入库站点</th></tr></thead>
+            <tbody><tr><th scope="row">百度</th><td class="number digits">—</td><td class="number digits">—</td><td class="number digits">—</td></tr><tr><th scope="row">高德</th><td class="number digits">—</td><td class="number digits">—</td><td class="number digits">—</td></tr></tbody>
+          </table>
+        </section>
+      </div>
+      <p class="panel-foot" id="daily-note">同站多次采集累计入库条数，每天入库站点只计一次。百度、高德按站点任务归属统计，跨端补采计回所属站点；两日均按当前正式名单核对。</p>
+    </section>
+
     <section class="panel speeds" aria-labelledby="speed-title">
       <div class="panel-head">
         <div><h2 id="speed-title">真实入库速度</h2><p id="speed-window">近 30 分钟 · 实际采集端</p></div>

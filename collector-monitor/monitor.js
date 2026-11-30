@@ -220,6 +220,33 @@ function drawTrend(ingestion) {
   }
 }
 
+function renderDailyIngestion(ingestion) {
+  for (const day of ['today', 'yesterday']) {
+    const start = ingestion?.[day === 'today' ? 'dayStart' : 'yesterdayStart'];
+    const total = ingestion?.total?.[day];
+    setText(day + '-date', at(start, date));
+    setText(day + '-window', start != null
+      ? day === 'today' ? '00:00–' + at(ingestion.cutoff) : '00:00–24:00 · 全天'
+      : '等待入库数据');
+    setText(day + '-snapshots', digits(total?.snapshots));
+    setText(day + '-coverage', total
+      ? digits(total.stations) + ' / ' + digits(total.stationsInScope) + ' 站有新数据 · ' + digits(total.outstanding) + ' 站未入库'
+      : connected ? '该日入库统计暂不可用' : '登录后查看每日入库');
+    const body = $(day + '-table').tBodies[0];
+    body.replaceChildren();
+    for (const [platform, name] of Object.entries(platformNames)) {
+      const stats = ingestion?.platforms?.[platform]?.[day];
+      const row = body.insertRow();
+      const label = element('th', name);
+      label.scope = 'row';
+      row.append(label);
+      for (const field of ['snapshots', 'stations', 'outstanding']) {
+        row.append(element('td', digits(stats?.[field]), 'number digits'));
+      }
+    }
+  }
+}
+
 function renderCoverage(ingestion) {
   const section = $('coverage');
   section.replaceChildren();
@@ -545,6 +572,7 @@ function render() {
   }
   const roundTotal = ingestion?.roundCoverage?.total;
   setText('finding', roundTotal ? `当前轮次还有 ${digits(roundTotal.outstanding)} 个正式站点未入库。` : '百度与高德采集的入库、覆盖和恢复情况。');
+  renderDailyIngestion(ingestion);
   renderCoverage(ingestion);
   drawTrend(ingestion);
   renderDevices(snapshot?.deviceView, ingestion, operations);

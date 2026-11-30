@@ -1,5 +1,6 @@
 """Offline checks for the dashboard, using the real HTTP routes and a temporary device DB."""
 import os
+from datetime import datetime
 from pathlib import Path
 import tempfile
 import time
@@ -93,6 +94,8 @@ class CollectorIngestionTests(unittest.TestCase):
         zero = monitor.summarize_ingestion(cutoff, membership(), [], [historical], True)
         self.assertEqual(0, zero["speed"]["total"]["windows"]["30"]["snapshots"])
         self.assertEqual(3, zero["total"]["today"]["outstanding"])
+        self.assertEqual({"snapshots": 0, "stations": 0, "stationsInScope": 3, "outstanding": 3},
+                         zero["total"]["yesterday"])
         self.assertEqual(historical["received_at"], zero["speed"]["platforms"]["BAIDU"]["latestAt"])
         self.assertIsNone(zero["speed"]["platforms"]["AMAP"]["latestAt"])
         conflicting = [*membership(), dict(batch_id=12, scope_key=BAIDU, source_key="A1")]
@@ -101,6 +104,75 @@ class CollectorIngestionTests(unittest.TestCase):
         self.assertIsNone(ambiguous["speed"])
         self.assertEqual(1, ambiguous["overlapStations"])
         self.assertEqual(3, ambiguous["unassignedStations"])
+
+    def test_two_calendar_days_deduplicate_and_keep_cross_platform_ownership(self):
+        cutoff = int(datetime.fromisoformat("2026-11-30T18:00:00+08:00").timestamp())
+        today_start = monitor.midnight(cutoff)
+        yesterday_start = today_start - monitor.DAY_SECONDS
+        rows = [receipt("B2", BAIDU, yesterday_start - 1),
+                receipt("B1", BAIDU, yesterday_start),
+                receipt("B1", AMAP, yesterday_start + 120, supplement_batch=10),
+                receipt("A1", AMAP, today_start - 1),
+                receipt("B2", BAIDU, today_start),
+                receipt("B1", AMAP, cutoff - 2, supplement_batch=10),
+                receipt("B1", None, cutoff - 1),
+                receipt("B2", BAIDU, cutoff),
+                receipt("A1", AMAP, cutoff + 1),
+                receipt("outside", BAIDU, cutoff - 1)]
+        latest = [row for row in rows if row["received_at"] < cutoff]
+        stats = monitor.summarize_ingestion(cutoff, membership(), rows, latest, True)
+        self.assertEqual(today_start, stats["dayStart"])
+        self.assertEqual(yesterday_start, stats["yesterdayStart"])
+        self.assertEqual({"snapshots": 3, "stations": 2, "stationsInScope": 3, "outstanding": 1},
+                         stats["total"]["today"])
+        self.assertEqual({"snapshots": 3, "stations": 2, "stationsInScope": 3, "outstanding": 1},
+                         stats["total"]["yesterday"])
+        self.assertEqual(3, stats["platforms"]["BAIDU"]["today"]["snapshots"])
+        self.assertEqual(0, stats["platforms"]["AMAP"]["today"]["snapshots"])
+        self.assertEqual(2, stats["platforms"]["BAIDU"]["yesterday"]["snapshots"])
+        self.assertEqual(1, stats["platforms"]["AMAP"]["yesterday"]["stations"])
+        self.assertEqual(1, stats["speed"]["unclassified"]["today"]["snapshots"])
+        for day in ("today", "yesterday"):
+            for field, value in stats["total"][day].items():
+                self.assertEqual(value, sum(stats["platforms"][p][day][field] for p in monitor.PLATFORMS))
+        current_rows = [row for row in rows if row["received_at"] >= today_start]
+        current = monitor.summarize_ingestion(cutoff, membership(), current_rows, latest, True)
+        for field in ("speed", "trend"):
+            self.assertEqual(current[field], stats[field])
+        self.assertEqual(current["total"]["windows"], stats["total"]["windows"])
+
+    def test_midnight_moves_receipts_to_yesterday_and_new_round_does_not_reset_them(self):
+        cutoff = int(datetime.fromisoformat("2026-12-01T00:00:00+08:00").timestamp())
+        rows = [receipt("B1", AMAP, cutoff - monitor.DAY_SECONDS, supplement_batch=10),
+                receipt("A1", AMAP, cutoff - 1), receipt("B2", BAIDU, cutoff)]
+        members = [{**row, "round_id": row["batch_id"], "round_started_at": cutoff,
+                    "round_snapshots": 0} for row in membership()]
+        stats = monitor.summarize_ingestion(cutoff, members, rows, rows[:-1], True)
+        self.assertEqual(cutoff, stats["dayStart"])
+        self.assertEqual({"snapshots": 0, "stations": 0, "stationsInScope": 3, "outstanding": 3},
+                         stats["total"]["today"])
+        self.assertEqual({"snapshots": 2, "stations": 2, "stationsInScope": 3, "outstanding": 1},
+                         stats["total"]["yesterday"])
+        self.assertEqual(0, stats["roundCoverage"]["total"]["snapshots"])
+        self.assertEqual(1, stats["speed"]["total"]["windows"]["60"]["stations"])
+
+    def test_ingestion_query_reads_both_calendar_days_and_closes_read_only_transaction(self):
+        cutoff = int(datetime.fromisoformat("2026-11-30T18:00:00+08:00").timestamp())
+        connection = MagicMock()
+        cursor = connection.cursor.return_value.__enter__.return_value
+        cursor.fetchone.side_effect = [{"cutoff": cutoff}, {"has_supplements": 1}]
+        yesterday_row = receipt("B1", AMAP, monitor.midnight(cutoff) - monitor.DAY_SECONDS,
+                                supplement_batch=10)
+        cursor.fetchall.side_effect = [membership(), [yesterday_row], [yesterday_row]]
+        stats = monitor.read_ingestion(lambda: connection, "site_exploration_charging_station_dynamic_history")
+        query, args = cursor.execute.call_args_list[4].args
+        self.assertIn("h.received_at >= %s AND h.received_at < %s", query)
+        self.assertEqual((*monitor.SCOPES, monitor.midnight(cutoff) - monitor.DAY_SECONDS, cutoff), args)
+        self.assertEqual(1, stats["total"]["yesterday"]["snapshots"])
+        self.assertEqual(0, stats["total"]["today"]["snapshots"])
+        connection.rollback.assert_called_once()
+        connection.close.assert_called_once()
+        connection.commit.assert_not_called()
 
     def test_ingestion_cleanup_on_query_failure(self):
         connection = MagicMock()

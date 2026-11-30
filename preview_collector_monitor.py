@@ -7,7 +7,7 @@ from typing import Literal, Optional
 
 import pymysql
 import uvicorn
-from fastapi import FastAPI, Query, Response
+from fastapi import FastAPI, HTTPException, Query, Response
 from fastapi.responses import RedirectResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -39,7 +39,9 @@ def demo_receipts(now):
                ("demo-a2", "高德设备 02", "com.autonavi.minimap")]
     scopes = list(monitor.SCOPES)
     membership = [{"batch_id": batch, "scope_key": scope, "source_key": f"{batch}-{number}",
-                   "round_id": batch, "round_started_at": monitor.midnight(now) - (batch - 9) * 3600,
+                   "station_name": ("大象超充（物流园站）" if batch == 10 else "力氪汽车充电站（广源）") + f"·{number + 1:04d}",
+                   "city": "昆明市", "station_address": f"物流园示例道路 {number + 1} 号（演示）",
+                   "round_id": batch, "round_started_at": now - (3 * 3600 if batch == 10 else 3 * 86400),
                    "round_snapshots": 0}
                   for batch, scope, count in zip((10, 11), scopes, (1080, 138)) for number in range(count)]
     receipts = []
@@ -72,7 +74,20 @@ def demo_receipts(now):
             record(member, scope_index, stamp, cross)
             if station_index % 23 == 0:
                 record(member, scope_index, now - rng.randint(25, 3800), cross)
-    return monitor.summarize_ingestion(now, membership, receipts, receipts, True), devices
+    rounds = []
+    for batch, scope, number, elapsed, previous_elapsed in ((10, scopes[0], 36, 3 * 3600, 5 * 3600),
+                                                            (11, scopes[1], 18, 3 * 86400, 21 * 3600)):
+        for current in (True, False):
+            rounds.append({"batch_id": batch, "scope_key": scope, "round_id": batch if current else batch - 2,
+                           "round_no": number if current else number - 1, "status": "RUNNING" if current else "COMPLETED",
+                           "is_current": current, "started_at": now - elapsed - (0 if current else previous_elapsed),
+                           "finished_at": None if current else now - elapsed})
+    supplements = [{"batch_id": 10, "scope_key": scopes[0], "target_scope_key": scopes[1],
+                    "pending": 12, "running": 1, "failed_today": 9},
+                   {"batch_id": 11, "scope_key": scopes[1], "target_scope_key": scopes[0],
+                    "pending": 3, "running": 2, "failed_today": 4}]
+    return monitor.summarize_ingestion(now, membership, receipts, receipts, True,
+                                      rounds=rounds, supplement_tasks=supplements), devices
 
 
 def demo_operations(devices, now, **filters):
@@ -149,8 +164,24 @@ def snapshot(response: Response, demo: bool = False, outcome: Optional[str] = Qu
         operations = live_operations(**filters)
         device_view = monitor.read_device_view(ingestion, operations, api_server.MOBILE_DB_PATH)
         description = "本机只读预览 · 入库来自数据库，心跳来自本机登记"
-    return {"ingestion": ingestion, "operations": operations, "deviceView": device_view,
+    public_ingestion = {name: value for name, value in ingestion.items() if name != "outstandingToday"} if ingestion else None
+    return {"ingestion": public_ingestion, "operations": operations, "deviceView": device_view,
             "preview": description, "stopDisabled": True}
+
+
+@app.get("/api/v1/collector-monitor/outstanding-stations")
+def outstanding_stations(response: Response, demo: bool = False,
+                         platform: Optional[Literal["BAIDU", "AMAP"]] = Query(None),
+                         q: str = Query("", max_length=128), page: int = Query(1, ge=1, le=100000),
+                         page_size: int = Query(50, ge=1, le=100)):
+    response.headers["Cache-Control"] = "no-store"
+    ingestion = demo_receipts(int(time.time()))[0] if demo else live_ingestion()
+    if ingestion is None:
+        raise HTTPException(503, detail="MONITOR_STATION_LIST_UNAVAILABLE")
+    try:
+        return monitor.list_outstanding(ingestion, platform=platform, query=q, page=page, page_size=page_size)
+    except ValueError:
+        raise HTTPException(503, detail="MONITOR_STATION_LIST_UNAVAILABLE")
 
 
 if __name__ == "__main__":

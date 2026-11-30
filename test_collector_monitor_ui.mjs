@@ -30,6 +30,7 @@ function createHarness({ firstStop = 'success', platform = 'BAIDU', unclassified
     replaceChildren(...nodes) { for (const node of this.children) node.parentElement = null; this.children = []; this.append(...nodes); }
     remove() { if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(node => node !== this); this.parentElement = null; }
     setAttribute(name, value) { this.attributes[name] = String(value); }
+    removeAttribute(name) { delete this.attributes[name]; }
     addEventListener(name, listener) { if (!this.listeners.has(name)) this.listeners.set(name, []); this.listeners.get(name).push(listener); }
     async dispatch(name) {
       if (name === 'click' && this.disabled) throw new Error(`Clicked a disabled control: ${this.textContent}`);
@@ -63,8 +64,8 @@ function createHarness({ firstStop = 'success', platform = 'BAIDU', unclassified
   const ids = new Map([...html.matchAll(/<([a-z][\w-]*)\b[^>]*\bid="([^"]+)"/gi)].map(([, tag, id]) => {
     const node = new Element(tag); root.append(node); return [id, node];
   }));
-  // The daily tables ship with static tbody elements in the real page.
-  for (const id of ['today-table', 'yesterday-table']) ids.get(id).createTBody();
+  // The list table ships with a static tbody in the real page.
+  ids.get('outstanding-table').createTBody();
   document = { hidden: false, activeElement: null, fonts: { ready: Promise.resolve() },
     getElementById: id => { assert.ok(ids.has(id), `Missing real page element ${id}`); return ids.get(id); },
     createElement: tag => new Element(tag), querySelectorAll: selector => root.querySelectorAll(selector) };
@@ -108,7 +109,7 @@ function createHarness({ firstStop = 'success', platform = 'BAIDU', unclassified
     return response(200, { command });
   };
   const context = vm.createContext({ document, location: { search: '', origin: 'https://offline.invalid' },
-    window: { devicePixelRatio: 1 }, URL, URLSearchParams, Intl, Date, crypto: webcrypto, fetch,
+    window: { devicePixelRatio: 1, addEventListener() {}, scrollTo() {} }, URL, URLSearchParams, Intl, Date, crypto: webcrypto, fetch,
     AbortSignal: { timeout() { return {}; } }, Option: class extends Element { constructor(text, value) { super('option'); this.textContent = text; this.value = value; } },
     ResizeObserver: class { observe() {} }, setInterval() {}, console });
   vm.runInContext(source, context, { filename: scriptPath });

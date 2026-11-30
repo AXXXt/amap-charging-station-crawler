@@ -105,6 +105,7 @@ function apply(result) {
   connected = true;
   failure = false;
   render();
+  if (isOutstandingPage()) loadOutstanding();
 }
 
 async function refresh({ resetLogs = false, force = false } = {}) {
@@ -220,69 +221,171 @@ function drawTrend(ingestion) {
   }
 }
 
-function renderDailyIngestion(ingestion) {
-  for (const day of ['today', 'yesterday']) {
-    const start = ingestion?.[day === 'today' ? 'dayStart' : 'yesterdayStart'];
-    const total = ingestion?.total?.[day];
-    setText(day + '-date', at(start, date));
-    setText(day + '-window', start != null
-      ? day === 'today' ? '00:00–' + at(ingestion.cutoff) : '00:00–24:00 · 全天'
-      : '等待入库数据');
-    setText(day + '-snapshots', digits(total?.snapshots));
-    setText(day + '-coverage', total
-      ? digits(total.stations) + ' / ' + digits(total.stationsInScope) + ' 站有新数据 · ' + digits(total.outstanding) + ' 站未入库'
-      : connected ? '该日入库统计暂不可用' : '登录后查看每日入库');
-    const body = $(day + '-table').tBodies[0];
-    body.replaceChildren();
-    for (const [platform, name] of Object.entries(platformNames)) {
-      const stats = ingestion?.platforms?.[platform]?.[day];
-      const row = body.insertRow();
-      const label = element('th', name);
-      label.scope = 'row';
-      row.append(label);
-      for (const field of ['snapshots', 'stations', 'outstanding']) {
-        row.append(element('td', digits(stats?.[field]), 'number digits'));
-      }
+function duration(seconds) {
+  if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return '—';
+  const totalMinutes = Math.floor(seconds / 60);
+  if (totalMinutes < 1) return '不足 1 分钟';
+  const days = Math.floor(totalMinutes / 1440);
+  const hours = Math.floor(totalMinutes % 1440 / 60);
+  const mins = totalMinutes % 60;
+  return [days ? days + ' 天' : '', hours ? hours + ' 小时' : '', mins ? mins + ' 分钟' : ''].filter(Boolean).join(' ');
+}
+
+function renderOverview(ingestion) {
+  const today = ingestion?.total?.today;
+  setText('today-window', ingestion ? at(ingestion.dayStart, date) + ' · 00:00–' + at(ingestion.cutoff) : '北京时间 · 等待入库数据');
+  setText('today-stations', digits(today?.stations));
+  setText('scope-stations', digits(today?.stationsInScope));
+  setText('today-outstanding', digits(today?.outstanding));
+  setText('today-snapshots', digits(today?.snapshots));
+  setText('today-coverage', today ? '今日覆盖率 ' + (today.stationsInScope ? (100 * today.stations / today.stationsInScope).toFixed(1) : '0.0') + '%'
+    : connected ? '今日入库统计暂不可用' : '登录后查看今日入库');
+  $('day-progress').hidden = !today;
+  $('day-progress').max = Math.max(1, today?.stationsInScope ?? 0);
+  $('day-progress').value = today?.stations ?? 0;
+  $('outstanding-link').setAttribute('aria-disabled', String(!today));
+  $('outstanding-link').tabIndex = today ? 0 : -1;
+  const platformBox = $('platform-overview');
+  platformBox.replaceChildren();
+  for (const [platform, name] of Object.entries(platformNames)) {
+    const daily = ingestion?.platforms?.[platform]?.today;
+    const coverage = ingestion?.roundCoverage?.platforms?.[platform];
+    const times = ingestion?.rounds?.[platform];
+    const current = times?.current;
+    const previous = times?.lastCompleted;
+    const row = element('section', null, 'platform-line');
+    row.dataset.platform = platform;
+    const owner = element('div', null, 'platform-name');
+    owner.append(element('h3', name), element('span', digits(daily?.stationsInScope) + ' 个正式站点', 'quiet digits'));
+    const day = element('div', null, 'platform-day');
+    day.append(element('span', '今日入库', 'small-label'), element('strong', digits(daily?.stations) + ' 站', 'digits'));
+    const missing = element('a', '尚缺 ' + digits(daily?.outstanding) + ' 站 →', 'text-link digits');
+    missing.href = '#outstanding?platform=' + platform;
+    missing.setAttribute('aria-label', name + '今日未入库站点名单');
+    if (!daily) { missing.removeAttribute('href'); missing.setAttribute('aria-disabled', 'true'); }
+    day.append(missing);
+    const running = element('div', null, 'platform-round');
+    running.append(element('span', current ? '第 ' + digits(current.number) + ' 轮 · ' + (current.finishedAt ? '本轮已结束' : '本轮进行中') : '当前轮次', 'small-label'));
+    const elapsed = current?.elapsedSeconds ?? (coverage?.startedAt ? ingestion.cutoff - coverage.startedAt : null);
+    running.append(element('strong', (current?.finishedAt ? '本轮用时 ' : '已用时 ') + duration(elapsed), 'digits'));
+    running.append(element('span', coverage ? '主任务已入库 ' + digits(coverage.stations) + ' / ' + digits(coverage.stationsInScope) + ' 站' : '本轮入库统计暂不可用', 'cell-note digits'));
+    const startAt = current?.startedAt ?? coverage?.startedAt;
+    running.append(element('span', startAt ? at(startAt, roundTime) + ' 开始' : '开始时间待核实', 'cell-note digits'));
+    const completed = element('div', null, 'platform-previous');
+    completed.append(element('span', previous ? '上一轮 · 第 ' + digits(previous.number) + ' 轮' : '上一轮主任务', 'small-label'));
+    completed.append(element('strong', previous ? '用时 ' + duration(previous.elapsedSeconds) : times ? '暂无已结束轮次' : '耗时暂不可用', 'digits'));
+    if (previous) completed.append(element('span', at(previous.startedAt, roundTime) + '–' + at(previous.finishedAt, roundTime), 'cell-note digits'));
+    row.append(owner, day, running, completed);
+    platformBox.append(row);
+  }
+  const crossBox = $('cross-rows');
+  crossBox.replaceChildren();
+  for (const [platform, name] of Object.entries(platformNames)) {
+    const target = platform === 'BAIDU' ? '高德' : '百度';
+    const actual = ingestion?.supplement?.[platform]?.today;
+    const tasks = ingestion?.supplementTasks?.[platform];
+    const row = element('div', null, 'cross-row');
+    row.dataset.origin = platform;
+    const direction = element('div', null, 'cross-direction');
+    direction.append(element('strong', name + ' → ' + target), element('span', name + '任务交给' + target + '采集', 'cell-note'));
+    row.append(direction);
+    for (const [label, value, unit] of [['今日补采入库', actual?.stations, '站'], ['待领取', tasks?.pending, '单'], ['采集中', tasks?.running, '单'], ['今日失败', tasks?.failedToday, '单']]) {
+      const metric = element('div', null, 'cross-metric');
+      metric.append(element('span', label, 'small-label'), element('strong', digits(value) + ' ' + unit, 'digits'));
+      row.append(metric);
     }
+    crossBox.append(row);
+  }
+  const yesterday = ingestion?.total?.yesterday;
+  setText('yesterday-date', at(ingestion?.yesterdayStart, date));
+  setText('yesterday-summary', yesterday ? digits(yesterday.stations) + ' 站有新数据 · ' + digits(yesterday.outstanding) + ' 站未入库 · ' + digits(yesterday.snapshots) + ' 条记录' : '昨日统计暂不可用');
+  const breakdown = $('yesterday-breakdown');
+  breakdown.replaceChildren();
+  for (const [platform, name] of Object.entries(platformNames)) {
+    const stats = ingestion?.platforms?.[platform]?.yesterday;
+    breakdown.append(element('p', name + '：' + digits(stats?.stations) + ' / ' + digits(stats?.stationsInScope) + ' 站入库，' + digits(stats?.outstanding) + ' 站未入库，' + digits(stats?.snapshots) + ' 条记录', 'digits'));
   }
 }
 
-function renderCoverage(ingestion) {
-  const section = $('coverage');
-  section.replaceChildren();
-  const coverage = ingestion?.roundCoverage;
-  const batches = ingestion?.batches;
-  setText('batch-note', batches && Object.values(batches).every(ids => ids.length === 1) ? `正式批次 ${batches.BAIDU[0]} / ${batches.AMAP[0]}` : '');
-  const total = coverage?.total;
-  if (total) {
-    const row = element('div', null, 'coverage-figures');
-    const covered = element('div');
-    covered.append(element('strong', digits(total.stations), 'digits'), element('span', ` / ${digits(total.stationsInScope)} 站`));
-    const remaining = element('div');
-    remaining.append(element('strong', digits(total.outstanding), 'outstanding digits'), element('span', ' 站本轮未入库'));
-    row.append(covered, remaining);
-    section.append(row);
+const isOutstandingPage = () => (location.hash || '').startsWith('#outstanding');
+let outstandingSnapshot = null;
+let outstandingLoading = false;
+let outstandingError = '';
+let outstandingFetchNumber = 0;
+let outstandingParams = new URLSearchParams((location.hash || '').split('?')[1] || '');
+
+function renderOutstanding() {
+  const active = isOutstandingPage();
+  $('overview-view').hidden = active;
+  $('outstanding-view').hidden = !active;
+  setText('page-title', active ? '今日未入库站点' : '采集监控台');
+  if (!active) return;
+  const data = outstandingSnapshot;
+  const available = data && connected;
+  setText('finding', available ? at(data.dayStart, date) + ' 尚有 ' + digits(data.total) + ' 个正式站点没有新数据。' : '按今日实际入库记录核对正式站点名单。');
+  setText('outstanding-summary', available ? '合计 ' + digits(data.total) + ' 站 · 百度 ' + digits(data.platforms.BAIDU) + ' 站 · 高德 ' + digits(data.platforms.AMAP) + ' 站' : '站点名单暂不可用');
+  setText('outstanding-cutoff', available ? at(data.dayStart, date) + ' · 截止 ' + at(data.cutoff) : '');
+  setText('outstanding-status', !connected ? '登录后查看站点名单' : outstandingError || (outstandingLoading ? '正在更新名单…' : available ? '符合筛选 ' + digits(data.matched) + ' 站' : '等待入库数据'));
+  $('outstanding-table').setAttribute('aria-busy', String(outstandingLoading));
+  const body = $('outstanding-table').tBodies[0];
+  body.replaceChildren();
+  for (const [index, item] of (available ? data.items : []).entries()) {
+    const row = body.insertRow();
+    row.append(element('td', digits((data.page - 1) * data.pageSize + index + 1), 'number digits'));
+    const station = element('td', null, 'station-cell');
+    station.append(element('strong', item.name), element('span', [item.city, item.address].filter(Boolean).join(' · ') || '暂无地址', 'cell-note'));
+    row.append(station, element('td', platformNames[item.platform] || '待核实', 'station-owner'), element('td', item.latestAt ? at(item.latestAt, date) + ' ' + at(item.latestAt, minutes) : '未查到历史入库', 'station-latest digits'));
   }
-  for (const [platform, name] of Object.entries(platformNames)) {
-    const stats = coverage?.platforms?.[platform];
-    const row = element('div', null, 'coverage-row');
-    const progress = element('progress', null, platform.toLowerCase());
-    progress.setAttribute('aria-label', `${name}本轮覆盖`);
-    progress.max = Math.max(1, stats?.stationsInScope ?? 0);
-    progress.value = stats?.stations ?? 0;
-    if (!stats) progress.hidden = true;
-    const figures = element('div', null, 'figures digits');
-    figures.append(element('strong', digits(stats?.stations)), element('span', ` / ${digits(stats?.stationsInScope)}`));
-    if (stats) figures.title = `本轮 ${digits(stats.outstanding)} 站未入库，累计 ${digits(stats.snapshots)} 条主任务快照`;
-    row.append(element('span', name), progress, figures);
-    section.append(row);
+  if (!body.rows.length) {
+    const row = body.insertRow();
+    const cell = element('td', outstandingLoading ? '正在读取…' : outstandingError || (!connected ? '登录后查看站点名单' : available ? data.total === 0 ? '今日全部正式站点已有新数据' : '没有符合筛选条件的站点' : '等待入库数据'), 'table-empty');
+    cell.colSpan = 4;
+    row.append(cell);
   }
-  const percentage = total?.stationsInScope ? `${(100 * total.stations / total.stationsInScope).toFixed(1)}%` : '—';
-  section.append(element('p', total ? `覆盖率 ${percentage} · 本轮累计 ${digits(total.snapshots)} 条主任务快照` : '等待核实活动轮次和入库记录', 'coverage-sub'));
-  const starts = Object.entries(platformNames)
-    .map(([platform, name]) => `${name} ${at(coverage?.platforms[platform]?.startedAt, roundTime)}`);
-  setText('round-start', coverage && Object.values(coverage.platforms).some(Boolean)
-    ? `本轮开始（北京时间） · ${starts.join(' · ')}` : '等待轮次数据');
+  for (const suffix of ['', '-top']) {
+    setText('outstanding-page' + suffix, available ? '第 ' + digits(data.page) + ' / ' + digits(data.pages) + ' 页 · 每页 ' + data.pageSize + ' 站' : '');
+    $('outstanding-prev' + suffix).disabled = !available || outstandingLoading || data.page <= 1;
+    $('outstanding-next' + suffix).disabled = !available || outstandingLoading || data.page >= data.pages;
+  }
+}
+
+async function loadOutstanding() {
+  if (!connected || !isOutstandingPage() || outstandingLoading) return;
+  const number = ++outstandingFetchNumber;
+  outstandingLoading = true;
+  outstandingError = '';
+  renderOutstanding();
+  try {
+    const data = await request('/outstanding-stations?' + outstandingParams);
+    if (number !== outstandingFetchNumber || !connected || !isOutstandingPage()) return;
+    outstandingSnapshot = data;
+  } catch (error) {
+    if (number !== outstandingFetchNumber) return;
+    outstandingSnapshot = null;
+    outstandingError = '名单读取失败，请点击刷新重试。';
+    if (error.status === 401) { connected = false; key = ''; snapshot = null; showAuth(); render(); }
+  } finally {
+    if (number === outstandingFetchNumber) { outstandingLoading = false; renderOutstanding(); }
+  }
+}
+
+function navigateOutstanding(params) {
+  const next = '#outstanding' + (params.size ? '?' + params : '');
+  if (location.hash === next) { loadOutstanding(); return; }
+  location.hash = next;
+}
+
+function outstandingRouteChanged() {
+  outstandingFetchNumber++;
+  outstandingSnapshot = null;
+  outstandingLoading = false;
+  outstandingError = '';
+  outstandingParams = new URLSearchParams((location.hash || '').split('?')[1] || '');
+  $('outstanding-platform').value = outstandingParams.get('platform') || '';
+  $('outstanding-search').value = outstandingParams.get('q') || '';
+  render();
+  window.scrollTo(0, 0);
+  if (isOutstandingPage()) loadOutstanding();
 }
 
 function heartbeatSeconds(value) {
@@ -570,15 +673,15 @@ function render() {
         : `${digits(period.snapshots)} 条快照 · 涉及 ${digits(period.stations)} 站`
       : ingestion?.speed ? '该时段数据暂不可用' : ingestion ? '正式名单待核实' : '等待入库数据';
   }
-  const roundTotal = ingestion?.roundCoverage?.total;
-  setText('finding', roundTotal ? `当前轮次还有 ${digits(roundTotal.outstanding)} 个正式站点未入库。` : '百度与高德采集的入库、覆盖和恢复情况。');
-  renderDailyIngestion(ingestion);
-  renderCoverage(ingestion);
+  const today = ingestion?.total?.today;
+  setText('finding', today ? '今日 ' + digits(today.stations) + ' 个站点已有新数据，' + digits(today.outstanding) + ' 个站点尚未入库。' : '百度与高德采集的今日覆盖、轮次和跨端补采情况。');
+  renderOverview(ingestion);
+  renderOutstanding();
   drawTrend(ingestion);
   renderDevices(snapshot?.deviceView, ingestion, operations);
   if (!operations) olderEvents = [];
   renderRecovery(operations);
-  let note = '速度按执行采集的 App 统计，同站多次入库计入站次。本轮覆盖按正式名单和主任务入库统计。';
+  let note = '今日覆盖按站点去重，速度按执行采集的 App 统计；同站多次入库计入站次。';
   const cross = ingestion?.supplement;
   if (cross) note += ` 今日补采入库 · 百度 → 高德 ${digits(cross.BAIDU.today.stations)} 站 · 高德 → 百度 ${digits(cross.AMAP.today.stations)} 站。`;
   const unclassified = measure(ingestion?.speed?.unclassified, intervalMinutes);
@@ -590,6 +693,37 @@ function render() {
   if (ingestion?.unassignedStations) note += ` ${digits(ingestion.unassignedStations)} 个站点归属待核实，今日收到 ${digits(ingestion.unassigned.today.snapshots)} 条快照。`;
   if (ingestion && !ingestion.total) note += ' 未能核实两个平台均有唯一活动批次。';
   setText('data-note', note);
+}
+
+window.addEventListener('hashchange', outstandingRouteChanged);
+$('outstanding-link').addEventListener('click', event => { if (!snapshot?.ingestion?.total?.today) event.preventDefault(); });
+$('outstanding-filters').addEventListener('submit', event => {
+  event.preventDefault();
+  const params = new URLSearchParams();
+  if ($('outstanding-platform').value) params.set('platform', $('outstanding-platform').value);
+  if ($('outstanding-search').value.trim()) params.set('q', $('outstanding-search').value.trim());
+  navigateOutstanding(params);
+});
+$('outstanding-platform').addEventListener('change', () => {
+  const params = new URLSearchParams(outstandingParams);
+  params.delete('page');
+  if ($('outstanding-platform').value) params.set('platform', $('outstanding-platform').value); else params.delete('platform');
+  navigateOutstanding(params);
+});
+$('outstanding-clear').addEventListener('click', () => {
+  $('outstanding-search').value = '';
+  $('outstanding-platform').value = '';
+  navigateOutstanding(new URLSearchParams());
+});
+for (const suffix of ['', '-top']) {
+  for (const [id, change] of [['outstanding-prev', -1], ['outstanding-next', 1]]) {
+    $(id + suffix).addEventListener('click', () => {
+      if (!outstandingSnapshot) return;
+      const params = new URLSearchParams(outstandingParams);
+      params.set('page', outstandingSnapshot.page + change);
+      navigateOutstanding(params);
+    });
+  }
 }
 
 $('auth-form').addEventListener('submit', async event => {
@@ -618,6 +752,9 @@ $('operator').addEventListener('click', () => {
   snapshot = null;
   olderEvents = [];
   connected = false;
+  outstandingFetchNumber++;
+  outstandingSnapshot = null;
+  outstandingLoading = false;
   failure = false;
   interactionNotice = '';
   stopRequestId = null;
@@ -712,6 +849,8 @@ chart.addEventListener('keydown', event => {
 });
 new ResizeObserver(() => drawTrend(snapshot?.ingestion)).observe(chart.parentElement);
 document.fonts.ready.then(() => drawTrend(snapshot?.ingestion));
+$('outstanding-platform').value = outstandingParams.get('platform') || '';
+$('outstanding-search').value = outstandingParams.get('q') || '';
 render();
 if (previewMode) request('').then(apply).catch(() => {
   failure = true;

@@ -39,7 +39,8 @@ def read_ingestion(connect, history_table):
             # Count receipts from each current round's formal task IDs, including
             # receipts before midnight. Supplement IDs are in a separate table.
             cursor.execute(f"""
-                SELECT b.id AS batch_id, b.scope_key, s.source_key, r.id AS round_id,
+                SELECT b.id AS batch_id, b.scope_key, s.source_key, s.station_name,
+                       s.city, s.station_address, s.sequence_no, r.id AS round_id,
                        TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', r.started_at) AS round_started_at,
                        COUNT(h.id) AS round_snapshots
                   FROM station_monitor_batch b
@@ -49,7 +50,8 @@ def read_ingestion(connect, history_table):
                   LEFT JOIN {table} h ON h.task_id = t.local_task_id AND h.source_key = t.source_key
                                       AND h.received_at > 0 AND h.received_at < %s
                  WHERE b.status = 'ACTIVE' AND b.scope_key IN (%s, %s)
-                 GROUP BY b.id, b.scope_key, s.source_key, r.id, r.started_at
+                 GROUP BY b.id, b.scope_key, s.source_key, s.station_name,
+                          s.city, s.station_address, s.sequence_no, r.id, r.started_at
             """, (cutoff, *SCOPES))
             membership = cursor.fetchall()
             cursor.execute("""
@@ -93,7 +95,44 @@ def read_ingestion(connect, history_table):
                  GROUP BY h.source_key, h.device_id, collector_scope
             """, (*scope_args, cutoff))
             latest = cursor.fetchall()
-        return summarize_ingestion(cutoff, membership, receipts, latest, has_supplements)
+            # Main rounds advance independently; the previous round can still have
+            # supplements in flight. These UTC DATETIME fields are not session time.
+            cursor.execute("""
+                SELECT b.id AS batch_id, b.scope_key, r.id AS round_id, r.round_no, r.status,
+                       r.round_no = b.current_round AS is_current,
+                       TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', r.started_at) AS started_at,
+                       TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', r.finished_at) AS finished_at
+                  FROM station_monitor_batch b
+                  JOIN station_monitor_round r ON r.batch_id = b.id
+                   AND (r.round_no = b.current_round OR r.id = (
+                       SELECT previous.id FROM station_monitor_round previous
+                        WHERE previous.batch_id = b.id AND previous.round_no < b.current_round
+                          AND previous.status = 'COMPLETED' AND previous.finished_at IS NOT NULL
+                        ORDER BY previous.round_no DESC LIMIT 1
+                   ))
+                 WHERE b.status = 'ACTIVE' AND b.scope_key IN (%s, %s)
+            """, tuple(SCOPES))
+            rounds = cursor.fetchall()
+            supplement_tasks = None
+            if has_supplements:
+                cursor.execute("""
+                    SELECT b.id AS batch_id, b.scope_key, s.target_scope_key,
+                           SUM(s.status = 0) AS pending,
+                           SUM(s.status IN (1, 2)) AS running,
+                           SUM(s.status = 4 AND s.finished_at >= %s AND s.finished_at < %s) AS failed_today
+                      FROM station_monitor_batch b
+                      JOIN station_monitor_supplement_task s ON s.origin_batch_id = b.id
+                      JOIN station_monitor_task origin ON origin.local_task_id = s.origin_task_id
+                           AND origin.batch_id = b.id AND origin.round_id = s.origin_round_id
+                     WHERE b.status = 'ACTIVE' AND b.scope_key IN (%s, %s)
+                       AND s.target_scope_key IN (%s, %s) AND s.target_scope_key <> b.scope_key
+                       AND s.created_at < %s
+                       AND (s.status IN (0, 1, 2) OR (s.finished_at >= %s AND s.finished_at < %s))
+                     GROUP BY b.id, b.scope_key, s.target_scope_key
+                """, (midnight(cutoff), cutoff, *SCOPES, *SCOPES, cutoff, midnight(cutoff), cutoff))
+                supplement_tasks = cursor.fetchall()
+        return summarize_ingestion(cutoff, membership, receipts, latest, has_supplements,
+                                   rounds=rounds, supplement_tasks=supplement_tasks)
     finally:
         try:
             conn.rollback()
@@ -123,7 +162,40 @@ def summarize_round_coverage(membership, confirmed, ready):
     return {"platforms": platforms, "total": total}
 
 
-def summarize_ingestion(cutoff, membership, receipts, latest, has_supplements):
+def summarize_round_times(cutoff, rounds, batches, ready):
+    result = {p: {"current": None, "lastCompleted": None} if ready[p] and rounds is not None else None
+              for p in PLATFORMS}
+    for row in rounds or []:
+        platform = SCOPES.get(row["scope_key"])
+        if not platform or result[platform] is None or row["batch_id"] not in batches[platform]:
+            continue
+        start, finish = row.get("started_at"), row.get("finished_at")
+        end = finish if finish is not None else cutoff
+        elapsed = end - start if start is not None and start <= end <= cutoff else None
+        record = {"id": row["round_id"], "number": row["round_no"], "status": row["status"],
+                  "startedAt": start, "finishedAt": finish, "elapsedSeconds": elapsed}
+        if row["is_current"]:
+            result[platform]["current"] = record
+        elif row["status"] == "COMPLETED" and finish is not None and finish <= cutoff:
+            result[platform]["lastCompleted"] = record
+    return result
+
+
+def summarize_supplement_tasks(rows, batches, ready):
+    if rows is None or not all(ready.values()):
+        return None
+    result = {p: {"pending": 0, "running": 0, "failedToday": 0} for p in PLATFORMS}
+    for row in rows:
+        owner = SCOPES.get(row["scope_key"])
+        target = SCOPES.get(row["target_scope_key"])
+        if owner and target and target != owner and row["batch_id"] in batches[owner]:
+            for output, field in (("pending", "pending"), ("running", "running"), ("failedToday", "failed_today")):
+                result[owner][output] += int(row[field] or 0)
+    return result
+
+
+def summarize_ingestion(cutoff, membership, receipts, latest, has_supplements, *,
+                        rounds=None, supplement_tasks=None):
     batches = {platform: set() for platform in PLATFORMS}
     members = {platform: set() for platform in PLATFORMS}
     for row in membership:
@@ -180,12 +252,15 @@ def summarize_ingestion(cutoff, membership, receipts, latest, has_supplements):
             stats[name] = {**totals, "stationsInScope": stations, "outstanding": stations - totals["stations"]}
         return stats
 
+    latest_station = {}
     latest_device = {}
     latest_collector = {}
     latest_by_device_platform = defaultdict(dict)
     for row in latest:
         if row["source_key"] in ownership:
             stamp = row["received_at"]
+            source = row["source_key"]
+            latest_station[source] = max(stamp, latest_station.get(source, 0))
             device = row["device_id"] or ""
             latest_device[device] = max(stamp, latest_device.get(device, 0))
             collector = SCOPES.get(row["collector_scope"])
@@ -196,6 +271,21 @@ def summarize_ingestion(cutoff, membership, receipts, latest, has_supplements):
                 latest_collector[collector] = max(stamp, latest_collector.get(collector, 0))
     all_formal_rows = [r for platform in PLATFORMS for r in platform_rows[platform]]
     all_ready = all(ready.values())
+    # Retain the name snapshot in the cache. The overview omits this list and the
+    # authenticated paginated endpoint reads it without a second database scan.
+    covered_today = {r["source_key"] for r in all_formal_rows if today_start <= r["received_at"] < cutoff}
+    outstanding_today = None
+    if all_ready:
+        outstanding_today = []
+        for row in membership:
+            source = row["source_key"]
+            if source not in ownership or source in covered_today:
+                continue
+            outstanding_today.append({"sourceKey": source, "name": row.get("station_name") or "未登记站名",
+                                      "platform": ownership[source], "city": row.get("city") or "",
+                                      "address": row.get("station_address") or "",
+                                      "latestAt": latest_station.get(source)})
+        outstanding_today.sort(key=lambda row: (PLATFORMS.index(row["platform"]), row["name"], row["sourceKey"]))
     devices = {}
     for device in (by_device.keys() | latest_device.keys()):
         rows = by_device[device]
@@ -212,6 +302,9 @@ def summarize_ingestion(cutoff, membership, receipts, latest, has_supplements):
         "platforms": {p: section(platform_rows[p], len(confirmed[p])) if ready[p] else None for p in PLATFORMS},
         "total": section(all_formal_rows, len(ownership)) if all_ready else None,
         "roundCoverage": summarize_round_coverage(membership, confirmed, ready),
+        "rounds": summarize_round_times(cutoff, rounds, batches, ready),
+        "supplementTasks": summarize_supplement_tasks(supplement_tasks, batches, ready),
+        "outstandingToday": outstanding_today,
         "speed": {
             "platforms": {p: {"windows": window_counts(collector_rows[p]), "latestAt": latest_collector.get(p)}
                           for p in PLATFORMS},
@@ -226,6 +319,21 @@ def summarize_ingestion(cutoff, membership, receipts, latest, has_supplements):
         "supplement": {p: {"windows": window_counts(supplement_rows[p]), "today": today(supplement_rows[p])}
                        for p in PLATFORMS} if all_ready and has_supplements else None,
     }
+
+
+def list_outstanding(ingestion, *, platform=None, query="", page=1, page_size=50):
+    rows = ingestion.get("outstandingToday")
+    if rows is None or ingestion.get("total") is None:
+        raise ValueError("MONITOR_STATION_LIST_UNAVAILABLE")
+    term = query.strip().casefold()
+    filtered = [row for row in rows if (not platform or row["platform"] == platform)
+                and (not term or term in " ".join((row["name"], row["city"], row["address"])).casefold())]
+    pages = max(1, (len(filtered) + page_size - 1) // page_size)
+    page = max(1, min(page, pages))
+    return {"cutoff": ingestion["cutoff"], "dayStart": ingestion["dayStart"], "total": len(rows),
+            "platforms": {p: ingestion["platforms"][p]["today"]["outstanding"] for p in PLATFORMS},
+            "matched": len(filtered), "page": page, "pageSize": page_size, "pages": pages,
+            "items": filtered[(page - 1) * page_size:page * page_size]}
 
 
 class MonitorPhone(BaseModel):

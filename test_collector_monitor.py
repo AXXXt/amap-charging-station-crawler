@@ -163,7 +163,7 @@ class CollectorIngestionTests(unittest.TestCase):
         cursor.fetchone.side_effect = [{"cutoff": cutoff}, {"has_supplements": 1}]
         yesterday_row = receipt("B1", AMAP, monitor.midnight(cutoff) - monitor.DAY_SECONDS,
                                 supplement_batch=10)
-        cursor.fetchall.side_effect = [membership(), [yesterday_row], [yesterday_row]]
+        cursor.fetchall.side_effect = [membership(), [yesterday_row], [yesterday_row], [], []]
         stats = monitor.read_ingestion(lambda: connection, "site_exploration_charging_station_dynamic_history")
         query, args = cursor.execute.call_args_list[4].args
         self.assertIn("h.received_at >= %s AND h.received_at < %s", query)

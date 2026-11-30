@@ -2167,7 +2167,8 @@ _monitor_cache_until = 0.0
 def _monitor_ingestion():
     global _monitor_ingestion_cache, _monitor_cache_until
     with _monitor_ingestion_lock:
-        if time.monotonic() >= _monitor_cache_until:
+        if (time.monotonic() >= _monitor_cache_until or _monitor_ingestion_cache is None
+                or _monitor_ingestion_cache.get("dayStart") != collector_monitor.midnight(time.time())):
             if not _mysql_configured():
                 raise RuntimeError("MONITOR_MYSQL_NOT_CONFIGURED")
             _monitor_ingestion_cache = collector_monitor.read_ingestion(
@@ -2216,7 +2217,7 @@ def collector_monitor_overview(
     response.headers["Cache-Control"] = "no-store"
     ingestion, operations = None, None
     try:
-        ingestion = _monitor_ingestion()
+        ingestion = {name: value for name, value in _monitor_ingestion().items() if name != "outstandingToday"}
     except (pymysql.MySQLError, RuntimeError):
         pass
     try:
@@ -2227,6 +2228,24 @@ def collector_monitor_overview(
         pass
     return {"ingestion": ingestion, "operations": operations,
             "deviceView": collector_monitor.read_device_view(ingestion, operations, MOBILE_DB_PATH)}
+
+
+@app.get("/api/v1/collector-monitor/outstanding-stations")
+def collector_monitor_outstanding_stations(
+    response: Response,
+    x_collector_monitor_key: Optional[str] = Header(None),
+    platform: Optional[Literal["BAIDU", "AMAP"]] = Query(None),
+    q: str = Query("", max_length=128),
+    page: int = Query(1, ge=1, le=100000),
+    page_size: int = Query(50, ge=1, le=100),
+):
+    _require_collector_monitor_key(x_collector_monitor_key)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return collector_monitor.list_outstanding(_monitor_ingestion(), platform=platform, query=q,
+                                                 page=page, page_size=page_size)
+    except (pymysql.MySQLError, RuntimeError, ValueError):
+        raise HTTPException(503, detail="MONITOR_STATION_LIST_UNAVAILABLE")
 
 
 @app.post("/api/v1/collector-monitor/stop-all")

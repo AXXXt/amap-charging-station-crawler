@@ -23,7 +23,7 @@
   <main class="frame workspace" id="overview">
     <div class="title-row">
       <div>
-        <h1>采集监控台</h1>
+        <h1 id="page-title">采集监控台</h1>
         <p id="finding">百度与高德采集的入库、覆盖和恢复情况。</p>
       </div>
       <div class="sync-tools">
@@ -37,31 +37,41 @@
     <div id="notice" class="notice" role="status" hidden></div>
     <div id="fleet" class="notice" role="status" hidden></div>
 
-    <section class="panel daily-ingestion" aria-labelledby="daily-title" aria-describedby="daily-note">
+    <div id="overview-view">
+    <section class="panel collection-overview" aria-labelledby="collection-title" aria-describedby="collection-note">
       <div class="panel-head">
-        <div><h2 id="daily-title">每日入库</h2><p>北京时间自然日 · 当前正式名单 · 含跨端补采</p></div>
+        <div><h2 id="collection-title">采集总览</h2><p>当前正式名单 · 百度、高德及跨端补采统一去重</p></div>
+        <span class="quiet digits" id="today-window">等待入库数据</span>
       </div>
-      <div class="daily-grid">
-        <section class="daily-day" aria-labelledby="today-title">
-          <div class="daily-heading"><h3 id="today-title">今日 <span id="today-date">—</span></h3><span id="today-window">等待入库数据</span></div>
-          <div class="daily-total"><strong class="digits" id="today-snapshots">—</strong><span>条入库记录</span></div>
-          <p class="daily-coverage digits" id="today-coverage">等待核实正式名单和入库记录</p>
-          <table class="daily-table" id="today-table" aria-label="今日按任务归属统计入库">
-            <thead><tr><th scope="col">任务归属</th><th scope="col" class="number">入库条数</th><th scope="col" class="number">入库站点</th><th scope="col" class="number">未入库站点</th></tr></thead>
-            <tbody><tr><th scope="row">百度</th><td class="number digits">—</td><td class="number digits">—</td><td class="number digits">—</td></tr><tr><th scope="row">高德</th><td class="number digits">—</td><td class="number digits">—</td><td class="number digits">—</td></tr></tbody>
-          </table>
-        </section>
-        <section class="daily-day" aria-labelledby="yesterday-title">
-          <div class="daily-heading"><h3 id="yesterday-title">昨日 <span id="yesterday-date">—</span></h3><span id="yesterday-window">等待入库数据</span></div>
-          <div class="daily-total"><strong class="digits" id="yesterday-snapshots">—</strong><span>条入库记录</span></div>
-          <p class="daily-coverage digits" id="yesterday-coverage">等待核实正式名单和入库记录</p>
-          <table class="daily-table" id="yesterday-table" aria-label="昨日按任务归属统计入库">
-            <thead><tr><th scope="col">任务归属</th><th scope="col" class="number">入库条数</th><th scope="col" class="number">入库站点</th><th scope="col" class="number">未入库站点</th></tr></thead>
-            <tbody><tr><th scope="row">百度</th><td class="number digits">—</td><td class="number digits">—</td><td class="number digits">—</td></tr><tr><th scope="row">高德</th><td class="number digits">—</td><td class="number digits">—</td><td class="number digits">—</td></tr></tbody>
-          </table>
-        </section>
+      <div class="day-summary">
+        <div class="day-covered">
+          <h3>今日已有新数据</h3>
+          <div class="day-value"><strong class="digits" id="today-stations">—</strong><span> / <span class="digits" id="scope-stations">—</span> 站</span></div>
+          <progress id="day-progress" aria-label="今日站点入库覆盖率" max="1" value="0" hidden></progress>
+          <p id="today-coverage">登录后查看今日入库</p>
+        </div>
+        <a class="day-missing" id="outstanding-link" href="#outstanding" aria-label="查看今日未入库站点名单">
+          <h3>今日尚无新数据</h3>
+          <div class="day-value"><strong class="digits" id="today-outstanding">—</strong><span>站</span></div>
+          <span class="text-link">查看站点名单 <span aria-hidden="true">→</span></span>
+        </a>
+        <div class="day-records">
+          <h3>今日累计入库记录</h3>
+          <div class="day-value"><strong class="digits" id="today-snapshots">—</strong><span>条</span></div>
+          <p>同一站重复入库，站点数只计一次</p>
+        </div>
       </div>
-      <p class="panel-foot" id="daily-note">同站多次采集累计入库条数，每天入库站点只计一次。百度、高德按站点任务归属统计，跨端补采计回所属站点；两日均按当前正式名单核对。</p>
+      <div class="platform-overview" id="platform-overview" aria-label="各平台今日覆盖与轮次耗时"></div>
+      <div class="supplement-overview">
+        <div class="overview-subhead"><h3>跨端补采</h3><p>补采入库已计入上方今日站点数</p></div>
+        <div class="cross-rows" id="cross-rows"></div>
+        <p class="section-note">待领取、采集中包含上一轮的未结束补采；失败按今日结束的任务计数。</p>
+      </div>
+      <details class="yesterday-details" id="yesterday-details">
+        <summary><span>昨日入库 <span class="digits" id="yesterday-date">—</span></span><span class="digits" id="yesterday-summary">等待入库数据</span><span class="detail-action">查看明细</span></summary>
+        <div id="yesterday-breakdown" class="yesterday-breakdown"></div>
+      </details>
+      <p class="panel-foot" id="collection-note">按北京时间自然日统计，开新轮不清零。轮次按主任务计算，结束不代表全部站点入库；耗时包含休息和暂停。两日均按当前正式名单核对。</p>
     </section>
 
     <section class="panel speeds" aria-labelledby="speed-title">
@@ -126,14 +136,7 @@
           </div>
         </div>
       </section>
-      <section class="panel coverage-panel" aria-labelledby="coverage-title">
-        <div class="panel-head">
-          <div><h2 id="coverage-title">本轮站点覆盖</h2><p>按主任务实际入库站点去重</p></div>
-          <span class="quiet" id="batch-note"></span>
-        </div>
-        <div class="coverage-body" id="coverage"></div>
-        <div class="panel-foot" id="round-start">等待轮次数据</div>
-      </section>
+
     </div>
 
     <div class="recovery-row">
@@ -160,6 +163,38 @@
         <div class="panel-foot" id="more-wrap" hidden><button type="button" id="load-more">查看更早日志</button></div>
       </section>
     </div>
+    </div>
+    <section id="outstanding-view" hidden aria-label="今日未入库站点列表">
+      <a class="back-link text-link" href="#overview">← 返回采集总览</a>
+      <div class="panel outstanding-panel">
+        <div class="panel-head">
+          <div><h2>今日未入库名单</h2><p id="outstanding-summary">登录后查看站点名单</p></div>
+          <span class="quiet digits" id="outstanding-cutoff"></span>
+        </div>
+        <form id="outstanding-filters" class="list-filters" role="search">
+          <label for="outstanding-platform">任务归属
+            <select id="outstanding-platform"><option value="">全部平台</option><option value="BAIDU">百度</option><option value="AMAP">高德</option></select>
+          </label>
+          <label for="outstanding-search" class="search-label"><span class="sr-only">搜索站名、城市或地址</span>
+            <input id="outstanding-search" type="search" placeholder="搜索站名、城市或地址" maxlength="128" autocomplete="off">
+          </label>
+          <button type="submit">搜索</button>
+          <button type="button" id="outstanding-clear">清空筛选</button>
+        </form>
+        <div class="list-toolbar">
+          <p class="list-status" id="outstanding-status" role="status">等待入库数据</p>
+          <div class="list-pagination list-pagination-top"><span class="quiet digits" id="outstanding-page-top"></span><div><button id="outstanding-prev-top" type="button" disabled>上一页</button><button id="outstanding-next-top" type="button" disabled>下一页</button></div></div>
+        </div>
+        <div class="table-scroll outstanding-scroll">
+          <table id="outstanding-table" class="outstanding-table" aria-label="今日尚无新数据的正式站点">
+            <thead><tr><th scope="col" class="number">序号</th><th scope="col">站点名称 / 地址</th><th scope="col">任务归属</th><th scope="col">最近一次入库</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div class="list-pagination"><span class="quiet digits" id="outstanding-page"></span><div><button id="outstanding-prev" type="button" disabled>上一页</button><button id="outstanding-next" type="button" disabled>下一页</button></div></div>
+        <p class="panel-foot">按数据截止时刻核对今日尚无新数据的正式站点，主任务与跨端补采均已计入。名单随新入库自动更新；最近一次入库可能早于今日。</p>
+      </div>
+    </section>
     <footer id="data-note">入库速度按快照折算，同站重复入库计入站次。</footer>
   </main>
 

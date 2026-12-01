@@ -206,6 +206,114 @@ class CrossPlatformTests(unittest.TestCase):
             self.assertNotEqual(f'task-{batch}', payload['id'])
             scheduler.complete({}, payload['id'], 'target-device', payload['leaseToken'], {'skipReason': 'NO_MATCH'})
 
+    def test_baidu_incomplete_upload_transfers_after_first_attempt(self):
+        self.snapshot(task='task-10', source='source-10', total=0, idle=0, busy=0)
+        self.complete(batch=10, summary={'stations': 1})
+        task = self.task(10)
+        self.assertEqual('COMPLETED', task['status'])
+        self.assertEqual(1, task['attempt'])
+        summary = json.loads(task['result_summary'])
+        self.assertFalse(summary['effectiveResult'])
+        self.assertEqual('NO_VALID_RESULT', summary['samePlatformRetrySkipped'])
+        self.assertEqual(1, summary['stations'])
+        self.assertEqual('AMAP_MIN240_647', self.supplement()['target_scope_key'])
+        self.assertEqual('NO_VALID_RESULT', self.supplement()['reason'])
+        self.assertEqual(1, len(self.sql('SELECT * FROM site_exploration_charging_station_dynamic_history')))
+        self.assertEqual(2, self.sql('SELECT current_round FROM station_monitor_batch WHERE id=10')[0]['current_round'])
+        self.claim_extra(batch=10)
+
+    def test_baidu_empty_completion_transfers_without_retry(self):
+        self.complete(batch=10, summary={'skipped': True})
+        self.assertEqual('COMPLETED', self.task(10)['status'])
+        self.assertEqual(1, self.task(10)['attempt'])
+        self.assertEqual('NO_VALID_RESULT', self.supplement()['reason'])
+        self.assertFalse(self.sql('SELECT * FROM site_exploration_charging_station_dynamic_history'))
+
+    def test_baidu_valid_upload_finishes_without_transfer(self):
+        self.snapshot(task='task-10', source='source-10')
+        self.complete(batch=10)
+        self.assertEqual('COMPLETED', self.task(10)['status'])
+        self.assertFalse(self.sql('SELECT * FROM station_monitor_supplement_task'))
+
+    def test_baidu_page_failure_still_gets_one_original_retry(self):
+        scheduler.fail({}, 'task-10', 'source-device', 'lease',
+                       'COLLECTION_FAILED', 'search page did not open', True)
+        self.assertEqual('PENDING', self.task(10)['status'])
+        self.assertFalse(self.sql('SELECT * FROM station_monitor_supplement_task'))
+
+    def queue_incomplete_retry(self, batch=10):
+        progress = {'_effectiveResultRetry': {'reason': 'NO_VALID_RESULT_RETRY',
+                                            'at': self.now, 'summary': {'stations': 1}}}
+        self.sql("UPDATE station_monitor_task SET status='PENDING',last_error='NO_VALID_RESULT_RETRY',"
+                 "progress=?,lease_device_id='',lease_token='',lease_expires_at=NULL WHERE local_task_id=?",
+                 (json.dumps(progress), f'task-{batch}'))
+
+    def retire_incomplete_retries(self):
+        conn = scheduler._conn({})
+        try:
+            conn.begin()
+            with conn.cursor() as cursor:
+                retired = scheduler._retire_baidu_incomplete_retries(cursor, self.now)
+            conn.commit()
+            return retired
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def test_queued_baidu_incomplete_retry_is_retired_once_and_transferred(self):
+        self.queue_incomplete_retry()
+        self.queue_incomplete_retry(batch=11)
+        self.snapshot(task='task-10', source='source-10', total=0, idle=0, busy=0)
+        self.assertEqual(1, self.retire_incomplete_retries())
+        self.assertEqual('COMPLETED', self.task(10)['status'])
+        self.assertEqual(1, self.task(10)['attempt'])
+        self.assertEqual('PENDING', self.task(11)['status'])
+        self.assertEqual('NO_VALID_RESULT', self.supplement()['reason'])
+        self.assertEqual(0, self.retire_incomplete_retries())
+        self.assertEqual(1, len(self.sql('SELECT * FROM station_monitor_supplement_task')))
+        self.assertEqual(1, self.sql('SELECT completed_count FROM station_monitor_round WHERE id=100')[0]['completed_count'])
+        self.assertEqual(1, len(self.sql('SELECT * FROM site_exploration_charging_station_dynamic_history')))
+
+    def test_queued_retry_with_late_valid_upload_finishes_without_transfer(self):
+        self.queue_incomplete_retry()
+        self.snapshot(task='task-10', source='source-10')
+        self.assertEqual(1, self.retire_incomplete_retries())
+        self.assertTrue(json.loads(self.task(10)['result_summary'])['effectiveResult'])
+        self.assertFalse(self.sql('SELECT * FROM station_monitor_supplement_task'))
+
+    def test_queued_retry_migration_preserves_search_errors_active_leases_and_other_rounds(self):
+        for changes in [dict(last_error='NO_MATCH_RETRY'), dict(last_error='FLEET_STOP_RELEASED'),
+                        dict(status='LEASED'), dict(status='RUNNING'), dict(attempt=0),
+                        dict(round_no=0), dict(progress='{}')]:
+            with self.subTest(changes=changes):
+                self.queue_incomplete_retry()
+                assignments = ','.join(f'{key}=?' for key in changes)
+                self.sql(f'UPDATE station_monitor_task SET {assignments} WHERE local_task_id=?',
+                         (*changes.values(), 'task-10'))
+                before = self.task(10)
+                self.assertEqual(0, self.retire_incomplete_retries())
+                self.assertEqual(before, self.task(10))
+                # Restore fields changed by previous subtests.
+                self.sql("UPDATE station_monitor_task SET round_no=1,attempt=1 WHERE local_task_id='task-10'")
+        self.assertFalse(self.sql('SELECT * FROM station_monitor_supplement_task'))
+
+    def test_queued_retry_migration_respects_paused_batches(self):
+        self.queue_incomplete_retry()
+        self.sql("UPDATE station_monitor_batch SET status='PAUSED' WHERE id=10")
+        self.assertEqual(0, self.retire_incomplete_retries())
+        self.assertEqual('PENDING', self.task(10)['status'])
+
+    def test_queued_retry_migration_rolls_back_if_validation_fails(self):
+        self.queue_incomplete_retry()
+        with patch.object(scheduler, '_has_valid_task_result', side_effect=RuntimeError('read failed')):
+            with self.assertRaisesRegex(RuntimeError, 'read failed'):
+                self.retire_incomplete_retries()
+        self.assertEqual('PENDING', self.task(10)['status'])
+        self.assertFalse(self.sql('SELECT * FROM station_monitor_supplement_task'))
+        self.assertEqual(0, self.sql('SELECT completed_count FROM station_monitor_round WHERE id=100')[0]['completed_count'])
+
     def test_missing_card_error_is_retried_even_if_client_says_non_retryable(self):
         first = scheduler.fail({}, 'task-11', 'source-device', 'lease', 'COLLECTION_FAILED', '详情首页数据不完整（实时电价）', False)
         self.assertEqual(1, first['attempt'])
@@ -260,7 +368,9 @@ class CrossPlatformTests(unittest.TestCase):
     def test_amap_price_only_does_not_relax_baidu_primary_validation(self):
         self.snapshot(task='task-10', source='source-10', total=0, idle=0, busy=0, tariff=self.tariff())
         self.complete(batch=10)
-        self.assertEqual('PENDING', self.task(10)['status'])
+        self.assertEqual('COMPLETED', self.task(10)['status'])
+        self.assertFalse(json.loads(self.task(10)['result_summary'])['effectiveResult'])
+        self.assertEqual('NO_VALID_RESULT', self.supplement()['reason'])
 
     def test_baidu_to_amap_supplement_accepts_tariff_without_live_counts(self):
         self.exhausted(batch=10)

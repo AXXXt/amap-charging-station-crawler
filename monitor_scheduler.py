@@ -204,7 +204,9 @@ def init_tables(db_config):
             _add_column_if_missing(cursor, "station_monitor_batch", "scope_key", "VARCHAR(64) COLLATE utf8mb4_general_ci NOT NULL DEFAULT ''")
             _add_column_if_missing(cursor, "station_monitor_task", "collection_mode", "VARCHAR(16) COLLATE utf8mb4_general_ci NOT NULL DEFAULT 'DETAIL'")
             cursor.execute(supplements.CREATE_TABLE_SQL)
-            _apply_retry_limit(cursor, _now())
+            now = _now()
+            _apply_retry_limit(cursor, now)
+            _retire_baidu_incomplete_retries(cursor, now)
         conn.commit()
     finally:
         conn.close()
@@ -259,6 +261,40 @@ def _apply_retry_limit(cursor, now, batch_ids=None):
             (count, now, round_id),
         )
     return {"updated": len(rows), "failed": sum(failed_by_round.values())}
+
+
+def _retire_baidu_incomplete_retries(cursor, now):
+    """Retire unclaimed legacy data retries without consuming another lease.
+
+    Match both the queue error and its original retry marker so search failures,
+    operator releases, and in-flight attempts retain their existing behavior.
+    Finishing and enqueueing the one-shot supplement share the same transaction.
+    """
+    cursor.execute(
+        "SELECT id,current_round FROM station_monitor_batch "
+        "WHERE status='ACTIVE' AND scope_key='BAIDU_MIN240_499' ORDER BY id"
+    )
+    batches = cursor.fetchall()
+    retired = 0
+    for batch in batches:
+        cursor.execute(
+            "SELECT * FROM station_monitor_task "
+            "WHERE batch_id=%s AND round_no=%s AND status='PENDING' "
+            "AND attempt=1 AND last_error='NO_VALID_RESULT_RETRY' "
+            "ORDER BY id FOR UPDATE SKIP LOCKED",
+            (batch["id"], batch["current_round"]),
+        )
+        for row in cursor.fetchall():
+            retry = _json_object(_json_object(row.get("progress")).get("_effectiveResultRetry"))
+            if retry.get("reason") != "NO_VALID_RESULT_RETRY":
+                continue
+            valid = _has_valid_task_result(cursor, row)
+            summary = dict(_json_object(retry.get("summary")))
+            summary.update(effectiveResult=valid, samePlatformRetrySkipped="NO_VALID_RESULT")
+            _finish_primary(cursor, row, now, "COMPLETED", summary,
+                            supplement_reason="" if valid else "NO_VALID_RESULT")
+            retired += 1
+    return retired
 
 
 def _json_object(value):
@@ -1179,10 +1215,16 @@ def complete(db_config, task_id, device_id, lease_token, result_summary):
             supported = _supports_supplement(cursor, row)
             valid = _has_valid_task_result(cursor, row) if supported else None
             can_retry = int(row.get("attempt") or 0) < int(row.get("max_attempts") or MAX_ATTEMPTS)
-            # Fixed scopes retry missing effective data even if this station
-            # never had historical data. Legacy modes keep their old policy.
+            # Baidu's incomplete uploads go straight to the existing one-shot
+            # Amap supplement. NO_MATCH and reported execution errors retain
+            # their retry, as do all Amap and legacy task policies.
+            skip_incomplete_retry = False
+            if can_retry and supported and not valid and skip_reason != "NO_MATCH":
+                cursor.execute("SELECT scope_key FROM station_monitor_batch WHERE id=%s", (row["batch_id"],))
+                batch = cursor.fetchone()
+                skip_incomplete_retry = bool(batch and batch.get("scope_key") == "BAIDU_MIN240_499")
             legacy_retry = not supported and skip_reason == "NO_MATCH" and not _json_object(row.get("progress")).get("_noMatchRetryScheduled") and _has_historical_data(db_config, row.get("source_key"))
-            if can_retry and ((supported and not valid) or legacy_retry):
+            if can_retry and ((supported and not valid and not skip_incomplete_retry) or legacy_retry):
                 reason = "NO_MATCH_RETRY" if skip_reason == "NO_MATCH" else "NO_VALID_RESULT_RETRY"
                 _requeue_primary(cursor, row, now, summary, reason)
                 if legacy_retry:
@@ -1190,6 +1232,8 @@ def complete(db_config, task_id, device_id, lease_token, result_summary):
                     cursor.execute("UPDATE station_monitor_task SET progress=%s WHERE local_task_id=%s", (json.dumps(row["progress"], ensure_ascii=False), task_id))
             else:
                 reason = ("NO_MATCH" if skip_reason == "NO_MATCH" else "NO_VALID_RESULT") if supported and not valid else ""
+                if skip_incomplete_retry:
+                    summary = dict(summary, effectiveResult=False, samePlatformRetrySkipped="NO_VALID_RESULT")
                 _finish_primary(cursor, row, now, "COMPLETED", summary, supplement_reason=reason)
         conn.commit()
     except Exception:

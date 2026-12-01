@@ -194,6 +194,14 @@ def init_tables(db_config):
             KEY idx_monitor_task_source (source_key, id)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci
         """,
+        """
+        CREATE TABLE IF NOT EXISTS station_monitor_dispatch_turn (
+            scope_key VARCHAR(64) COLLATE utf8mb4_general_ci NOT NULL,
+            next_kind VARCHAR(16) COLLATE utf8mb4_general_ci NOT NULL DEFAULT 'PRIMARY',
+            updated_at DATETIME NOT NULL,
+            PRIMARY KEY (scope_key)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci
+        """,
     ]
     conn = _conn(db_config)
     try:
@@ -799,10 +807,57 @@ def _start_next_round(db_config, batch_id):
         conn.close()
 
 
+def _claim_primary_task(cursor, device, batch_id, round_no, now):
+    """Lease a ready main task in the caller's transaction."""
+    cursor.execute(
+        "SELECT t.*, b.collection_mode "
+        "FROM station_monitor_task t JOIN station_monitor_batch b ON b.id=t.batch_id "
+        "WHERE t.batch_id=%s AND t.round_no=%s AND t.status='PENDING' "
+        "AND available_at<=%s AND attempt<max_attempts "
+        "ORDER BY attempt, id LIMIT 1 FOR UPDATE SKIP LOCKED",
+        (batch_id, round_no, now),
+    )
+    row = cursor.fetchone()
+    if row is None:
+        return None
+    token = secrets.token_urlsafe(24)
+    expires_at = (
+        datetime.now(timezone.utc) + timedelta(seconds=LEASE_SECONDS)
+    ).strftime("%Y-%m-%d %H:%M:%S")
+    cursor.execute(
+        "UPDATE station_monitor_task SET status='LEASED', lease_device_id=%s, "
+        "lease_token=%s, lease_expires_at=%s, attempt=attempt+1, "
+        "started_at=COALESCE(started_at,%s), updated_at=%s WHERE id=%s",
+        (device["id"], token, expires_at, now, now, row["id"]),
+    )
+    row.update(status="LEASED", lease_device_id=device["id"], lease_token=token,
+               lease_expires_at=expires_at, attempt=int(row.get("attempt") or 0) + 1)
+    return row
+
+
+def _lock_dispatch_order(cursor, scope_key, now):
+    # The no-op upsert takes an exclusive row lock, including on first use.
+    # Keeping this lock through the lease commit shares one turn across workers
+    # and phones. INSERT IGNORE could deadlock on duplicate-key lock upgrades.
+    cursor.execute(
+        "INSERT INTO station_monitor_dispatch_turn (scope_key,next_kind,updated_at) "
+        "VALUES (%s,'PRIMARY',%s) ON DUPLICATE KEY UPDATE next_kind=next_kind",
+        (scope_key, now),
+    )
+    cursor.execute(
+        "SELECT next_kind FROM station_monitor_dispatch_turn WHERE scope_key=%s FOR UPDATE",
+        (scope_key,),
+    )
+    if cursor.fetchone()["next_kind"] == "SUPPLEMENT":
+        return ("SUPPLEMENT", "PRIMARY")
+    return ("PRIMARY", "SUPPLEMENT")
+
+
 def claim(db_config, device, scope_key=""):
     init_tables(db_config)
     _reap_expired(db_config)
-    if scope_key in supplements.SCOPES:
+    alternating = scope_key == "AMAP_MIN240_647"
+    if scope_key in supplements.SCOPES and not alternating:
         conn = _conn(db_config)
         try:
             with conn.cursor() as cursor:
@@ -818,28 +873,41 @@ def claim(db_config, device, scope_key=""):
     try:
         batch_id = _ensure_active_batch(db_config, scope_key)
     except RuntimeError as error:
-        if str(error) == "NO_ELIGIBLE_MONITOR_STATIONS":
+        if str(error) != "NO_ELIGIBLE_MONITOR_STATIONS":
+            raise
+        if not alternating:
             return None, "ALL_BATCHES_COMPLETED"
-        raise
+        batch_id = None
     for _ in range(4):
-        round_no = _start_next_round(db_config, batch_id)
-        if round_no is None:
+        # Advance main rounds before taking the dispatch lock; rollover has its
+        # own batch transaction. Incoming supplements remain usable on their own.
+        round_no = _start_next_round(db_config, batch_id) if batch_id is not None else None
+        if round_no is None and not alternating:
             return None, "QUEUE_EMPTY"
         now = _now()
         conn = _conn(db_config)
         try:
             conn.begin()
             with conn.cursor() as cursor:
-                cursor.execute(
-                    "SELECT t.*, b.collection_mode "
-                    "FROM station_monitor_task t JOIN station_monitor_batch b ON b.id=t.batch_id "
-                    "WHERE t.batch_id=%s AND t.round_no=%s AND t.status='PENDING' "
-                    "AND available_at<=%s AND attempt<max_attempts "
-                    "ORDER BY attempt, id LIMIT 1 FOR UPDATE SKIP LOCKED",
-                    (batch_id, round_no, now),
-                )
-                row = cursor.fetchone()
-                if row is None:
+                order = _lock_dispatch_order(cursor, scope_key, now) if alternating else ("PRIMARY",)
+                for kind in order:
+                    if kind == "SUPPLEMENT":
+                        row = supplements.claim(cursor, device, scope_key, now, secrets.token_urlsafe(24))
+                        reason = "CROSS_PLATFORM_CLAIMED"
+                    else:
+                        row = _claim_primary_task(cursor, device, batch_id, round_no, now) if round_no is not None else None
+                        reason = "MONITOR_CLAIMED"
+                    if row is not None:
+                        if alternating:
+                            # Flip only after a real lease, and in the same
+                            # transaction. An empty/delayed lane never idles a phone.
+                            cursor.execute(
+                                "UPDATE station_monitor_dispatch_turn SET next_kind=%s,updated_at=%s WHERE scope_key=%s",
+                                ("SUPPLEMENT" if kind == "PRIMARY" else "PRIMARY", now, scope_key),
+                            )
+                        conn.commit()
+                        return task_payload(row), reason
+                if round_no is not None:
                     cursor.execute(
                         "SELECT COUNT(*) AS active_count FROM station_monitor_task "
                         "WHERE round_id=(SELECT id FROM station_monitor_round WHERE batch_id=%s AND round_no=%s LIMIT 1) "
@@ -847,27 +915,12 @@ def claim(db_config, device, scope_key=""):
                         (batch_id, round_no),
                     )
                     active = int(cursor.fetchone()["active_count"] or 0)
-                    conn.commit()
-                    if active == 0:
-                        continue
-                    return None, "QUEUE_EMPTY"
-                token = secrets.token_urlsafe(24)
-                expires_at = (
-                    datetime.now(timezone.utc) + timedelta(seconds=LEASE_SECONDS)
-                ).strftime("%Y-%m-%d %H:%M:%S")
-                cursor.execute(
-                    "UPDATE station_monitor_task SET status='LEASED', lease_device_id=%s, "
-                    "lease_token=%s, lease_expires_at=%s, attempt=attempt+1, "
-                    "started_at=COALESCE(started_at,%s), updated_at=%s WHERE id=%s",
-                    (device["id"], token, expires_at, now, now, row["id"]),
-                )
-                row["status"] = "LEASED"
-                row["lease_device_id"] = device["id"]
-                row["lease_token"] = token
-                row["lease_expires_at"] = expires_at
-                row["attempt"] = int(row.get("attempt") or 0) + 1
+                else:
+                    active = None
                 conn.commit()
-                return task_payload(row), "MONITOR_CLAIMED"
+                if active == 0:
+                    continue
+                return None, "ALL_BATCHES_COMPLETED" if batch_id is None else "QUEUE_EMPTY"
         except Exception:
             conn.rollback()
             raise

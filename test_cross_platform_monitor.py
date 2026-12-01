@@ -30,6 +30,7 @@ class Cursor:
     def execute(self, sql, args=()):
         sql = sql.replace('%s', '?').replace(' FOR UPDATE SKIP LOCKED', '').replace(' FOR UPDATE', '')
         sql = sql.replace('INSERT IGNORE', 'INSERT OR IGNORE')
+        sql = sql.replace('ON DUPLICATE KEY UPDATE next_kind=next_kind', 'ON CONFLICT(scope_key) DO NOTHING')
         self.raw.execute(sql, args)
         return self
 
@@ -108,6 +109,9 @@ CREATE TABLE station_monitor_supplement_task (
  available_at INTEGER, started_at INTEGER DEFAULT 0, finished_at INTEGER DEFAULT 0,
  deadline_at INTEGER, last_error TEXT DEFAULT '', progress TEXT DEFAULT '{}',
  result_summary TEXT DEFAULT '{}', created_at INTEGER, updated_at INTEGER
+);
+CREATE TABLE station_monitor_dispatch_turn (
+ scope_key TEXT PRIMARY KEY, next_kind TEXT NOT NULL DEFAULT 'PRIMARY', updated_at TEXT
 );
 CREATE TABLE site_exploration_charging_station_dynamic_history (
  id INTEGER PRIMARY KEY, task_id TEXT, source_key TEXT, current_price TEXT,

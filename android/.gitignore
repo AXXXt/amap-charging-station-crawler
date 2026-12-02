@@ -13,3 +13,4 @@ captures/
 !app/src/main/AndroidManifest.xml
 !app/src/main/res/
 !app/src/main/res/**/*.xml
+!core/src/test/resources/**/*.xml

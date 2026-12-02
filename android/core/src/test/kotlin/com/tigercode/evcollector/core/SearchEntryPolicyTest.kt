@@ -3,6 +3,7 @@ package com.tigercode.evcollector.core
 import com.tigercode.evcollector.core.engine.SearchEntryPolicy
 import com.tigercode.evcollector.core.model.NodeSnapshot
 import com.tigercode.evcollector.core.model.Rect
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -32,8 +33,8 @@ class SearchEntryPolicyTest {
         assertFalse(SearchEntryPolicy.isTapObscuredByKeyboard(750, 1900, bounds))
     }
 
-    private fun page(node: NodeSnapshot) = NodeSnapshot(
-        bounds = Rect(0, 0, 1080, 2280), children = listOf(node),
+    private fun page(vararg nodes: NodeSnapshot) = NodeSnapshot(
+        bounds = Rect(0, 0, 1080, 2280), children = nodes.toList(),
     )
 
     @Test
@@ -54,4 +55,59 @@ class SearchEntryPolicyTest {
         val lowerEditor = title.copy(className = "android.widget.EditText", bounds = Rect(100, 900, 900, 1000))
         assertFalse(SearchEntryPolicy.hasQueryEditor(page(lowerEditor), title.text))
     }
+
+    private val query = "特来电汽车充电站(锦荣铁塔充电站)"
+    private fun editor(text: String, enabled: Boolean = true, focused: Boolean = true) = NodeSnapshot(
+        text = text, className = "android.widget.EditText", enabled = enabled, focused = focused,
+        bounds = Rect(148, 122, 1008, 186),
+    )
+    private fun searchBar(text: String) = NodeSnapshot(
+        contentDescription = "搜索框，$text", bounds = Rect(100, 120, 900, 200),
+    )
+
+    @Test
+    fun mi8OverlappingPlaceholderCannotOverrideRealQuery() {
+        val root = page(editor("充电站", enabled = false, focused = false), editor(query))
+        assertEquals(query, SearchEntryPolicy.searchBoxQuery(root))
+        assertTrue(SearchEntryPolicy.hasQueryEditor(root, query))
+    }
+
+    @Test
+    fun emptyRealEditorCannotReusePlaceholderOrPreviousQuery() {
+        val root = page(editor(query, enabled = false, focused = false), editor(""), searchBar(query))
+        assertEquals("", SearchEntryPolicy.searchBoxQuery(root))
+        assertFalse(SearchEntryPolicy.queryMatches(root, query))
+        assertFalse(SearchEntryPolicy.hasQueryEditor(root, query))
+    }
+
+    @Test
+    fun focusedEnabledEditorWinsOverOtherEnabledEditor() {
+        val root = page(editor("旧站名", focused = false), editor(query))
+        assertEquals(query, SearchEntryPolicy.searchBoxQuery(root))
+    }
+
+    @Test
+    fun activeEditorAboveStaleResultCardsIsNotSubmittedSearch() {
+        val root = page(editor(query), searchBar(query), NodeSnapshot(text = "在此区域搜索"))
+        assertTrue(SearchEntryPolicy.queryMatches(root, query))
+        assertFalse(SearchEntryPolicy.isConfirmedSearchResults(root, query))
+    }
+
+    @Test
+    fun submittedResultsAndEmptyResultsAreRecognizedWithMatchingQuery() {
+        for (resultText in listOf("在此区域搜索", "未找到信息，换个搜索词")) {
+            val root = page(searchBar(query), NodeSnapshot(text = resultText))
+            assertTrue(SearchEntryPolicy.isConfirmedSearchResults(root, query))
+            assertFalse(SearchEntryPolicy.isConfirmedSearchResults(root, "云快充充电站(红旗岗站)"))
+        }
+    }
+
+    @Test
+    fun appendedCharactersAndLowerUnrelatedEditorsCannotPassQueryValidation() {
+        val root = page(editor(query + "%%%%"), searchBar(query))
+        assertFalse(SearchEntryPolicy.hasQueryEditor(root, query))
+        val lower = editor(query).copy(bounds = Rect(100, 900, 900, 1000))
+        assertFalse(SearchEntryPolicy.hasQueryEditor(page(lower, searchBar(query)), query))
+    }
+
 }

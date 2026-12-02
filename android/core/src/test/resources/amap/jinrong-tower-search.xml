@@ -1,0 +1,334 @@
+<?xml version='1.0' encoding='utf-8'?>
+<hierarchy bounds="[0,0][1080,2280]">
+  <node class="android.view.ViewGroup" content-desc="特来电汽车充电站(特来电栾川县冷水镇锦荣铁塔充电站)" clickable="true" bounds="[0,252][1080,710]">
+    <node class="android.view.ViewGroup" clickable="true" bounds="[44,279][1036,682]">
+      <node class="android.view.ViewGroup" clickable="true" bounds="[44,279][314,682]">
+        <node class="android.view.ViewGroup" clickable="true" bounds="[44,279][292,527]">
+          <node class="android.view.ViewGroup" clickable="true" bounds="[45,280][290,525]">
+            <node class="android.widget.ImageView" bounds="[45,280][290,525]" />
+          </node>
+          <node class="android.view.ViewGroup" clickable="true" bounds="[45,470][290,525]">
+            <node class="android.view.ViewGroup" clickable="true" bounds="[56,470][290,514]">
+              <node class="android.view.ViewGroup" clickable="true" bounds="[56,470][191,514]">
+                <node text="刚刚浏览" class="android.view.View" bounds="[67,472][180,511]" />
+              </node>
+            </node>
+          </node>
+        </node>
+      </node>
+      <node class="android.view.ViewGroup" clickable="true" bounds="[324,279][1036,682]">
+        <node class="android.view.ViewGroup" clickable="true" bounds="[324,279][1036,627]">
+          <node class="android.view.ViewGroup" clickable="true" bounds="[324,279][920,627]">
+            <node class="android.view.ViewGroup" clickable="true" bounds="[324,279][920,403]">
+              <node text="&lt;font size=&amp;quot;32&amp;quot;&gt;&lt;font color=&amp;apos;@Color_Text_Brand&amp;apos;&gt;特来电汽车充电站(特来电栾川&lt;/font&gt;&lt;/font&gt;" class="android.view.View" bounds="[324,279][915,341]" />
+              <node class="android.view.ViewGroup" clickable="true" bounds="[324,340][920,402]">
+                <node text="&lt;font size=&amp;quot;32&amp;quot;&gt;县&lt;font color=&amp;apos;@Color_Text_Brand&amp;apos;&gt;冷水镇锦荣铁塔充电站)&lt;/font&gt;&lt;/font&gt;" class="android.view.View" bounds="[324,340][769,402]" />
+                <node class="android.view.ViewGroup" clickable="true" bounds="[768,340][779,402]" />
+                <node class="android.view.ViewGroup" clickable="true" bounds="[779,341][908,402]">
+                  <node text="优选电站" class="android.view.View" bounds="[779,349][908,392]" />
+                </node>
+              </node>
+            </node>
+            <node class="android.view.ViewGroup" clickable="true" bounds="[324,408][920,452]">
+              <node class="android.view.ViewGroup" clickable="true" bounds="[324,408][907,452]">
+                <node class="android.view.ViewGroup" clickable="true" bounds="[324,408][885,452]">
+                  <node text="河南省洛阳市栾川县冷水镇郭陶线与S521交叉口向西50米·地上｜交叉口西50米" class="android.view.View" bounds="[324,408][884,452]" />
+                </node>
+              </node>
+            </node>
+            <node class="android.view.ViewGroup" clickable="true" bounds="[324,463][920,507]">
+              <node class="android.view.ViewGroup" clickable="true" bounds="[324,463][920,507]">
+                <node class="android.view.ViewGroup" clickable="true" bounds="[324,463][920,507]">
+                  <node class="android.view.ViewGroup" clickable="true" bounds="[324,463][577,507]">
+                    <node class="android.view.ViewGroup" clickable="true" bounds="[324,465][577,507]">
+                      <node class="android.view.ViewGroup" clickable="true" bounds="[324,465][577,507]">
+                        <node class="android.view.ViewGroup" clickable="true" bounds="[324,465][577,507]">
+                          <node text="4小时内有人充电" class="android.view.View" bounds="[324,465][577,507]" />
+                        </node>
+                      </node>
+                    </node>
+                  </node>
+                </node>
+              </node>
+            </node>
+            <node class="android.view.ViewGroup" clickable="true" bounds="[324,518][920,568]">
+              <node text="重卡车位" class="android.view.View" bounds="[324,523][462,567]" />
+              <node text="卫生间" class="android.view.View" bounds="[475,523][582,567]" />
+            </node>
+            <node class="android.view.ViewGroup" clickable="true" bounds="[324,578][920,621]">
+              <node class="android.view.ViewGroup" clickable="true" bounds="[324,578][581,621]">
+                <node text="停车费：停车免费" class="android.view.View" bounds="[324,586][581,620]" />
+              </node>
+            </node>
+          </node>
+          <node class="android.view.ViewGroup" clickable="true" bounds="[920,279][1036,627]">
+            <node class="android.view.ViewGroup" clickable="true" bounds="[920,279][1036,627]">
+              <node class="android.view.ViewGroup" content-desc="路线" clickable="true" bounds="[920,279][1036,395]">
+                <node class="android.view.ViewGroup" clickable="true" bounds="[942,279][1014,351]">
+                  <node class="android.widget.ImageView" bounds="[955,292][999,336]" />
+                </node>
+                <node text="路线" class="android.view.View" bounds="[949,342][1005,382]" />
+              </node>
+            </node>
+          </node>
+        </node>
+        <node class="android.view.ViewGroup" clickable="true" bounds="[324,626][1036,681]">
+          <node class="android.view.ViewGroup" clickable="true" bounds="[324,626][1036,681]">
+            <node class="android.view.ViewGroup" clickable="true" bounds="[324,637][1036,681]">
+              <node class="android.view.ViewGroup" clickable="true" bounds="[324,637][1036,681]">
+                <node text="电" class="android.view.View" bounds="[324,637][368,681]" />
+                <node text="￥" class="android.view.View" bounds="[379,637][419,680]" />
+                <node text="1.10" class="android.view.View" bounds="[418,637][492,680]" />
+                <node text="/度" class="android.view.View" bounds="[493,637][541,681]" />
+              </node>
+            </node>
+          </node>
+        </node>
+      </node>
+    </node>
+  </node>
+  <node class="android.view.ViewGroup" content-desc="特来电汽车充电站(特来电栾川县冷水镇春喜重卡充电站)" clickable="true" bounds="[0,710][1080,1168]">
+    <node class="android.view.ViewGroup" clickable="true" bounds="[44,737][1036,1140]">
+      <node class="android.view.ViewGroup" clickable="true" bounds="[44,737][314,1140]">
+        <node class="android.view.ViewGroup" clickable="true" bounds="[44,737][292,985]">
+          <node class="android.view.ViewGroup" clickable="true" bounds="[45,738][290,983]">
+            <node class="android.widget.ImageView" bounds="[45,738][290,983]" />
+          </node>
+        </node>
+      </node>
+      <node class="android.view.ViewGroup" clickable="true" bounds="[324,737][1036,1140]">
+        <node class="android.view.ViewGroup" clickable="true" bounds="[324,737][1036,1085]">
+          <node class="android.view.ViewGroup" clickable="true" bounds="[324,737][920,1085]">
+            <node class="android.view.ViewGroup" clickable="true" bounds="[324,737][920,861]">
+              <node text="&lt;font size=&amp;quot;32&amp;quot;&gt;&lt;font color=&amp;apos;@Color_Text_Brand&amp;apos;&gt;特来电汽车充电站(特来电栾川&lt;/font&gt;&lt;/font&gt;" class="android.view.View" bounds="[324,737][915,799]" />
+              <node class="android.view.ViewGroup" clickable="true" bounds="[324,798][920,860]">
+                <node text="&lt;font size=&amp;quot;32&amp;quot;&gt;县&lt;font color=&amp;apos;@Color_Text_Brand&amp;apos;&gt;冷水镇&lt;/font&gt;春喜重卡&lt;font color=&amp;apos;@Color_Text_Brand&amp;apos;&gt;充电站)&lt;/font&gt;&lt;/font&gt;" class="android.view.View" bounds="[324,798][769,860]" />
+                <node class="android.view.ViewGroup" clickable="true" bounds="[768,798][779,860]" />
+                <node class="android.view.ViewGroup" clickable="true" bounds="[779,799][908,860]">
+                  <node text="优选电站" class="android.view.View" bounds="[779,807][908,850]" />
+                </node>
+              </node>
+            </node>
+            <node class="android.view.ViewGroup" clickable="true" bounds="[324,866][920,910]">
+              <node class="android.view.ViewGroup" clickable="true" bounds="[324,866][907,910]">
+                <node class="android.view.ViewGroup" clickable="true" bounds="[324,866][885,910]">
+                  <node text="河南省洛阳市栾川县冷水镇钼都大道·地上" class="android.view.View" bounds="[324,866][884,910]" />
+                </node>
+              </node>
+            </node>
+            <node class="android.view.ViewGroup" clickable="true" bounds="[324,921][920,965]">
+              <node class="android.view.ViewGroup" clickable="true" bounds="[324,921][920,965]">
+                <node class="android.view.ViewGroup" clickable="true" bounds="[324,921][920,965]">
+                  <node class="android.view.ViewGroup" clickable="true" bounds="[324,921][576,965]">
+                    <node class="android.view.ViewGroup" clickable="true" bounds="[324,923][576,965]">
+                      <node class="android.view.ViewGroup" clickable="true" bounds="[324,923][576,965]">
+                        <node class="android.view.ViewGroup" clickable="true" bounds="[324,923][576,965]">
+                          <node text="2小时内有人充电" class="android.view.View" bounds="[324,923][576,965]" />
+                        </node>
+                      </node>
+                    </node>
+                  </node>
+                </node>
+              </node>
+            </node>
+            <node class="android.view.ViewGroup" clickable="true" bounds="[324,976][920,1026]">
+              <node text="重卡车位" class="android.view.View" bounds="[324,981][462,1025]" />
+              <node text="桩多" class="android.view.View" bounds="[475,981][552,1025]" />
+            </node>
+            <node class="android.view.ViewGroup" clickable="true" bounds="[324,1036][920,1079]">
+              <node class="android.view.ViewGroup" clickable="true" bounds="[324,1036][515,1079]">
+                <node text="停车费：免费" class="android.view.View" bounds="[324,1044][515,1078]" />
+              </node>
+            </node>
+          </node>
+          <node class="android.view.ViewGroup" clickable="true" bounds="[920,737][1036,1085]">
+            <node class="android.view.ViewGroup" clickable="true" bounds="[920,737][1036,1085]">
+              <node class="android.view.ViewGroup" content-desc="路线" clickable="true" bounds="[920,737][1036,853]">
+                <node class="android.view.ViewGroup" clickable="true" bounds="[942,737][1014,809]">
+                  <node class="android.widget.ImageView" bounds="[955,750][999,794]" />
+                </node>
+                <node text="路线" class="android.view.View" bounds="[949,800][1005,840]" />
+              </node>
+            </node>
+          </node>
+        </node>
+        <node class="android.view.ViewGroup" clickable="true" bounds="[324,1084][1036,1139]">
+          <node class="android.view.ViewGroup" clickable="true" bounds="[324,1084][1036,1139]">
+            <node class="android.view.ViewGroup" clickable="true" bounds="[324,1095][1036,1139]">
+              <node class="android.view.ViewGroup" clickable="true" bounds="[324,1095][1036,1139]">
+                <node text="电" class="android.view.View" bounds="[324,1095][368,1139]" />
+                <node text="￥" class="android.view.View" bounds="[379,1095][419,1138]" />
+                <node text="1.10" class="android.view.View" bounds="[418,1095][492,1138]" />
+                <node text="/度" class="android.view.View" bounds="[493,1095][541,1139]" />
+              </node>
+            </node>
+          </node>
+        </node>
+      </node>
+    </node>
+  </node>
+  <node class="android.view.ViewGroup" content-desc="特来电汽车充电站(特来电洛阳栾川三川锦荣重卡充电站)" clickable="true" bounds="[0,1168][1080,1626]">
+    <node class="android.view.ViewGroup" clickable="true" bounds="[44,1195][1036,1598]">
+      <node class="android.view.ViewGroup" clickable="true" bounds="[44,1195][314,1598]">
+        <node class="android.view.ViewGroup" clickable="true" bounds="[44,1195][292,1443]">
+          <node class="android.view.ViewGroup" clickable="true" bounds="[45,1196][290,1441]">
+            <node class="android.widget.ImageView" bounds="[45,1196][290,1441]" />
+          </node>
+          <node class="android.view.ViewGroup" clickable="true" bounds="[45,1386][290,1441]">
+            <node class="android.view.ViewGroup" clickable="true" bounds="[56,1386][290,1430]">
+              <node class="android.view.ViewGroup" clickable="true" bounds="[56,1386][191,1430]">
+                <node text="刚刚浏览" class="android.view.View" bounds="[67,1388][180,1427]" />
+              </node>
+            </node>
+          </node>
+        </node>
+      </node>
+      <node class="android.view.ViewGroup" clickable="true" bounds="[324,1195][1036,1598]">
+        <node class="android.view.ViewGroup" clickable="true" bounds="[324,1195][1036,1543]">
+          <node class="android.view.ViewGroup" clickable="true" bounds="[324,1195][920,1543]">
+            <node class="android.view.ViewGroup" clickable="true" bounds="[324,1195][920,1319]">
+              <node text="&lt;font size=&amp;quot;32&amp;quot;&gt;&lt;font color=&amp;apos;@Color_Text_Brand&amp;apos;&gt;特来电汽车充电站(特来电洛阳&lt;/font&gt;&lt;/font&gt;" class="android.view.View" bounds="[324,1195][915,1257]" />
+              <node class="android.view.ViewGroup" clickable="true" bounds="[324,1256][920,1318]">
+                <node text="&lt;font size=&amp;quot;32&amp;quot;&gt;&lt;font color=&amp;apos;@Color_Text_Brand&amp;apos;&gt;栾川&lt;/font&gt;三川&lt;font color=&amp;apos;@Color_Text_Brand&amp;apos;&gt;锦荣&lt;/font&gt;重卡&lt;font color=&amp;apos;@Color_Text_Brand&amp;apos;&gt;充电站)&lt;/font&gt;&lt;/font&gt;" class="android.view.View" bounds="[324,1256][769,1318]" />
+                <node class="android.view.ViewGroup" clickable="true" bounds="[768,1256][779,1318]" />
+                <node class="android.view.ViewGroup" clickable="true" bounds="[779,1257][908,1318]">
+                  <node text="优选电站" class="android.view.View" bounds="[779,1265][908,1308]" />
+                </node>
+              </node>
+            </node>
+            <node class="android.view.ViewGroup" clickable="true" bounds="[324,1324][920,1368]">
+              <node class="android.view.ViewGroup" clickable="true" bounds="[324,1324][907,1368]">
+                <node class="android.view.ViewGroup" clickable="true" bounds="[324,1324][885,1368]">
+                  <node text="河南省洛阳市栾川县三川镇镇区锦荣重卡·地上" class="android.view.View" bounds="[324,1324][884,1368]" />
+                </node>
+              </node>
+            </node>
+            <node class="android.view.ViewGroup" clickable="true" bounds="[324,1379][920,1423]">
+              <node class="android.view.ViewGroup" clickable="true" bounds="[324,1379][920,1423]">
+                <node class="android.view.ViewGroup" clickable="true" bounds="[324,1379][920,1423]">
+                  <node class="android.view.ViewGroup" clickable="true" bounds="[324,1379][576,1423]">
+                    <node class="android.view.ViewGroup" clickable="true" bounds="[324,1381][576,1423]">
+                      <node class="android.view.ViewGroup" clickable="true" bounds="[324,1381][576,1423]">
+                        <node class="android.view.ViewGroup" clickable="true" bounds="[324,1381][576,1423]">
+                          <node text="2小时内有人充电" class="android.view.View" bounds="[324,1381][576,1423]" />
+                        </node>
+                      </node>
+                    </node>
+                  </node>
+                </node>
+              </node>
+            </node>
+            <node class="android.view.ViewGroup" clickable="true" bounds="[324,1434][920,1484]">
+              <node text="重卡车位" class="android.view.View" bounds="[324,1439][462,1483]" />
+              <node text="桩多" class="android.view.View" bounds="[475,1439][552,1483]" />
+              <node text="休息室" class="android.view.View" bounds="[566,1439][673,1483]" />
+              <node text="卫生间" class="android.view.View" bounds="[687,1439][794,1483]" />
+            </node>
+            <node class="android.view.ViewGroup" clickable="true" bounds="[324,1494][920,1537]">
+              <node class="android.view.ViewGroup" clickable="true" bounds="[324,1494][581,1537]">
+                <node text="停车费：停车免费" class="android.view.View" bounds="[324,1502][581,1536]" />
+              </node>
+            </node>
+          </node>
+          <node class="android.view.ViewGroup" clickable="true" bounds="[920,1195][1036,1543]">
+            <node class="android.view.ViewGroup" clickable="true" bounds="[920,1195][1036,1543]">
+              <node class="android.view.ViewGroup" content-desc="路线" clickable="true" bounds="[920,1195][1036,1311]">
+                <node class="android.view.ViewGroup" clickable="true" bounds="[942,1195][1014,1267]">
+                  <node class="android.widget.ImageView" bounds="[955,1208][999,1252]" />
+                </node>
+                <node text="路线" class="android.view.View" bounds="[949,1258][1005,1298]" />
+              </node>
+            </node>
+          </node>
+        </node>
+        <node class="android.view.ViewGroup" clickable="true" bounds="[324,1542][1036,1597]">
+          <node class="android.view.ViewGroup" clickable="true" bounds="[324,1542][1036,1597]">
+            <node class="android.view.ViewGroup" clickable="true" bounds="[324,1553][1036,1597]">
+              <node class="android.view.ViewGroup" clickable="true" bounds="[324,1553][1036,1597]">
+                <node text="电" class="android.view.View" bounds="[324,1553][368,1597]" />
+                <node text="￥" class="android.view.View" bounds="[379,1553][419,1596]" />
+                <node text="1.10" class="android.view.View" bounds="[418,1553][492,1596]" />
+                <node text="/度" class="android.view.View" bounds="[493,1553][541,1597]" />
+              </node>
+            </node>
+          </node>
+        </node>
+      </node>
+    </node>
+  </node>
+  <node class="android.view.ViewGroup" content-desc="特来电汽车充电站(特来电洛阳栾川冷水拓元重卡充电站)" clickable="true" bounds="[0,1626][1080,2083]">
+    <node class="android.view.ViewGroup" clickable="true" bounds="[44,1653][1036,2055]">
+      <node class="android.view.ViewGroup" clickable="true" bounds="[44,1653][314,2055]">
+        <node class="android.view.ViewGroup" clickable="true" bounds="[44,1653][292,1901]">
+          <node class="android.view.ViewGroup" clickable="true" bounds="[45,1654][290,1899]">
+            <node class="android.widget.ImageView" bounds="[45,1654][290,1899]" />
+          </node>
+        </node>
+      </node>
+      <node class="android.view.ViewGroup" clickable="true" bounds="[324,1653][1036,2055]">
+        <node class="android.view.ViewGroup" clickable="true" bounds="[324,1653][1036,2000]">
+          <node class="android.view.ViewGroup" clickable="true" bounds="[324,1653][920,2000]">
+            <node text="&lt;font size=&amp;quot;32&amp;quot;&gt;&lt;font color=&amp;apos;@Color_Text_Brand&amp;apos;&gt;特来电汽车充电站(特来电洛阳栾川冷水&lt;/font&gt;拓元重卡&lt;font color=&amp;apos;@Color_Text_Brand&amp;apos;&gt;充电站)&lt;/font&gt;&lt;/font&gt;" class="android.view.View" bounds="[324,1653][919,1775]" />
+            <node class="android.view.ViewGroup" clickable="true" bounds="[324,1780][920,1824]">
+              <node class="android.view.ViewGroup" clickable="true" bounds="[324,1780][907,1824]">
+                <node class="android.view.ViewGroup" clickable="true" bounds="[324,1780][885,1824]">
+                  <node text="河南省洛阳市栾川县冷水镇南沟村·地上" class="android.view.View" bounds="[324,1780][884,1824]" />
+                </node>
+              </node>
+            </node>
+            <node class="android.view.ViewGroup" clickable="true" bounds="[324,1835][920,1879]">
+              <node class="android.view.ViewGroup" clickable="true" bounds="[324,1835][920,1879]">
+                <node class="android.view.ViewGroup" clickable="true" bounds="[324,1835][920,1879]">
+                  <node class="android.view.ViewGroup" clickable="true" bounds="[324,1835][576,1879]">
+                    <node class="android.view.ViewGroup" clickable="true" bounds="[324,1837][576,1879]">
+                      <node class="android.view.ViewGroup" clickable="true" bounds="[324,1837][576,1879]">
+                        <node class="android.view.ViewGroup" clickable="true" bounds="[324,1837][576,1879]">
+                          <node text="2小时内有人充电" class="android.view.View" bounds="[324,1837][576,1879]" />
+                        </node>
+                      </node>
+                    </node>
+                  </node>
+                </node>
+              </node>
+            </node>
+            <node class="android.view.ViewGroup" clickable="true" bounds="[324,1890][920,1940]">
+              <node text="重卡车位" class="android.view.View" bounds="[324,1895][462,1939]" />
+              <node text="桩多" class="android.view.View" bounds="[475,1895][552,1939]" />
+              <node text="卫生间" class="android.view.View" bounds="[566,1895][673,1939]" />
+            </node>
+            <node class="android.view.ViewGroup" clickable="true" bounds="[324,1951][920,1994]">
+              <node class="android.view.ViewGroup" clickable="true" bounds="[324,1951][581,1994]">
+                <node text="停车费：停车免费" class="android.view.View" bounds="[324,1959][581,1993]" />
+              </node>
+            </node>
+          </node>
+          <node class="android.view.ViewGroup" clickable="true" bounds="[920,1653][1036,2000]">
+            <node class="android.view.ViewGroup" clickable="true" bounds="[920,1653][1036,2000]">
+              <node class="android.view.ViewGroup" content-desc="路线" clickable="true" bounds="[920,1653][1036,1769]">
+                <node class="android.view.ViewGroup" clickable="true" bounds="[942,1653][1014,1725]">
+                  <node class="android.widget.ImageView" bounds="[955,1666][999,1710]" />
+                </node>
+                <node text="路线" class="android.view.View" bounds="[949,1716][1005,1756]" />
+              </node>
+            </node>
+          </node>
+        </node>
+        <node class="android.view.ViewGroup" clickable="true" bounds="[324,1999][1036,2054]">
+          <node class="android.view.ViewGroup" clickable="true" bounds="[324,1999][1036,2054]">
+            <node class="android.view.ViewGroup" clickable="true" bounds="[324,2010][1036,2054]">
+              <node class="android.view.ViewGroup" clickable="true" bounds="[324,2010][1036,2054]">
+                <node text="电" class="android.view.View" bounds="[324,2010][368,2054]" />
+                <node text="￥" class="android.view.View" bounds="[379,2010][419,2053]" />
+                <node text="1.10" class="android.view.View" bounds="[418,2010][492,2053]" />
+                <node text="/度" class="android.view.View" bounds="[493,2010][541,2054]" />
+              </node>
+            </node>
+          </node>
+        </node>
+      </node>
+    </node>
+  </node>
+  <node class="android.view.ViewGroup" content-desc="搜索框，特来电汽车充电站(特来电洛阳栾川冷水镇锦荣铁塔充换电站)" clickable="true" bounds="[127,88][786,220]">
+    <node text="特来电汽车充电站(特来电洛阳栾川冷水镇锦荣铁塔充换电站)" class="android.view.View" bounds="[151,121][786,182]" />
+  </node>
+</hierarchy>

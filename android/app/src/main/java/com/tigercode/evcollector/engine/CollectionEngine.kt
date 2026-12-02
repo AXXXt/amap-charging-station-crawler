@@ -494,6 +494,9 @@ class CollectionEngine(
 
                 val match = StationMatcher.bestMatch(snapshot, requestedName, address)
                 if (match != null) {
+                    if (match.isNameAlias) {
+                        AppPreferences.appendLog(context, "站名兼容匹配（行政区与站点标识一致）: $requestedName → ${match.description}")
+                    }
                     matchedTarget = true
                     val card = StationCandidate(
                         name = requestedName,
@@ -514,6 +517,7 @@ class CollectionEngine(
                         query = requestedName,
                         remoteTaskId = remoteTaskId,
                         dailyTariff = dailyTariff,
+                        detailStationName = match.detailStationName(requestedName),
                     )
                     break
                 }
@@ -750,20 +754,25 @@ class CollectionEngine(
         }
 
         AppPreferences.appendLog(context, "等待联想列表(最多20秒): $requestedName")
-        val suggestionSnapshot = waitForSuggestionList(service, requestedName) ?: run {
+        val suggestionSnapshot = waitForSuggestionList(service, requestedName, expectedAddress = address) ?: run {
             AppPreferences.appendLog(
                 context,
                 "联想搜索已输入但联想列表未出现，释放任务重试: $requestedName",
             )
             throw SuggestionSearchNotStartedException(requestedName, "SUGGESTION_LIST_MISSING")
         }
-        if (StationMatcher.bestSuggestionMatch(suggestionSnapshot, requestedName) == null) {
+        val suggestionMatch = StationMatcher.bestSuggestionMatch(suggestionSnapshot, requestedName, address)
+        if (suggestionMatch == null) {
             AppPreferences.appendLog(context, "联想列表已出现但没有匹配项，确认 NO_MATCH: $requestedName")
             return null
         }
+        val detailName = suggestionMatch.detailStationName(requestedName)
+        if (suggestionMatch.isNameAlias) {
+            AppPreferences.appendLog(context, "联想站名兼容匹配（行政区与站点标识一致）: $requestedName → $detailName")
+        }
         var detailSnapshot = try {
             openMatchedStationDetail(
-                service, requestedName, address, requestedName, allowSuggestions = true,
+                service, detailName, address, requestedName, allowSuggestions = true,
             ) ?: run {
                 AppPreferences.appendLog(context, "联想入口补点后仍未确认详情: $requestedName")
                 return null
@@ -776,8 +785,8 @@ class CollectionEngine(
             throw error
         }
 
-        val stationNameVisible = pageContainsStationName(detailSnapshot, requestedName)
-        if (!isConfirmedStationDetail(detailSnapshot, requestedName)) {
+        val stationNameVisible = pageContainsStationName(detailSnapshot, detailName)
+        if (!isConfirmedStationDetail(detailSnapshot, detailName)) {
             AppPreferences.appendLog(context, "未确认目标详情页，不读取列表卡片数据: $requestedName")
             return null
         }
@@ -790,8 +799,8 @@ class CollectionEngine(
 
         emit(CollectionState.READING_DETAIL, "等待详情首页电价和电桩状态", 0, requestedName)
         var detail = captureStationCard(
-            service, requestedName,
-            parseVisibleDetail(detailSnapshot, requestedName, address),
+            service, detailName,
+            parseVisibleDetail(detailSnapshot, detailName, address),
             timeoutMs = 8000L, maxScrolls = 1,
         )
         if (stopRequested) return null
@@ -806,20 +815,20 @@ class CollectionEngine(
             emit(CollectionState.READING_PRICE, "当前价核对一致，沿用今日分时方案，仅更新桩状态", 0, requestedName)
         } else {
         emit(CollectionState.OPENING_PRICE, "联想详情：采集分时电价", 0, requestedName)
-        var suggestionPriceEntry: PriceEntryResult = openPriceDetail(service, requestedName, 0)
+        var suggestionPriceEntry: PriceEntryResult = openPriceDetail(service, detailName, 0)
         if (suggestionPriceEntry !is PriceEntryResult.Opened) {
             for (scrollIndex in 1..3) {
                 if (stopRequested) break
-                service.scrollDetailFromStation(requestedName)
+                service.scrollDetailFromStation(detailName)
                 humanDelay(900L, 1400L)
                 val scrolled = service.freshSnapshot()
                 if (scrolled != null) {
-                    val parsed = StationCardCapturePolicy.read(scrolled, requestedName)
+                    val parsed = StationCardCapturePolicy.read(scrolled, detailName)
                     if (parsed != null) {
                         detail = StationCardCapturePolicy.merge(detail, parsed)
                     }
                 }
-                suggestionPriceEntry = openPriceDetail(service, requestedName, 0)
+                suggestionPriceEntry = openPriceDetail(service, detailName, 0)
                 if (suggestionPriceEntry is PriceEntryResult.Opened) break
             }
         }
@@ -828,7 +837,7 @@ class CollectionEngine(
             detail = detail.copy(fastPrices = mergePricePeriods(detail.fastPrices, periods), priceScheduleCapturedAt = System.currentTimeMillis(), priceScheduleReused = false)
             backOneLevel(service)
             waitForPage(7000, 650) { root ->
-                val assessment = PageAssessor.assess(root, requestedName)
+                val assessment = PageAssessor.assess(root, detailName)
                 assessment.kind == PageKind.DETAIL || assessment.expectedStationVisible
             }
             humanDelay(1200L, 2000L)
@@ -845,7 +854,7 @@ class CollectionEngine(
             searchQuery = requestedName,
             clickVisible = false,
         )
-        detail = captureStationCard(service, requestedName, detail, timeoutMs = 5000L, maxScrolls = 2)
+        detail = captureStationCard(service, detailName, detail, timeoutMs = 5000L, maxScrolls = 2)
         if (stopRequested) return null
         saveDetail(
             card = card,
@@ -926,9 +935,10 @@ class CollectionEngine(
     private fun isSuggestionListPage(
         root: NodeSnapshot,
         query: String,
+        expectedAddress: String = "",
     ): Boolean {
         val pageText = collectPageText(root)
-        val match = StationMatcher.bestSuggestionMatch(root, query)
+        val match = StationMatcher.bestSuggestionMatch(root, query, expectedAddress)
         val belowSearch = match != null && match.centerY > 250
         val looksLikeResultList = "暂无更多内容" in pageText ||
             "展开列表" in pageText ||
@@ -940,8 +950,9 @@ class CollectionEngine(
         service: ChargingAccessibilityService,
         query: String,
         timeoutMs: Long = 20_000L,
+        expectedAddress: String = "",
     ): NodeSnapshot? {
-        return waitForPage(timeoutMs, 500) { root -> isSuggestionListPage(root, query) }
+        return waitForPage(timeoutMs, 500) { root -> isSuggestionListPage(root, query, expectedAddress) }
     }
 
     private fun parseVisibleDetail(
@@ -999,9 +1010,9 @@ class CollectionEngine(
         // Keep requiring the search editor/query to avoid matching detail titles.
         if (allowSuggestions &&
             (hasFocusedSearchInput(root) || SearchEntryPolicy.hasQueryEditor(root, listQuery)) &&
-            isSuggestionListPage(root, stationName)
+            isSuggestionListPage(root, stationName, address)
         ) {
-            return StationMatcher.bestSuggestionMatch(root, stationName)?.let {
+            return StationMatcher.bestSuggestionMatch(root, stationName, address)?.let {
                 StationDetailEntryTarget(it, isSuggestion = true)
             }
         }
@@ -1224,28 +1235,29 @@ class CollectionEngine(
         query: String,
         remoteTaskId: String = "",
         dailyTariff: DailyTariffCache? = null,
+        detailStationName: String = card.name,
     ): StationDetail? {
         if (verificationStation != card.name) beginVerificationStation(card.name)
-        var detailSnapshot = openMatchedStationDetail(service, card.name, card.address, query) ?: run {
+        var detailSnapshot = openMatchedStationDetail(service, detailStationName, card.address, query) ?: run {
             if (!stopRequested) {
                 emit(CollectionState.ERROR, "未能确认目标站点详情: ${card.name}", collectedCount, card.name)
             }
             return null
         }
-        val rendered = waitForFreshStationDetail(service, card.name, 2500L, requireContent = true)
+        val rendered = waitForFreshStationDetail(service, detailStationName, 2500L, requireContent = true)
         if (rendered != null && !isNetworkErrorPage(rendered)) detailSnapshot = rendered
 
-        var merged = StationCardCapturePolicy.read(detailSnapshot, card.name) ?: StationDetail()
+        var merged = StationCardCapturePolicy.read(detailSnapshot, detailStationName) ?: StationDetail()
         if (merged.stationName.isBlank()) {
             merged = merged.copy(stationName = card.name)
         }
-        merged = captureStationCard(service, card.name, merged, timeoutMs = 8000L, maxScrolls = 1)
+        merged = captureStationCard(service, detailStationName, merged, timeoutMs = 8000L, maxScrolls = 1)
         if (stopRequested) return null
         detailSnapshot = service.freshSnapshot() ?: detailSnapshot
         // Read idle/total counts from the station page, then continue to tariff and service fees.
         emit(CollectionState.READING_DETAIL, "读取页面电桩状态，继续采集分时电价", collectedCount, card.name)
         if (detailSnapshot != null && isNetworkErrorPage(detailSnapshot)) {
-            detailSnapshot = recoverDetailNetworkError(service, card.name) ?: run {
+            detailSnapshot = recoverDetailNetworkError(service, detailStationName) ?: run {
                 emit(
                     CollectionState.ERROR,
                     "分时电价前网络异常且刷新失败: ${card.name}",
@@ -1259,7 +1271,7 @@ class CollectionEngine(
         }
         // Allow the existing network-page recovery before declaring the live fields missing.
         if (!StationCardCapturePolicy.isComplete(merged) && detailSnapshot != null) {
-            val observed = StationCardCapturePolicy.read(detailSnapshot, card.name)
+            val observed = StationCardCapturePolicy.read(detailSnapshot, detailStationName)
             if (observed != null) merged = StationCardCapturePolicy.merge(merged, observed)
         }
         logMissingStationCardBeforeTariff(merged, card.name)
@@ -1295,7 +1307,7 @@ class CollectionEngine(
         var priceClickAttempts = 0
         var priceEntry: PriceEntryResult = PriceEntryResult.NotFound()
         if (dialogClosedBeforePrice) {
-        priceEntry = openPriceDetail(service, card.name, priceClickAttempts)
+        priceEntry = openPriceDetail(service, detailStationName, priceClickAttempts)
         if (priceEntry is PriceEntryResult.NotFound && priceEntry.entryClicked) {
             priceClickAttempts += 1
         }
@@ -1308,14 +1320,14 @@ class CollectionEngine(
                     collectedCount,
                     card.name,
                 )
-                if (!service.scrollDetailFromStation(card.name)) {
+                if (!service.scrollDetailFromStation(detailStationName)) {
                     humanDelay(300L, 700L)
-                    service.scrollDetailFromStation(card.name)
+                    service.scrollDetailFromStation(detailStationName)
                 }
                 humanDelay(1800L, 2600L)
                 val scrolledSnapshot = service.snapshot() ?: continue
                 if (isNetworkErrorPage(scrolledSnapshot)) {
-                    val recovered = recoverDetailNetworkError(service, card.name)
+                    val recovered = recoverDetailNetworkError(service, detailStationName)
                     if (recovered == null) {
                         emit(
                             CollectionState.ERROR,
@@ -1327,17 +1339,17 @@ class CollectionEngine(
                         return null
                     }
                     detailSnapshot = recovered
-                    val recoveredParsed = StationCardCapturePolicy.read(recovered, card.name)
+                    val recoveredParsed = StationCardCapturePolicy.read(recovered, detailStationName)
                     if (recoveredParsed != null) {
                         merged = StationCardCapturePolicy.merge(merged, recoveredParsed)
                     }
                     continue
                 }
-                val parsed = StationCardCapturePolicy.read(scrolledSnapshot, card.name)
+                val parsed = StationCardCapturePolicy.read(scrolledSnapshot, detailStationName)
                 if (parsed != null) {
                     merged = StationCardCapturePolicy.merge(merged, parsed)
                 }
-                val assessment = PageAssessor.assess(scrolledSnapshot, card.name)
+                val assessment = PageAssessor.assess(scrolledSnapshot, detailStationName)
                 if (assessment.kind == PageKind.PRICE_DETAIL) {
                     service.globalBack()
                     humanDelay(1000L, 1800L)
@@ -1346,7 +1358,7 @@ class CollectionEngine(
                     break
                 }
                 if (priceEntry is PriceEntryResult.NotFound) {
-                    priceEntry = openPriceDetail(service, card.name, priceClickAttempts)
+                    priceEntry = openPriceDetail(service, detailStationName, priceClickAttempts)
                     if (priceEntry is PriceEntryResult.NotFound && priceEntry.entryClicked) {
                         priceClickAttempts += 1
                     }
@@ -1373,7 +1385,7 @@ class CollectionEngine(
                 )
                 backOneLevel(service)
                 waitForPage(7000, 650) { root ->
-                    val assessment = PageAssessor.assess(root, card.name)
+                    val assessment = PageAssessor.assess(root, detailStationName)
                     assessment.kind == PageKind.DETAIL ||
                         (assessment.expectedStationVisible &&
                             assessment.kind != PageKind.SEARCH_RESULTS &&
@@ -1403,7 +1415,7 @@ class CollectionEngine(
 
         }
 
-        merged = captureStationCard(service, card.name, merged, timeoutMs = 5000L, maxScrolls = 2)
+        merged = captureStationCard(service, detailStationName, merged, timeoutMs = 5000L, maxScrolls = 2)
         if (stopRequested) {
             emit(CollectionState.RETURNING, "已停止，跳过保存", collectedCount, card.name)
             return null
@@ -1819,7 +1831,9 @@ class CollectionEngine(
     ): NodeSnapshot? {
         repeat(2) { attempt ->
             if (attempt > 0) {
-                humanDelay(5000L, 8000L)
+                if (stopRequested) return null
+                logSearchEntryFailure(service, query, "首次等待超时")
+                emit(CollectionState.SCANNING_RESULTS, "搜索页未就绪，在当前任务内恢复并重新提交", collectedCount, query)
                 recoverSearchResults(service, query)
             }
             var snapshot = waitForPage(15000, 850) { root ->
@@ -1996,57 +2010,41 @@ class CollectionEngine(
         if (stopRequested) return false
         if (!ensureAmapAdClosed(service)) return false
         if (!restoreSearchSurface(service)) return false
-        val pageKind = service.freshPageKind()
-        when (pageKind) {
-            PageKind.SEARCH_RESULTS -> {
-                val currentSnapshot = service.freshSnapshot()
-                if (currentSnapshot != null && searchQueryMatches(currentSnapshot, query)) return true
-                val searchBarOpened = service.clickNodeByRegex("搜索框") ||
-                    service.clickTopSearchBar()
-                if (!searchBarOpened) {
-                    AppPreferences.appendLog(context, "未能打开当前搜索框，深链切换搜索: $query")
-                    return false
-                }
-                humanDelay(900L, 1500L)
-            }
-            PageKind.POPUP -> {
-                dismissPopup(service)
-                return false
-            }
-            else -> Unit
-        }
+        val current = service.freshSnapshot()
+        if (current != null && isConfirmedSearchResults(current, query)) return true
 
-        if (pageKind != PageKind.SEARCH_RESULTS) {
-            val searchBarClicked = service.clickNodeByViewId(
+        var inputReady = current?.let { SearchEntryPolicy.searchEditor(it) != null } == true
+        for (attempt in 1..2) {
+            if (inputReady || stopRequested) break
+            if (!ensureAmapAdClosed(service)) return false
+            val clicked = service.clickNodeByViewId(
                 "com.autonavi.minimap:id/maphome_searchbar_bg"
-            )
-            humanDelay(1200L, 2000L)
-            if (!searchBarClicked && !service.clickNodeByRegex("搜索框|搜索地点")) {
-                // A previous recovery may already have opened the search page
-                // without exposing a home-style search bar. Try the visible
-                // input directly instead of replacing a usable editor with a
-                // deep link.
-                if (!service.focusSearchInput()) {
-                    AppPreferences.appendLog(context, "未找到首页搜索框或已打开的搜索输入框，等待深链兜底")
-                    return false
-                }
-                AppPreferences.appendLog(context, "首页搜索入口未识别，继续使用已打开的搜索输入框")
+            ) || service.clickNodeByRegex("搜索框|搜索地点") || service.clickTopSearchBar()
+            if (!clicked) {
+                AppPreferences.appendLog(context, "搜索入口未找到($attempt/2): $query")
             }
-            if (!searchBarClicked) humanDelay(900L, 1500L)
+            // Gesture dispatch only confirms delivery, not that the editor has
+            // appeared. Wait for the actual enabled input on slower phones.
+            inputReady = waitForPage(4500L, 250L) { root ->
+                SearchEntryPolicy.searchEditor(root) != null
+            } != null
+            if (!inputReady && !stopRequested) {
+                AppPreferences.appendLog(context, "搜索输入框尚未就绪($attempt/2)，重新打开: $query")
+            }
         }
-
+        if (stopRequested || !inputReady) return false
         if (!service.focusSearchInput()) {
-            AppPreferences.appendLog(context, "搜索输入框未出现，深链切换搜索: $query")
+            AppPreferences.appendLog(context, "搜索输入框聚焦失败，深链切换搜索: $query")
             return false
         }
-        humanDelay(700L, 1300L)
+        humanDelay(350L, 650L)
 
         var written = false
         for (attempt in 0 until 2) {
             if (service.setFocusedText(query)) {
                 humanDelay(250L, 500L)
                 val inputSnapshot = service.freshSnapshot()
-                written = inputSnapshot != null && searchQueryMatches(inputSnapshot, query)
+                written = inputSnapshot != null && SearchEntryPolicy.hasQueryEditor(inputSnapshot, query)
                 if (written) break
                 val actual = inputSnapshot?.let(::searchBoxQuery).orEmpty()
                 AppPreferences.appendLog(
@@ -2063,90 +2061,64 @@ class CollectionEngine(
             AppPreferences.appendLog(context, "搜索词写入失败，深链切换搜索: $query")
             return false
         }
-        humanDelay(800L, 1400L)
-        val submitted = service.clickSearchSubmitButton() ||
-            service.clickNodeByRegex("^搜索$")
-        if (!submitted) {
-            AppPreferences.appendLog(context, "搜索按钮未生效，深链切换搜索: $query")
-            return false
-        }
-        val confirmed = waitForPage(5000L, 250L) { root ->
-            isConfirmedSearchResults(root, query) ||
-                PageAssessor.assess(root).kind == PageKind.POPUP
-        } != null
-        if (!confirmed) {
-            AppPreferences.appendLog(context, "点击搜索后仍停留在输入框，深链重开: $query")
-        }
-        return confirmed
-    }
-
-    private fun isConfirmedSearchResults(root: NodeSnapshot, query: String): Boolean {
-        if (PageAssessor.assess(root).kind != PageKind.SEARCH_RESULTS) return false
-        // The AMap search editor may be present above stale result cards. A
-        // focused EditText means the keyboard/input page is still active.
-        if (hasFocusedSearchInput(root)) return false
-        val queryApplied = searchQueryMatches(root, query)
-        val targetVisible = StationMatcher.bestMatch(root, query) != null
-        return queryApplied || targetVisible
-    }
-
-    private fun hasFocusedSearchInput(root: NodeSnapshot): Boolean {
-        fun walk(node: NodeSnapshot): Boolean {
-            if (node.className == "android.widget.EditText" &&
-                node.enabled && node.focused && node.bounds.isValid
-            ) return true
-            return node.children.any(::walk)
-        }
-        return walk(root)
-    }
-
-    private fun searchBoxQuery(root: NodeSnapshot): String? {
-        val prefix = Regex("^搜索框[，,：:]\\s*(.*)$")
-        var topBarText: String? = null
-        fun walk(node: NodeSnapshot): String? {
-            val description = node.contentDescription.trim()
-            val match = prefix.find(description)
-            if (match != null && match.groupValues[1].isNotBlank()) return match.groupValues[1].trim()
-            val bounds = node.bounds
-            if (topBarText == null &&
-                node.text.isNotBlank() &&
-                bounds.top in 70..260 &&
-                bounds.bottom <= 300 &&
-                bounds.left >= 80 &&
-                bounds.right >= 500 &&
-                node.text !in setOf("搜索", "返回", "关闭")
-            ) {
-                topBarText = node.text.trim()
+        humanDelay(500L, 800L)
+        for (attempt in 1..2) {
+            if (stopRequested) return false
+            val submitted = service.clickSearchSubmitButton() || service.clickNodeByRegex("^搜索$")
+            if (!submitted) {
+                AppPreferences.appendLog(context, "搜索按钮未生效($attempt/2): $query")
             }
-            node.children.forEach { child ->
-                walk(child)?.let { return it }
+            val result = waitForPage(5000L, 250L) { root ->
+                isConfirmedSearchResults(root, query) ||
+                    PageAssessor.assess(root).kind == PageKind.POPUP
             }
-            return null
+            if (result != null) return true
+            if (stopRequested) return false
+            val root = service.freshSnapshot()
+            // Only resubmit the verified query; never press Search against a
+            // different station or use stale list cards under an active input.
+            if (root == null || !SearchEntryPolicy.hasQueryEditor(root, query)) break
+            AppPreferences.appendLog(context, "仍停在搜索输入页($attempt/2)，重新提交当前站名: $query")
         }
-        return walk(root) ?: topBarText
+        logSearchEntryFailure(service, query, "提交搜索")
+        return false
     }
 
-    private fun searchQueryMatches(root: NodeSnapshot, query: String): Boolean {
-        val displayed = searchBoxQuery(root) ?: return false
-        val expectedNormalized = StationNameNormalizer.normalize(query)
-        val displayedNormalized = StationNameNormalizer.normalize(displayed)
-        // Do not use contains here. For example, a stale query such as
-        // "A站点%%%%" contains "A站点" and would make the caller believe the
-        // new search was already submitted, so the search button is skipped.
-        return displayedNormalized == expectedNormalized
+    private fun logSearchEntryFailure(service: ChargingAccessibilityService, query: String, stage: String) {
+        val root = service.freshSnapshot()
+        AppPreferences.appendLog(context,
+            "搜索页面未就绪[$stage]: kind=${root?.let { PageAssessor.assess(it).kind }} " +
+                "editor=${root?.let { SearchEntryPolicy.searchEditor(it) != null }} " +
+                "focused=${root?.let(::hasFocusedSearchInput)} " +
+                "actual=${root?.let(::searchBoxQuery)} expected=$query")
     }
+
+    private fun isConfirmedSearchResults(root: NodeSnapshot, query: String): Boolean =
+        SearchEntryPolicy.isConfirmedSearchResults(root, query)
+
+    private fun hasFocusedSearchInput(root: NodeSnapshot): Boolean =
+        SearchEntryPolicy.hasFocusedSearchInput(root)
+
+    private fun searchBoxQuery(root: NodeSnapshot): String? = SearchEntryPolicy.searchBoxQuery(root)
+
+    private fun searchQueryMatches(root: NodeSnapshot, query: String): Boolean =
+        SearchEntryPolicy.queryMatches(root, query)
 
     private suspend fun recoverSearchResults(service: ChargingAccessibilityService, query: String) {
         if (!restoreSearchSurface(service)) return
         when (service.freshPageKind()) {
             PageKind.SEARCH_RESULTS -> {
                 val snapshot = service.freshSnapshot()
-                if (snapshot != null && searchQueryMatches(snapshot, query)) return
+                if (snapshot != null && isConfirmedSearchResults(snapshot, query)) return
                 if (!openSearchViaSearchBar(service, query)) service.openAmapSearch(query)
             }
             PageKind.POPUP -> dismissPopup(service)
             PageKind.HOME -> openSearchFromHome(service, query)
-            else -> clickBackToSearch(service)
+            else -> {
+                // UNKNOWN is also used by AMap's native editor/suggestion page.
+                // Continue typing/submitting there rather than backing out.
+                if (!openSearchViaSearchBar(service, query)) service.openAmapSearch(query)
+            }
         }
     }
 

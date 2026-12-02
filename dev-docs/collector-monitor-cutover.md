@@ -10,7 +10,7 @@
 | 原 station-dashboard 的 Nginx server | 保留监听端口、域名、TLS、root、原 /api/ 反代和其他路由，仅增加新版页面与监控 API 路由 |
 | station-dashboard Go 服务，端口 8088 | 保持运行，不停止、不重启、不替换二进制或配置 |
 | 日报与 EVCS | 保留现有数据库、定时任务、模型配置、接口及日报名单；不触发历史重生成 |
-| 手机 | 更新百度 0.1.75（versionCode 76）、高德 0.1.42.28（versionCode 70），保留 App 数据 |
+| 手机 | 更新百度 0.1.79（versionCode 80）、高德 0.1.42.30（versionCode 72），保留 App 数据 |
 | 正式任务 | 百度 1080、高德 138，共 1218；不再次迁移、不重建批次、不清进度 |
 
 日报服务原目录为 /opt/evcs-station-dashboard/backend，其环境文件、数据库连接和冻结的 1146 站日报范围与采集的 1218 站是两套用途，均保留现状。

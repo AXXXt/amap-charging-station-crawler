@@ -10,7 +10,11 @@ data class StationMatch(
     val centerY: Int,
     val description: String,
     val values: List<String> = emptyList(),
-)
+    val isNameAlias: Boolean = false,
+) {
+    /** Only a complete, address-verified alias may replace the name used to check detail pages. */
+    fun detailStationName(requestedName: String): String = if (isNameAlias) description else requestedName
+}
 
 object StationMatcher {
     private val excludedKeywords = listOf(
@@ -35,6 +39,7 @@ object StationMatcher {
     )
 
     private const val MIN_PARTIAL_MATCH_LENGTH = 6
+    private const val NAME_ALIAS_SCORE = 600
 
     fun listViewport(root: NodeSnapshot): com.tigercode.evcollector.core.model.Rect? {
         var best: NodeSnapshot? = null
@@ -135,7 +140,7 @@ object StationMatcher {
                 val label = description.ifEmpty { text }
                 val values = collectText(node)
                 if (isStationCard(node, label, values, null, root.bounds)) {
-                    val score = stationMatchScore(stationName, label)
+                    val score = stationMatchScore(stationName, label, expectedAddress, values)
                     if (score > 0 && node.bounds.isValid) {
                         val candidate = StationMatch(
                             score = score,
@@ -143,6 +148,7 @@ object StationMatcher {
                             centerY = node.bounds.centerY,
                             description = label,
                             values = listOf(values),
+                            isNameAlias = score == NAME_ALIAS_SCORE,
                         )
                         val rank = candidateRank(score, addressShingles, values)
                         if (best == null || rank > bestRank) {
@@ -198,7 +204,11 @@ object StationMatcher {
      * station name and an address, so the stricter result-card checks used by
      * [bestMatch] must not be applied here.
      */
-    fun bestSuggestionMatch(root: NodeSnapshot, stationName: String): StationMatch? {
+    fun bestSuggestionMatch(
+        root: NodeSnapshot,
+        stationName: String,
+        expectedAddress: String = "",
+    ): StationMatch? {
         val allNodes = mutableListOf<NodeSnapshot>()
         fun collect(node: NodeSnapshot) {
             allNodes.add(node)
@@ -223,7 +233,8 @@ object StationMatcher {
                     val hasStationName =
                         (label.contains("充") && label.contains("站")) || label.contains("电站")
                     if (hasStationName) {
-                        val score = stationMatchScore(stationName, label)
+                        val values = collectText(node)
+                        val score = stationMatchScore(stationName, label, expectedAddress, values)
                         if (score > 0) {
                             val poiLike = node.bounds.height >= 80 || hasActionSibling(node, allNodes)
                             candidates.add(
@@ -233,7 +244,8 @@ object StationMatcher {
                                         centerX = node.bounds.centerX,
                                         centerY = node.bounds.centerY,
                                         description = label,
-                                        values = listOf(collectText(node)),
+                                        values = listOf(values),
+                                        isNameAlias = score == NAME_ALIAS_SCORE,
                                     ),
                                     poiLike = poiLike,
                                     height = node.bounds.height,
@@ -317,7 +329,12 @@ object StationMatcher {
         return values.joinToString("\n")
     }
 
-    private fun stationMatchScore(targetLabel: String, candidateLabel: String): Int {
+    private fun stationMatchScore(
+        targetLabel: String,
+        candidateLabel: String,
+        expectedAddress: String,
+        candidateText: String,
+    ): Int {
         if (StationNameNormalizer.isUnqualifiedMatchCandidate(targetLabel, candidateLabel)) return 0
         val targetName = StationNameNormalizer.normalize(targetLabel)
         val candidateName = StationNameNormalizer.normalize(candidateLabel)
@@ -327,6 +344,7 @@ object StationMatcher {
         return when {
             targetName in candidateName -> 800 + targetName.length
             candidateName in targetName -> 700 + candidateName.length
+            StationNameAliasMatcher.matches(targetLabel, candidateLabel, expectedAddress, candidateText) -> NAME_ALIAS_SCORE
             else -> 0
         }
     }

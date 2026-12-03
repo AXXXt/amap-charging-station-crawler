@@ -163,13 +163,17 @@ def run(conn, table, job, rows, invalidate):
         conn.close()
 
 
-def latest(connect, page):
-    """Paginate the confirmed snapshot, including stations no longer on the live list."""
+def latest(connect, page, job_id=None, changed_only=False):
+    """Read one confirmed job (latest by default), with filtering before pagination."""
     page_size = 50
     conn = connect()
     try:
         with conn.cursor() as cur:
-            cur.execute(f'SELECT job_id,created_ms FROM {TABLE} ORDER BY created_ms DESC,job_id DESC LIMIT 1')
+            cur.execute('START TRANSACTION READ ONLY')
+            if job_id is None:
+                cur.execute(f'SELECT job_id,created_ms FROM {TABLE} ORDER BY created_ms DESC,job_id DESC LIMIT 1')
+            else:
+                cur.execute(f'SELECT job_id,created_ms FROM {TABLE} WHERE job_id=%s LIMIT 1', (job_id,))
             last = cur.fetchone()
             if not last:
                 return None
@@ -177,7 +181,8 @@ def latest(connect, page):
             cur.execute(f'SELECT status,COUNT(*) AS n FROM {TABLE} WHERE job_id=%s GROUP BY status', (job,))
             counts = {r['status']: int(r['n']) for r in cur.fetchall()}
             total = sum(counts.values())
-            pages = max(1, (total + page_size - 1) // page_size)
+            matched = counts.get('CHANGED', 0) if changed_only else total
+            pages = max(1, (matched + page_size - 1) // page_size)
             page = min(max(1, page), pages)
             running = False
             interrupted = False
@@ -187,7 +192,8 @@ def latest(connect, page):
                 interrupted = not running
                 if interrupted:
                     counts['SKIPPED'] = counts.get('SKIPPED', 0) + counts.pop('PENDING')
-            cur.execute(f'''SELECT platform,old_name,map_name,status,reason FROM {TABLE} WHERE job_id=%s
+            status_filter = " AND status='CHANGED'" if changed_only else ""
+            cur.execute(f'''SELECT platform,old_name,map_name,status,reason FROM {TABLE} WHERE job_id=%s{status_filter}
                             ORDER BY platform,old_name,source_key LIMIT %s OFFSET %s''',
                         (job, page_size, (page - 1) * page_size))
             items = []
@@ -198,7 +204,7 @@ def latest(connect, page):
                               'status': row['status'], 'reason': row['reason']})
             return {'jobId': job, 'startedAt': int(last['created_ms']) // 1000, 'counts': counts,
                     'running': running, 'interrupted': interrupted, 'total': total, 'items': items,
-                    'page': page, 'pages': pages}
+                    'matched': matched, 'page': page, 'pages': pages, 'pageSize': page_size}
     except pymysql.ProgrammingError as exc:
         if exc.args[0] == 1146:  # Opening the page does not create tables.
             return None

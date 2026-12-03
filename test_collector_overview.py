@@ -2,6 +2,8 @@
 import os
 from datetime import datetime
 import unittest
+
+import pymysql
 from unittest.mock import MagicMock, patch
 
 from fastapi import FastAPI
@@ -84,13 +86,16 @@ class OverviewAggregationTests(unittest.TestCase):
         self.assertEqual(3, monitor.list_outstanding(next_day)["total"])
 
     def test_rounds_keep_platform_durations_separate_and_include_pauses(self):
-        rounds = [dict(batch_id=10, scope_key=BAIDU, round_id=10, round_no=36, status="RUNNING",
+        rounds = [dict(batch_id=10, scope_key=BAIDU, round_id=10, round_no=1000085, display_number=32, status="RUNNING",
                        is_current=1, started_at=CUTOFF - 7200, finished_at=None),
-                  dict(batch_id=10, scope_key=BAIDU, round_id=8, round_no=35, status="COMPLETED",
+                  dict(batch_id=10, scope_key=BAIDU, round_id=8, round_no=1000084, display_number=31, status="COMPLETED",
                        is_current=0, started_at=CUTOFF - 20000, finished_at=CUTOFF - 8000),
-                  dict(batch_id=11, scope_key=AMAP, round_id=11, round_no=18, status="RUNNING",
+                  dict(batch_id=11, scope_key=AMAP, round_id=11, round_no=1000097, display_number=53, status="RUNNING",
                        is_current=1, started_at=CUTOFF - 3 * 86400, finished_at=None)]
         stats = monitor.summarize_ingestion(CUTOFF, members(), [], [], True, rounds=rounds)
+        self.assertEqual((32, 31, 53), (stats["rounds"]["BAIDU"]["current"]["displayNumber"],
+                                       stats["rounds"]["BAIDU"]["lastCompleted"]["displayNumber"],
+                                       stats["rounds"]["AMAP"]["current"]["displayNumber"]))
         self.assertEqual(7200, stats["rounds"]["BAIDU"]["current"]["elapsedSeconds"])
         self.assertEqual(12000, stats["rounds"]["BAIDU"]["lastCompleted"]["elapsedSeconds"])
         self.assertEqual(3 * 86400, stats["rounds"]["AMAP"]["current"]["elapsedSeconds"])
@@ -116,19 +121,32 @@ class OverviewAggregationTests(unittest.TestCase):
     def test_read_only_queries_include_names_rounds_and_all_round_supplement_backlog(self):
         connection = MagicMock()
         cursor = connection.cursor.return_value.__enter__.return_value
-        cursor.fetchone.side_effect = [{"cutoff": CUTOFF}, {"exists": 1}]
+        cursor.fetchone.side_effect = [{"cutoff": CUTOFF}, {"exists": 1}, {"n": 2986}, {"n": 3045}]
         cursor.fetchall.side_effect = [members(), [], [], [], []]
         stats = monitor.read_ingestion(lambda: connection, "dynamic_history")
         queries = [call.args[0] for call in cursor.execute.call_args_list]
         self.assertIn("s.station_name", queries[2])
-        self.assertIn("previous.status = 'COMPLETED'", queries[-2])
-        self.assertIn("TIMESTAMPDIFF", queries[-2])
-        self.assertIn("s.status IN (0, 1, 2)", queries[-1])
-        self.assertNotIn("current_round", queries[-1])
+        rounds = next(query for query in queries if "AS display_number" in query)
+        cross = next(query for query in queries if "AS failed_today" in query)
+        self.assertIn("previous.status = 'COMPLETED'", rounds)
+        self.assertIn("TIMESTAMPDIFF", rounds)
+        self.assertIn("s.status IN (0, 1, 2)", cross)
+        self.assertNotIn("current_round", cross)
+        self.assertEqual({"tasks": 2986, "archive": 3045}, stats["catalogs"])
+        self.assertEqual(3, stats["total"]["today"]["stationsInScope"])
         self.assertEqual(3, monitor.list_outstanding(stats)["total"])
         connection.commit.assert_not_called()
         connection.rollback.assert_called_once()
         connection.close.assert_called_once()
+
+
+class StationCatalogTests(unittest.TestCase):
+    def test_missing_data_source_and_real_zero_are_independent(self):
+        cursor = MagicMock()
+        for code in (1142, 1146):
+            cursor.execute.side_effect = [pymysql.ProgrammingError(code, "catalog unavailable"), None]
+            cursor.fetchone.return_value = {"n": 0}
+            self.assertEqual({"tasks": None, "archive": 0}, monitor.catalog_sizes(cursor, "result"))
 
 
 class OverviewHttpTests(unittest.TestCase):
@@ -158,6 +176,17 @@ class OverviewHttpTests(unittest.TestCase):
         self.assertNotIn("outstandingToday", data)
         for field in ("total", "rounds", "roundCoverage", "supplement", "supplementTasks"):
             self.assertIn(field, data)
+
+    def test_station_catalog_requires_auth_and_only_allows_known_sources(self):
+        endpoint = "/api/v1/collector-monitor/station-catalog"
+        self.assertEqual(401, self.client.get(endpoint, params={"catalog": "tasks"}).status_code)
+        for params in ({"catalog": "other"}, {"catalog": "archive", "page": 0}):
+            self.assertEqual(422, self.client.get(endpoint, headers=KEY, params=params).status_code)
+        with patch.object(monitor, "read_catalog_page", return_value={"items": []}) as reader:
+            response = self.client.get(endpoint, headers=KEY, params={"catalog": "tasks", "page": 4, "q": "郑州"})
+            self.assertEqual(200, response.status_code)
+            self.assertEqual("no-store", response.headers["Cache-Control"])
+            self.assertEqual(("tasks", 4, "郑州"), reader.call_args.args[-3:])
 
     def test_unavailable_list_returns_error_instead_of_empty_success(self):
         with patch.object(api_server, "_monitor_ingestion", return_value={"outstandingToday": None}):

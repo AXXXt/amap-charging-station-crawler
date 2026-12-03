@@ -9,6 +9,7 @@ import time
 import fleet_control
 from typing import Literal, Optional
 
+import pymysql
 from pydantic import BaseModel, Field
 
 from site_exploration_bridge import quote_identifier
@@ -29,7 +30,87 @@ def midnight(stamp):
     return int(datetime.fromtimestamp(stamp, SHANGHAI).replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
 
 
-def read_ingestion(connect, history_table):
+DEFAULT_RESULT_TABLE = "site_exploration_charging_station_result"
+CATALOG_PAGE_SIZE = 50
+
+
+def catalog_source(catalog, result_table):
+    # Both keys are unique station identities in their respective source tables.
+    if catalog == "tasks":
+        return "henan_heavy_truck_charging_station_task", "task_key", "station_name", "address"
+    if catalog == "archive":
+        table = quote_identifier(result_table, "station result table")
+        return (table, "source_key", "COALESCE(NULLIF(matched_station_name,''),requested_name)",
+                "COALESCE(NULLIF(collected_address,''),source_address)")
+    raise ValueError("UNKNOWN_STATION_CATALOG")
+
+
+def catalog_sizes(cursor, result_table):
+    counts = {}
+    for catalog in ("tasks", "archive"):
+        table, key, _, _ = catalog_source(catalog, result_table)
+        try:
+            cursor.execute(f"SELECT COUNT(*) AS n FROM {table} WHERE {key} <> ''")
+            counts[catalog] = int(cursor.fetchone()["n"])
+        except pymysql.MySQLError as exc:
+            if exc.args[0] not in (1142, 1146):
+                raise
+            counts[catalog] = None  # An unavailable catalog must not erase day/round metrics.
+    return counts
+
+
+def read_catalog_page(connect, result_table, catalog, page, query=""):
+    table, key, name, address = catalog_source(catalog, result_table)
+    where = f"FROM {table} WHERE {key} <> ''"
+    args = ()
+    if query.strip():
+        where += f" AND LOCATE(%s, CONCAT_WS(' ', {name}, city, district, {address})) > 0"
+        args = (query.strip(),)
+    conn = connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("START TRANSACTION READ ONLY")
+            cur.execute(f"SELECT COUNT(*) AS n {where}", args)
+            total = int(cur.fetchone()["n"])
+            pages = max(1, (total + CATALOG_PAGE_SIZE - 1) // CATALOG_PAGE_SIZE)
+            page = min(max(1, page), pages)
+            cur.execute(f"""SELECT {name} AS name, city, district, {address} AS address {where}
+                            ORDER BY city, district, name, {key} LIMIT %s OFFSET %s""",
+                        (*args, CATALOG_PAGE_SIZE, (page - 1) * CATALOG_PAGE_SIZE))
+            return {"items": cur.fetchall(), "total": total, "page": page, "pages": pages,
+                    "pageSize": CATALOG_PAGE_SIZE}
+    finally:
+        conn.close()
+
+
+def read_rounds(cursor):
+    # Main rounds advance independently; the previous round can still have
+    # supplements in flight. These UTC DATETIME fields are not session time.
+    cursor.execute("""
+        SELECT b.id AS batch_id, b.scope_key, r.id AS round_id, r.round_no, r.status,
+               r.round_no = b.current_round AS is_current,
+               CASE WHEN r.started_at IS NOT NULL THEN (
+                   SELECT COUNT(*) FROM station_monitor_round started
+                    WHERE started.batch_id = r.batch_id AND started.started_at IS NOT NULL
+                      AND started.round_no <= r.round_no
+               ) END AS display_number,
+               TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', r.started_at) AS started_at,
+               TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', r.finished_at) AS finished_at
+          FROM station_monitor_batch b
+          JOIN station_monitor_round r ON r.batch_id = b.id
+           AND (r.round_no = b.current_round OR r.id = (
+               SELECT previous.id FROM station_monitor_round previous
+                WHERE previous.batch_id = b.id AND previous.round_no < b.current_round
+                  AND previous.status = 'COMPLETED' AND previous.started_at IS NOT NULL
+                  AND previous.finished_at IS NOT NULL
+                ORDER BY previous.round_no DESC LIMIT 1
+           ))
+         WHERE b.status = 'ACTIVE' AND b.scope_key IN (%s, %s)
+    """, tuple(SCOPES))
+    return cursor.fetchall()
+
+
+def read_ingestion(connect, history_table, result_table=DEFAULT_RESULT_TABLE):
     table = quote_identifier(history_table, "dynamic history table")
     conn = connect()
     try:
@@ -96,24 +177,7 @@ def read_ingestion(connect, history_table):
                  GROUP BY h.source_key, h.device_id, collector_scope
             """, (*scope_args, cutoff))
             latest = cursor.fetchall()
-            # Main rounds advance independently; the previous round can still have
-            # supplements in flight. These UTC DATETIME fields are not session time.
-            cursor.execute("""
-                SELECT b.id AS batch_id, b.scope_key, r.id AS round_id, r.round_no, r.status,
-                       r.round_no = b.current_round AS is_current,
-                       TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', r.started_at) AS started_at,
-                       TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', r.finished_at) AS finished_at
-                  FROM station_monitor_batch b
-                  JOIN station_monitor_round r ON r.batch_id = b.id
-                   AND (r.round_no = b.current_round OR r.id = (
-                       SELECT previous.id FROM station_monitor_round previous
-                        WHERE previous.batch_id = b.id AND previous.round_no < b.current_round
-                          AND previous.status = 'COMPLETED' AND previous.finished_at IS NOT NULL
-                        ORDER BY previous.round_no DESC LIMIT 1
-                   ))
-                 WHERE b.status = 'ACTIVE' AND b.scope_key IN (%s, %s)
-            """, tuple(SCOPES))
-            rounds = cursor.fetchall()
+            rounds = read_rounds(cursor)
             supplement_tasks = None
             if has_supplements:
                 cursor.execute("""
@@ -132,8 +196,9 @@ def read_ingestion(connect, history_table):
                      GROUP BY b.id, b.scope_key, s.target_scope_key
                 """, (midnight(cutoff), cutoff, *SCOPES, *SCOPES, cutoff, midnight(cutoff), cutoff))
                 supplement_tasks = cursor.fetchall()
+            catalogs = catalog_sizes(cursor, result_table)
         return summarize_ingestion(cutoff, membership, receipts, latest, has_supplements,
-                                   rounds=rounds, supplement_tasks=supplement_tasks)
+                                   rounds=rounds, supplement_tasks=supplement_tasks, catalogs=catalogs)
     finally:
         try:
             conn.rollback()
@@ -173,7 +238,8 @@ def summarize_round_times(cutoff, rounds, batches, ready):
         start, finish = row.get("started_at"), row.get("finished_at")
         end = finish if finish is not None else cutoff
         elapsed = end - start if start is not None and start <= end <= cutoff else None
-        record = {"id": row["round_id"], "number": row["round_no"], "status": row["status"],
+        record = {"id": row["round_id"], "number": row["round_no"], "displayNumber": row.get("display_number"),
+                  "status": row["status"],
                   "startedAt": start, "finishedAt": finish, "elapsedSeconds": elapsed}
         if row["is_current"]:
             result[platform]["current"] = record
@@ -196,7 +262,7 @@ def summarize_supplement_tasks(rows, batches, ready):
 
 
 def summarize_ingestion(cutoff, membership, receipts, latest, has_supplements, *,
-                        rounds=None, supplement_tasks=None):
+                        rounds=None, supplement_tasks=None, catalogs=None):
     batches = {platform: set() for platform in PLATFORMS}
     members = {platform: set() for platform in PLATFORMS}
     for row in membership:
@@ -303,6 +369,7 @@ def summarize_ingestion(cutoff, membership, receipts, latest, has_supplements, *
         "platforms": {p: section(platform_rows[p], len(confirmed[p])) if ready[p] else None for p in PLATFORMS},
         "total": section(all_formal_rows, len(ownership)) if all_ready else None,
         "roundCoverage": summarize_round_coverage(membership, confirmed, ready),
+        "catalogs": catalogs,
         "rounds": summarize_round_times(cutoff, rounds, batches, ready),
         "supplementTasks": summarize_supplement_tasks(supplement_tasks, batches, ready),
         "outstandingToday": outstanding_today,

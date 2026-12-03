@@ -97,6 +97,11 @@ h2 { font-size: 16px; font-weight: 640; line-height: 1.3; }
 .tab-row button[aria-pressed="true"] { color: var(--ink); }
 .collection-overview { margin-bottom: var(--gap); }
 .collection-overview h3 { margin: 0; font-size: 13px; font-weight: 500; }
+.scope-strip { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 22px; padding: 7px 18px; border-top: 1px solid var(--border); color: var(--muted); font-size: 12px; }
+.scope-strip button { padding: 4px 0; min-height: 28px; background: none; border: 0; border-radius: 0; color: var(--accent); font-size: inherit; }
+.scope-strip button:hover:not(:disabled) { text-decoration: underline; text-underline-offset: 3px; }
+.scope-strip strong { font-size: 15px; font-weight: 600; }
+.scope-strip > span strong { color: var(--ink); }
 /* Three summary columns (1.35 + 1 + 1fr), with shared rules, fill the panel. */
 .day-summary { display: grid; grid-template-columns: 1.35fr 1fr 1fr; border-top: 1px solid var(--border); }
 .day-summary > * { min-width: 0; padding: 14px 18px; }
@@ -169,7 +174,8 @@ h2 { font-size: 16px; font-weight: 640; line-height: 1.3; }
 #review-items li { display: grid; grid-template-columns: 7em minmax(0, 1fr) minmax(10em, .7fr); gap: 4px 12px; padding: 8px 0; border-top: 1px solid var(--rule); overflow-wrap: anywhere; }
 #review-results .list-pagination { padding-inline: 0; }
 @media (max-width: 620px) {
-  .stale-entry, .review-tools { padding-inline: 12px; }
+  .stale-entry, .review-tools, .scope-strip { padding-inline: 12px; }
+  .scope-strip { gap: 1px 16px; }
   #review-items li { grid-template-columns: 1fr; }
 }
 .list-status { padding: 10px 18px; color: var(--muted); font-size: 12px; }
@@ -307,6 +313,21 @@ td { font-size: 13px; }
 .log-detail p + p { margin-top: 4px; }
 footer { margin-top: 13px; color: var(--muted); font-size: 12px; }
 dialog { width: min(440px, calc(100% - 32px)); padding: 22px; color: var(--ink); background: var(--surface); border: 1px solid var(--control); border-radius: 8px; }
+#station-list-dialog { width: min(650px, calc(100% - 24px)); max-height: min(78vh, 700px); max-height: min(80dvh, 700px); padding: 0; }
+#station-list-dialog[open] { display: flex; flex-direction: column; }
+.station-list-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 18px 0; }
+#station-list-summary { margin: 5px 18px 12px; }
+#station-list-filter { display: flex; gap: 8px; padding: 0 18px 12px; }
+#station-list-filter input { min-width: 0; flex: 1; margin: 0; }
+#station-list-filter button { flex: none; white-space: nowrap; }
+#station-list-items { overflow-y: auto; overscroll-behavior: contain; min-height: 0; margin: 0; padding: 0 18px; list-style: none; }
+#station-list-items li { border-top: 1px solid var(--rule); padding: 10px 0; overflow-wrap: anywhere; }
+#station-list-items strong { font-weight: 600; }
+#station-list-items .cell-note { display: block; font-size: 12px; color: var(--muted); }
+#station-list-items .rename-arrow { color: var(--muted); white-space: pre; }
+#station-list-items .rename-owner { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.station-list-empty { padding: 12px 18px 20px; color: var(--muted); }
+#station-list-dialog > .list-pagination { flex: none; }
 dialog::backdrop { background: rgb(25 41 64 / 25%); }
 dialog h2 { font-size: 19px; }
 dialog p { color: var(--muted); margin-top: 7px; }

@@ -106,6 +106,7 @@ function apply(result) {
   failure = false;
   render();
   if (isOutstandingPage()) loadOutstanding();
+  checkSubmittedReview();
 }
 
 async function refresh({ resetLogs = false, force = false } = {}) {
@@ -123,9 +124,11 @@ async function refresh({ resetLogs = false, force = false } = {}) {
     if (error.status === 401) {
       connected = false;
       key = '';
+      clearReviewSession();
       showAuth();
     }
     render();
+    if (connected) checkSubmittedReview();
   }
 }
 
@@ -234,6 +237,12 @@ function duration(seconds) {
 function renderOverview(ingestion) {
   const today = ingestion?.total?.today;
   setText('today-window', ingestion ? at(ingestion.dayStart, date) + ' · 00:00–' + at(ingestion.cutoff) : '北京时间 · 等待入库数据');
+  for (const kind of ['tasks', 'archive']) {
+    const count = ingestion?.catalogs?.[kind];
+    setText('catalog-' + kind + '-count', digits(count));
+    $('catalog-' + kind).disabled = count == null;
+  }
+  setText('formal-count', digits(today?.stationsInScope));
   setText('today-stations', digits(today?.stations));
   setText('scope-stations', digits(today?.stationsInScope));
   setText('today-outstanding', digits(today?.outstanding));
@@ -266,14 +275,16 @@ function renderOverview(ingestion) {
     if (!daily) { missing.removeAttribute('href'); missing.setAttribute('aria-disabled', 'true'); }
     day.append(missing);
     const running = element('div', null, 'platform-round');
-    running.append(element('span', current ? '第 ' + digits(current.number) + ' 轮 · ' + (current.finishedAt ? '本轮已结束' : '本轮进行中') : '当前轮次', 'small-label'));
+    const ordinal = current?.displayNumber != null ? '第 ' + digits(current.displayNumber) + ' 轮 · ' : '';
+    const roundState = current?.finishedAt ? '本轮已结束' : current?.startedAt ? '本轮进行中' : '等待开轮';
+    running.append(element('span', current ? ordinal + roundState : '当前轮次', 'small-label'));
     const elapsed = current?.elapsedSeconds ?? (coverage?.startedAt ? ingestion.cutoff - coverage.startedAt : null);
     running.append(element('strong', (current?.finishedAt ? '本轮用时 ' : '已用时 ') + duration(elapsed), 'digits'));
     running.append(element('span', coverage ? '主任务已入库 ' + digits(coverage.stations) + ' / ' + digits(coverage.stationsInScope) + ' 站' : '本轮入库统计暂不可用', 'cell-note digits'));
     const startAt = current?.startedAt ?? coverage?.startedAt;
     running.append(element('span', startAt ? at(startAt, roundTime) + ' 开始' : '开始时间待核实', 'cell-note digits'));
     const completed = element('div', null, 'platform-previous');
-    completed.append(element('span', previous ? '上一轮 · 第 ' + digits(previous.number) + ' 轮' : '上一轮主任务', 'small-label'));
+    completed.append(element('span', previous?.displayNumber != null ? '上一轮 · 第 ' + digits(previous.displayNumber) + ' 轮' : '上一轮主任务', 'small-label'));
     completed.append(element('strong', previous ? '用时 ' + duration(previous.elapsedSeconds) : times ? '暂无已结束轮次' : '耗时暂不可用', 'digits'));
     if (previous) completed.append(element('span', at(previous.startedAt, roundTime) + '–' + at(previous.finishedAt, roundTime), 'cell-note digits'));
     row.append(owner, day, running, completed);
@@ -324,6 +335,122 @@ let reviewSending = false;
 let reviewMessage = '';
 let confirmation = null;
 let unacknowledged = null;
+const reviewStorageKey = 'collector-monitor.pending-name-review';
+let awaitedReview = null;
+try {
+  const saved = sessionStorage.getItem(reviewStorageKey);
+  if (/^[0-9a-f]{32}$/.test(saved)) awaitedReview = saved;
+} catch { /* Storage is optional. */ }
+let checkingReview = null;
+let stationList = null;
+let listRequestNumber = 0;
+const listTitles = { tasks: '原始任务站点', archive: '全库站点档案', changed: '成功更名站点' };
+
+function rememberReview(id) {
+  awaitedReview = id;
+  try {
+    if (id) sessionStorage.setItem(reviewStorageKey, id);
+    else sessionStorage.removeItem(reviewStorageKey);
+  } catch { /* Polling still works until the page is reloaded. */ }
+}
+
+function presentStationList(data) {
+  const { kind, query } = stationList;
+  const changed = kind === 'changed';
+  const count = changed ? data.matched : data.total;
+  stationList.page = data.page;
+  const summary = changed
+    ? (data.interrupted ? '核名中断' : '核名完成') + ' · 本次名单 ' + digits(data.total) + ' 站，成功更名 ' + digits(count) + ' 站'
+    : (query ? '符合搜索条件 ' : '共 ') + digits(count) + (kind === 'archive' ? ' 份档案' : ' 个站点');
+  setText('station-list-summary', summary);
+  const items = $('station-list-items');
+  items.replaceChildren(...data.items.map(item => {
+    const li = element('li');
+    if (changed) {
+      li.append(element('span', item.before), element('span', ' => ', 'rename-arrow'), element('strong', item.mapName),
+        element('span', '（归属' + platformNames[item.platform] + '任务）', 'rename-owner'));
+    } else {
+      li.append(element('strong', item.name || '未登记站名'),
+        element('span', [item.city, item.district, item.address].filter(Boolean).join(' · ') || '暂无地址', 'cell-note'));
+    }
+    return li;
+  }));
+  items.scrollTop = 0;
+  items.hidden = count === 0;
+  message('station-list-empty', count ? '' : changed ? '本次没有成功更名的站点。' : '没有符合条件的站点。');
+  setText('station-list-page', '第 ' + digits(data.page) + ' / ' + digits(data.pages) + ' 页 · 每页 ' + data.pageSize + ' 条');
+  $('station-list-prev').disabled = data.page <= 1;
+  $('station-list-next').disabled = data.page >= data.pages;
+}
+
+async function loadStationList(page = 1) {
+  if (!stationList) return;
+  const number = ++listRequestNumber;
+  const { kind, jobId, query } = stationList;
+  const changed = kind === 'changed';
+  const params = new URLSearchParams(changed ? { jobId, changedOnly: 'true', page } : { catalog: kind, q: query, page });
+  setText('station-list-summary', '正在读取名单…');
+  $('station-list-items').replaceChildren();
+  message('station-list-empty', '');
+  setText('station-list-page', '');
+  stationList.requestedPage = page;
+  $('station-list-retry').hidden = true;
+  $('station-list-prev').disabled = $('station-list-next').disabled = true;
+  try {
+    const response = await request((changed ? '/name-review?' : '/station-catalog?') + params);
+    if (number !== listRequestNumber || !stationList || !connected) return;
+    presentStationList(changed ? response.review : response);
+  } catch (error) {
+    if (number !== listRequestNumber || !stationList || !connected) return;
+    if (error.status === 401) {
+      connected = false; key = ''; snapshot = null; clearReviewSession(); showAuth(); render();
+      return;
+    }
+    setText('station-list-summary', '名单读取失败，请重新读取。');
+    $('station-list-retry').hidden = false;
+  }
+}
+
+function openStationList(kind, jobId = null, firstPage = null) {
+  if (!connected) return;
+  stationList = { kind, jobId, page: 1, query: '' };
+  setText('station-list-title', listTitles[kind]);
+  $('station-list-query').value = '';
+  $('station-list-filter').hidden = kind === 'changed';
+  $('station-list-retry').hidden = true;
+  $('station-list-dialog').showModal();
+  if (firstPage) presentStationList(firstPage);
+  else loadStationList();
+}
+
+async function checkSubmittedReview() {
+  const id = awaitedReview || unacknowledged?.requestId;
+  if (!id || checkingReview === id || !connected || reviewSending || previewMode || snapshot?.preview) return;
+  checkingReview = id;
+  try {
+    const { review: job } = await request('/name-review?jobId=' + id + '&changedOnly=true');
+    if (!connected || job?.jobId !== id || id !== (awaitedReview || unacknowledged?.requestId)) return;
+    if (unacknowledged?.requestId === id) {
+      unacknowledged = null;
+      rememberReview(id);
+      reviewMessage = '';
+    }
+    if (job.running || document.hidden || document.querySelectorAll('dialog[open]').length) return;
+    openStationList('changed', id, job);
+    rememberReview(null);
+  } catch (error) {
+    if (error.status === 404 && awaitedReview === id) rememberReview(null);
+    // A transient read failure is retried on the next refresh.
+  } finally {
+    if (checkingReview === id) checkingReview = null;
+  }
+}
+
+function clearReviewSession() {
+  rememberReview(null);
+  unacknowledged = null;
+  if ($('station-list-dialog').open) $('station-list-dialog').close();
+}
 
 function renderReview(data) {
   const visible = threeDayList();
@@ -331,11 +458,12 @@ function renderReview(data) {
   if (!visible) return;
   const readOnly = previewMode || Boolean(snapshot?.preview);
   const missing = (data?.missingMapKeys || []).map(p => platformNames[p]);
-  const locked = !connected || !data?.listVersion || !data.total || readOnly || missing.length || review?.running || reviewSending || reviewReadError;
+  const locked = !connected || !data?.listVersion || !data.total || readOnly || missing.length || review?.running || awaitedReview || reviewSending || reviewReadError;
   $('review-start').disabled = Boolean(locked);
   setText('review-note', readOnly ? '本机预览仅供查看' : missing.length ? '请在采集服务配置' + missing.join('、') + '地图 Key' : '按任务归属查询百度或高德地图');
   message('review-feedback', connected ? reviewMessage || (reviewReadError ? '核名记录读取失败，请刷新。' : '') : '');
   $('review-results').hidden = !connected || !review;
+  $('review-changed').hidden = !connected || !review || review.running;
   if (!connected || !review) return;
   const completed = review.total - (review.counts.PENDING || 0);
   const state = review.running ? '核对中' : review.interrupted ? '核对中断' : '核对完成';
@@ -413,12 +541,11 @@ async function loadOutstanding() {
     reviewReadError = job.status === 'rejected';
     review = reviewReadError ? null : job.value.review;
     if (review) reviewPage = review.page;
-    if (review && unacknowledged?.requestId === review.jobId) { unacknowledged = null; reviewMessage = ''; }
   } catch (error) {
     if (number !== outstandingFetchNumber) return;
     outstandingSnapshot = null;
     outstandingError = '名单读取失败，请点击刷新重试。';
-    if (error.status === 401) { connected = false; key = ''; snapshot = null; showAuth(); render(); }
+    if (error.status === 401) { connected = false; key = ''; snapshot = null; clearReviewSession(); showAuth(); render(); }
   } finally {
     if (number === outstandingFetchNumber) { outstandingLoading = false; renderOutstanding(); }
   }
@@ -810,6 +937,7 @@ $('auth-cancel').addEventListener('click', () => $('auth-dialog').close());
 $('operator').addEventListener('click', () => {
   if (!connected) return showAuth();
   fetchNumber++;
+  clearReviewSession();
   key = '';
   snapshot = null;
   olderEvents = [];
@@ -845,12 +973,15 @@ $('review-confirm').addEventListener('click', async () => {
   reviewMessage = '正在提交核名…';
   renderOutstanding();
   try {
-    await request('/name-review', { method: 'POST', body });
+    const job = await request('/name-review', { method: 'POST', body });
+    if (!connected || unacknowledged !== body) return;
+    rememberReview(job.jobId);
     unacknowledged = null;
     reviewMessage = '';
     reviewPage = 1;
     $('review-results').open = true;
   } catch (error) {
+    if (!connected || unacknowledged !== body) return;
     if (error.status === 409) unacknowledged = null;
     if (error.message === 'NAME_REVIEW_LIST_CHANGED') reviewMessage = '名单已变化，请查看刷新后的名单再确认。';
     else if (error.message === 'NAME_REVIEW_BUSY') reviewMessage = '已有核名在运行，进度会自动更新。';
@@ -858,10 +989,36 @@ $('review-confirm').addEventListener('click', async () => {
     else reviewMessage = '提交结果待确认。刷新可查看进度，再次提交会复用本次请求。';
   } finally {
     reviewSending = false;
+    checkSubmittedReview();
     outstandingFetchNumber++;
     outstandingLoading = false;
     await loadOutstanding();
   }
+});
+for (const kind of ['tasks', 'archive']) {
+  $('catalog-' + kind).addEventListener('click', () => openStationList(kind));
+}
+$('review-changed').addEventListener('click', () => {
+  if (!review || review.running) return;
+  if (awaitedReview === review.jobId) rememberReview(null);
+  openStationList('changed', review.jobId);
+});
+$('station-list-filter').addEventListener('submit', event => {
+  event.preventDefault();
+  if (!stationList || stationList.kind === 'changed') return;
+  stationList.query = $('station-list-query').value.trim();
+  loadStationList();
+});
+$('station-list-prev').addEventListener('click', () => loadStationList(stationList.page - 1));
+$('station-list-next').addEventListener('click', () => loadStationList(stationList.page + 1));
+$('station-list-retry').addEventListener('click', () => loadStationList(stationList.requestedPage));
+$('station-list-close').addEventListener('click', () => $('station-list-dialog').close());
+$('station-list-dialog').addEventListener('close', () => {
+  if ($('station-list-dialog').open) return;
+  listRequestNumber++;
+  stationList = null;
+  $('station-list-items').replaceChildren();
+  if (threeDayList()) renderReview(outstandingSnapshot);
 });
 for (const [id, delta] of [['review-prev', -1], ['review-next', 1]]) {
   $(id).addEventListener('click', () => { if (review && !outstandingLoading) { reviewPage = review.page + delta; loadOutstanding(); } });

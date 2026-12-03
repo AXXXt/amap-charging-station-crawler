@@ -2179,7 +2179,7 @@ def _monitor_ingestion():
                 raise RuntimeError("MONITOR_MYSQL_NOT_CONFIGURED")
             _monitor_ingestion_cache = collector_monitor.read_ingestion(
                 lambda: pymysql.connect(**{**DB_CONFIG, "read_timeout": 8}, cursorclass=pymysql.cursors.DictCursor),
-                site_exploration_bridge.dynamic_history_table,
+                site_exploration_bridge.dynamic_history_table, site_exploration_bridge.result_table,
             )
             _monitor_cache_until = time.monotonic() + 25
         return _monitor_ingestion_cache
@@ -2264,13 +2264,31 @@ def collector_monitor_outstanding_stations(
         raise HTTPException(503, detail="MONITOR_STATION_LIST_UNAVAILABLE")
 
 
+@app.get("/api/v1/collector-monitor/station-catalog")
+def collector_monitor_station_catalog(response: Response, catalog: Literal["tasks", "archive"],
+                                      page: int = Query(1, ge=1, le=100000), q: str = Query("", max_length=128),
+                                      x_collector_monitor_key: Optional[str] = Header(None)):
+    _require_collector_monitor_key(x_collector_monitor_key)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return collector_monitor.read_catalog_page(_henan_mysql_conn, site_exploration_bridge.result_table,
+                                                   catalog, page, q)
+    except pymysql.MySQLError:
+        raise HTTPException(503, detail="STATION_CATALOG_UNAVAILABLE")
+
+
 @app.get("/api/v1/collector-monitor/name-review")
 def collector_monitor_name_review(response: Response, page: int = Query(1, ge=1, le=100000),
+                                  job_id: Optional[str] = Query(None, alias="jobId", pattern=r"^[0-9a-f]{32}$"),
+                                  changed_only: bool = Query(False, alias="changedOnly"),
                                   x_collector_monitor_key: Optional[str] = Header(None)):
     _require_collector_monitor_key(x_collector_monitor_key)
     response.headers["Cache-Control"] = "no-store"
     try:
-        return {"review": collector_name_review.latest(_henan_mysql_conn, page)}
+        review = collector_name_review.latest(_henan_mysql_conn, page, job_id, changed_only)
+        if job_id is not None and review is None:
+            raise HTTPException(404, detail="NAME_REVIEW_NOT_FOUND")
+        return {"review": review}
     except pymysql.MySQLError:
         raise HTTPException(503, detail="NAME_REVIEW_UNAVAILABLE")
 

@@ -16,7 +16,7 @@ const testMonitorKey = 'offline-test-monitor-key';
 
 // Execute the complete shipped script with DOM events and a strictly offline API.
 // Do not replace render(), request(), or any command/state management function.
-function createHarness({ firstStop = 'success', platform = 'BAIDU', unclassifiedSnapshots = null } = {}) {
+function createHarness({ firstStop = 'success', platform = 'BAIDU', unclassifiedSnapshots = null, hash = '', extraRoute } = {}) {
   let document;
   class Element {
     constructor(tag = 'div') {
@@ -89,6 +89,9 @@ function createHarness({ firstStop = 'success', platform = 'BAIDU', unclassified
     const target = new URL(url);
     assert.equal(target.origin, 'https://offline.invalid');
     assert.equal(options.headers['X-Collector-Monitor-Key'], testMonitorKey);
+    if (extraRoute && target.pathname !== '/api/v1/collector-monitor') {
+      return extraRoute(target, options, response);
+    }
     if (options.method === 'GET') {
       assert.equal(target.pathname, '/api/v1/collector-monitor'); gets.push(target.href); return response(200, snapshot());
     }
@@ -108,7 +111,7 @@ function createHarness({ firstStop = 'success', platform = 'BAIDU', unclassified
     }
     return response(200, { command });
   };
-  const context = vm.createContext({ document, location: { search: '', origin: 'https://offline.invalid' },
+  const context = vm.createContext({ document, location: { search: '', hash, origin: 'https://offline.invalid' },
     window: { devicePixelRatio: 1, addEventListener() {}, scrollTo() {} }, URL, URLSearchParams, Intl, Date, crypto: webcrypto, fetch,
     AbortSignal: { timeout() { return {}; } }, Option: class extends Element { constructor(text, value) { super('option'); this.textContent = text; this.value = value; } },
     ResizeObserver: class { observe() {} }, setInterval() {}, console });
@@ -185,3 +188,45 @@ for (const platform of [null, 'LEGACY_DIAGNOSTIC']) {
     assert.equal(app.posts.length, 0, 'Rendering and polling must not send device commands');
   });
 }
+
+test('completion dialog follows the submitted job even when another review is latest, and opens just once', async () => {
+  let ownId;
+  let running = true;
+  const otherId = 'f'.repeat(32);
+  const checked = [];
+  const app = createHarness({ hash: '#outstanding?days=3', extraRoute(url, options, respond) {
+    if (url.pathname.endsWith('/outstanding-stations')) {
+      return respond(200, { total: 2, platforms: { AMAP: 1, BAIDU: 1 }, listVersion: 'b'.repeat(64), items: [], page: 1, pages: 1, pageSize: 50 });
+    }
+    assert(url.pathname.endsWith('/name-review'));
+    if (options.method === 'POST') {
+      ownId = JSON.parse(options.body).requestId;
+      return respond(202, { jobId: ownId });
+    }
+    const id = url.searchParams.get('jobId');
+    if (id) {
+      assert.equal(id, ownId);
+      assert.equal(url.searchParams.get('changedOnly'), 'true');
+      checked.push(id);
+    }
+    return respond(200, { review: { jobId: id || otherId, running: Boolean(id && running),
+      total: 2, matched: 1, counts: { CHANGED: 1, UNCHANGED: 1 }, page: 1, pages: 1, pageSize: 50,
+      items: [{ before: id ? '甲站' : '别人的旧站', mapName: '乙站', platform: 'AMAP', status: 'CHANGED' }] } });
+  } });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  await app.login(); await flush();
+  assert.equal(app.ids.get('review-start').disabled, false);
+  await app.ids.get('review-start').dispatch('click');
+  await app.ids.get('review-confirm').dispatch('click'); await flush();
+  assert(!app.ids.get('station-list-dialog').open);
+  running = false;
+  await app.refresh(); await flush();
+  assert.equal(app.ids.get('station-list-dialog').open, true);
+  assert.equal(app.ids.get('station-list-items').textContent, '甲站 => 乙站（归属高德任务）');
+  assert.match(app.ids.get('review-items').textContent, /别人的旧站/);
+  await app.ids.get('station-list-close').dispatch('click');
+  const callsAtClose = checked.length;
+  await app.refresh(); await flush();
+  assert.equal(app.ids.get('station-list-dialog').open, false);
+  assert.equal(checked.length, callsAtClose);
+});

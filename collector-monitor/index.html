@@ -40,8 +40,13 @@
     <div id="overview-view">
     <section class="panel collection-overview" aria-labelledby="collection-title" aria-describedby="collection-note">
       <div class="panel-head">
-        <div><h2 id="collection-title">采集总览</h2><p>当前正式名单 · 百度、高德及跨端补采统一去重</p></div>
+        <div><h2 id="collection-title">采集总览</h2><p>今日覆盖按正式采集名单计算，含百度、高德及跨端补采</p></div>
         <span class="quiet digits" id="today-window">等待入库数据</span>
+      </div>
+      <div class="scope-strip" role="group" aria-label="站库与采集范围">
+        <button type="button" id="catalog-tasks" aria-haspopup="dialog" disabled>原始任务站点 <strong id="catalog-tasks-count" class="digits">—</strong> 站 <span aria-hidden="true">↗</span></button>
+        <button type="button" id="catalog-archive" aria-haspopup="dialog" disabled>全库站点档案 <strong id="catalog-archive-count" class="digits">—</strong> 份 <span aria-hidden="true">↗</span></button>
+        <span>本期正式采集 <strong id="formal-count" class="digits">—</strong> 站</span>
       </div>
       <div class="day-summary">
         <div class="day-covered">
@@ -72,7 +77,7 @@
         <summary><span>昨日入库 <span class="digits" id="yesterday-date">—</span></span><span class="digits" id="yesterday-summary">等待入库数据</span><span class="detail-action">查看明细</span></summary>
         <div id="yesterday-breakdown" class="yesterday-breakdown"></div>
       </details>
-      <p class="panel-foot" id="collection-note">按北京时间自然日统计，开新轮不清零。轮次按主任务计算，结束不代表全部站点入库；耗时包含休息和暂停。两日均按当前正式名单核对。</p>
+      <p class="panel-foot" id="collection-note">今日与昨日覆盖均按北京时间自然日和本期正式名单统计。百度、高德分别从本批次第一次开轮起计数。每轮耗时包含休息和暂停，结束时仍可能有站点未入库。</p>
     </section>
 
     <section class="panel speeds" aria-labelledby="speed-title">
@@ -173,7 +178,7 @@
           <span class="quiet digits" id="outstanding-cutoff"></span>
         </div>
         <div id="review-tools" class="review-tools" hidden>
-          <div class="review-action"><button type="button" id="review-start" disabled>核对并更新站名</button><span class="quiet" id="review-note"></span></div>
+          <div class="review-action"><button type="button" id="review-start" disabled>核对并更新站名</button><button type="button" id="review-changed" aria-haspopup="dialog" hidden>查看成功更名名单</button><span class="quiet" id="review-note"></span></div>
           <p id="review-feedback" class="list-status" role="status" hidden></p>
           <details id="review-results" hidden>
             <summary><strong>最近一次核名</strong><span id="review-progress" class="digits"></span></summary>
@@ -225,6 +230,22 @@
       <p id="review-description"></p><p>确认同一站后，地图新名将用于后续采集。无法确认的站点会标为「待人工核实」。</p>
       <div class="dialog-actions"><button id="review-cancel" type="button" autofocus>取消</button><button class="primary-button" id="review-confirm" type="button">确认核名</button></div>
     </div>
+  </dialog>
+
+  <dialog id="station-list-dialog" aria-labelledby="station-list-title" aria-describedby="station-list-summary">
+    <div class="station-list-head"><h2 id="station-list-title">站点名单</h2><button id="station-list-close" type="button" autofocus>关闭</button></div>
+    <p id="station-list-summary" role="status"></p>
+    <form id="station-list-filter" role="search" hidden>
+      <label class="sr-only" for="station-list-query">搜索站名、城市或地址</label>
+      <input id="station-list-query" type="search" placeholder="搜索站名、城市或地址" maxlength="128">
+      <button type="submit">搜索</button>
+    </form>
+    <ul id="station-list-items" aria-labelledby="station-list-title" tabindex="0"></ul>
+    <div class="station-list-empty" id="station-list-empty" hidden></div>
+    <div class="list-pagination"><span class="digits quiet" id="station-list-page"></span><div>
+      <button type="button" id="station-list-retry" hidden>重新读取</button>
+      <button type="button" id="station-list-prev" disabled>上一页</button><button type="button" id="station-list-next" disabled>下一页</button>
+    </div></div>
   </dialog>
 
   <dialog id="stop-dialog" aria-labelledby="stop-title">

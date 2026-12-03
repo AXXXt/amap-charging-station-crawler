@@ -160,7 +160,7 @@ class CollectorIngestionTests(unittest.TestCase):
         cutoff = int(datetime.fromisoformat("2026-11-30T18:00:00+08:00").timestamp())
         connection = MagicMock()
         cursor = connection.cursor.return_value.__enter__.return_value
-        cursor.fetchone.side_effect = [{"cutoff": cutoff}, {"has_supplements": 1}]
+        cursor.fetchone.side_effect = [{"cutoff": cutoff}, {"has_supplements": 1}, {"n": 50}, {"n": 65}]
         yesterday_row = receipt("B1", AMAP, monitor.midnight(cutoff) - monitor.DAY_SECONDS,
                                 supplement_batch=10)
         cursor.fetchall.side_effect = [membership(), [yesterday_row], [yesterday_row], [], []]

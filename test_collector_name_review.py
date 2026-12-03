@@ -42,7 +42,7 @@ class ThreeDayTests(unittest.TestCase):
             patch.object(api, '_monitor_ingestion', return_value=stats),
             TestClient(app) as client,
             patch.object(review, 'submit', side_effect=review.ReviewConflict('NAME_REVIEW_LIST_CHANGED')) as submit,
-            patch.object(review, 'latest', return_value=None),
+            patch.object(review, 'latest', return_value=None) as latest,
             patch.object(maps, 'configured', return_value=False),
         ):
             url = base + '/name-review'
@@ -54,6 +54,10 @@ class ThreeDayTests(unittest.TestCase):
             self.assertEqual({'AMAP','BAIDU'},set(result['missingMapKeys']))
             self.assertEqual(64,len(result['listVersion']))
             self.assertIsNone(client.get(url,headers=KEY).json()['review'])
+            self.assertEqual(422, client.get(url, headers=KEY, params={'jobId': 'invalid'}).status_code)
+            params = {'jobId': 'a' * 32, 'changedOnly': 'true', 'page': 2}
+            self.assertEqual(404, client.get(url, headers=KEY, params=params).status_code)
+            latest.assert_called_with(api._henan_mysql_conn, 2, params['jobId'], True)
             submit.assert_not_called()
             self.assertEqual(409, client.post(url,headers=KEY,json=payload).status_code)
 
@@ -131,8 +135,39 @@ class MysqlTransactions(unittest.TestCase):
         execute("""CREATE TABLE site_exploration_charging_station_result (
             source_key CHAR(64) PRIMARY KEY, source_station_id VARCHAR(20), city TEXT, district TEXT,
             source_address TEXT, collected_address TEXT, source_latitude DOUBLE, source_longitude DOUBLE,
-            result_payload TEXT) ENGINE=InnoDB""")
+            result_payload TEXT, matched_station_name TEXT, requested_name TEXT) ENGINE=InnoDB""")
         execute("INSERT INTO site_exploration_charging_station_result (source_key,source_station_id) VALUES ('rename','poi1')")
+
+        # Use the shipped queries on a private MySQL fixture, including a gap and an unstarted row.
+        execute("""CREATE TABLE station_monitor_round (id INT AUTO_INCREMENT PRIMARY KEY, batch_id INT,
+            round_no INT, status VARCHAR(16), started_at DATETIME, finished_at DATETIME,
+            UNIQUE KEY (batch_id,round_no)) ENGINE=InnoDB""")
+        execute("""INSERT INTO station_monitor_round(batch_id,round_no,status,started_at,finished_at) VALUES
+            (10,1,'COMPLETED','2026-11-01','2026-11-02'),(10,2,'RUNNING',NULL,NULL),
+            (10,17,'RUNNING','2026-11-19',NULL),(10,1000071,'COMPLETED','2026-11-20','2026-11-21'),
+            (10,1000072,'RUNNING','2026-11-21',NULL),(11,1,'RUNNING','2026-11-01',NULL)""")
+        execute("UPDATE station_monitor_batch SET current_round=1000072 WHERE id=10")
+        with closing(connect()) as c, c.cursor() as cur:
+            labels = {(r['batch_id'],r['round_no']): r['display_number'] for r in monitor.read_rounds(cur)}
+        self.assertEqual({(10,1000071):3, (10,1000072):4, (11,1):1}, labels)
+        execute("UPDATE station_monitor_batch SET current_round=2 WHERE id=10")
+        with closing(connect()) as c, c.cursor() as cur:
+            self.assertIsNone(next(r['display_number'] for r in monitor.read_rounds(cur)
+                                   if r['batch_id'] == 10 and r['is_current']))
+        execute("""CREATE TABLE henan_heavy_truck_charging_station_task (task_key VARCHAR(64) PRIMARY KEY,
+            station_name TEXT, address TEXT, city TEXT, district TEXT) ENGINE=InnoDB""")
+        with closing(connect()) as c, c.cursor() as cur:
+            cur.executemany('INSERT INTO henan_heavy_truck_charging_station_task VALUES(%s,%s,%s,%s,%s)',
+                            [(f'id{i:03d}', '同名充电站', f'{i} 号', '郑州市', '中牟县') for i in range(55)])
+            cur.execute("UPDATE site_exploration_charging_station_result SET requested_name='档案原名', source_address='档案路'")
+            c.commit()
+            self.assertEqual({'tasks': 55, 'archive': 1}, monitor.catalog_sizes(cur, monitor.DEFAULT_RESULT_TABLE))
+        page = monitor.read_catalog_page(connect, monitor.DEFAULT_RESULT_TABLE, 'tasks', 999, '郑州')
+        self.assertEqual((55, 2, 2, 5), (page['total'], page['page'], page['pages'], len(page['items'])))
+        self.assertEqual('50 号', page['items'][0]['address'])
+        page = monitor.read_catalog_page(connect, monitor.DEFAULT_RESULT_TABLE, 'archive', 1, '档案路')
+        self.assertEqual(['档案原名'], [i['name'] for i in page['items']])
+        self.assertEqual(0, monitor.read_catalog_page(connect, monitor.DEFAULT_RESULT_TABLE, 'tasks', 1, '%')['total'])
 
         def rebuilt_name(platform):
             roster = {"scope": {"collector": platform, "count": 1, "stations": [
@@ -186,6 +221,27 @@ class MysqlTransactions(unittest.TestCase):
             queue.add_task.call_args.args[1].close()  # simulate process death before the worker starts
             self.assertTrue(review.latest(connect,1)['interrupted'])
             self.assertEqual({'SKIPPED':3},review.latest(connect,1)['counts'])
+            empty = review.latest(connect, 5, 'd' * 32, changed_only=True)
+            self.assertEqual((0, 1, [], True), (empty['matched'], empty['pages'], empty['items'], empty['interrupted']))
+            self.assertIsNone(review.latest(connect, 1, 'f' * 32))
+            original = review.latest(connect, 1, job, changed_only=True)
+            self.assertEqual((2, 4, False), (original['matched'], original['total'], original['interrupted']))
+            self.assertEqual({'新旧名字', '新已领取'}, {item['mapName'] for item in original['items']})
+            paged_job = 'e' * 32
+            with closing(connect()) as c, c.cursor() as cur:
+                cur.executemany(f'''INSERT INTO {review.TABLE}
+                    (job_id,source_key,batch_id,platform,old_name,map_name,status,created_ms)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,1)''',
+                    [(paged_job, str(i), 10 if i % 2 else 11, 'BAIDU' if i % 2 else 'AMAP',
+                      f'原站{i:03d}', f'新名{i:03d}', 'CHANGED' if i % 3 else 'UNCHANGED') for i in range(81)])
+                c.commit()
+            pages = [review.latest(connect, p, paged_job, changed_only=True) for p in (1, 200)]
+            self.assertEqual([50, 4], [len(p['items']) for p in pages])
+            self.assertEqual([1, 2], [p['page'] for p in pages])
+            self.assertEqual(54, len({i['before'] for p in pages for i in p['items']}))
+            self.assertEqual({'AMAP','BAIDU'}, {i['platform'] for p in pages for i in p['items']})
+            self.assertTrue(all(i['status'] == 'CHANGED' for p in pages for i in p['items']))
+            self.assertEqual((54, 81), (pages[0]['matched'], pages[0]['total']))
 
 
 if __name__ == '__main__':

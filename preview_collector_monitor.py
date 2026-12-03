@@ -31,6 +31,9 @@ for path in ("/station-dashboard/{asset}", "/collector-monitor/{asset}"):
     app.add_api_route(path, api_server.collector_monitor_asset, methods=["GET"])
 
 
+DEMO_CATALOG_SIZES = {"tasks": 2986, "archive": 3045}
+
+
 def demo_receipts(now):
     rng = random.Random(42)
     devices = [("demo-b1", "百度设备 01", "com.baidu.BaiduMap"),
@@ -78,8 +81,10 @@ def demo_receipts(now):
     for batch, scope, number, elapsed, previous_elapsed in ((10, scopes[0], 36, 3 * 3600, 5 * 3600),
                                                             (11, scopes[1], 18, 3 * 86400, 21 * 3600)):
         for current in (True, False):
+            display_number = number if current else number - 1
             rounds.append({"batch_id": batch, "scope_key": scope, "round_id": batch if current else batch - 2,
-                           "round_no": number if current else number - 1, "status": "RUNNING" if current else "COMPLETED",
+                           "round_no": 1000071 + display_number, "display_number": display_number,
+                           "status": "RUNNING" if current else "COMPLETED",
                            "is_current": current, "started_at": now - elapsed - (0 if current else previous_elapsed),
                            "finished_at": None if current else now - elapsed})
     supplements = [{"batch_id": 10, "scope_key": scopes[0], "target_scope_key": scopes[1],
@@ -87,7 +92,7 @@ def demo_receipts(now):
                    {"batch_id": 11, "scope_key": scopes[1], "target_scope_key": scopes[0],
                     "pending": 3, "running": 2, "failed_today": 4}]
     return monitor.summarize_ingestion(now, membership, receipts, receipts, True,
-                                      rounds=rounds, supplement_tasks=supplements), devices
+                                      rounds=rounds, supplement_tasks=supplements, catalogs=DEMO_CATALOG_SIZES), devices
 
 
 def demo_operations(devices, now, **filters):
@@ -182,6 +187,27 @@ def outstanding_stations(response: Response, demo: bool = False,
         return monitor.list_outstanding(ingestion, platform=platform, query=q, page=page, page_size=page_size, days=int(days))
     except ValueError:
         raise HTTPException(503, detail="MONITOR_STATION_LIST_UNAVAILABLE")
+
+
+@app.get("/api/v1/collector-monitor/station-catalog")
+def station_catalog(response: Response, catalog: Literal["tasks", "archive"], demo: bool = False,
+                    page: int = Query(1, ge=1, le=100000), q: str = Query("", max_length=128)):
+    response.headers["Cache-Control"] = "no-store"
+    if not demo:
+        try:
+            return monitor.read_catalog_page(api_server._henan_mysql_conn, api_server.site_exploration_bridge.result_table,
+                                             catalog, page, q)
+        except pymysql.MySQLError:
+            raise HTTPException(503, detail="STATION_CATALOG_UNAVAILABLE")
+    size = monitor.CATALOG_PAGE_SIZE
+    rows = [{"name": f"物流园演示充电站（{n:04d}）", "city": "郑州市", "district": "中牟县",
+             "address": f"演示道路 {n} 号"} for n in range(1, DEMO_CATALOG_SIZES[catalog] + 1)]
+    if q.strip():
+        rows = [row for row in rows if q.strip() in " ".join(row.values())]
+    pages = max(1, (len(rows) + size - 1) // size)
+    page = min(page, pages)
+    return {"total": len(rows), "pageSize": size, "page": page, "pages": pages,
+            "items": rows[(page - 1) * size:page * size]}
 
 
 if __name__ == "__main__":

@@ -61,6 +61,7 @@
           <p>同一站重复入库，站点数只计一次</p>
         </div>
       </div>
+      <a class="stale-entry" id="stale-link" href="#outstanding?days=3"><span><strong>近三天未入库</strong></span><span class="text-link"><span class="digits" id="stale-count">—</span> 站 <span aria-hidden="true">→</span></span></a>
       <div class="platform-overview" id="platform-overview" aria-label="各平台今日覆盖与轮次耗时"></div>
       <div class="supplement-overview">
         <div class="overview-subhead"><h3>跨端补采</h3><p>补采入库已计入上方今日站点数</p></div>
@@ -164,12 +165,22 @@
       </section>
     </div>
     </div>
-    <section id="outstanding-view" hidden aria-label="今日未入库站点列表">
+    <section id="outstanding-view" hidden aria-labelledby="outstanding-title">
       <a class="back-link text-link" href="#overview">← 返回采集总览</a>
       <div class="panel outstanding-panel">
         <div class="panel-head">
-          <div><h2>今日未入库名单</h2><p id="outstanding-summary">登录后查看站点名单</p></div>
+          <div><h2 id="outstanding-title">今日未入库名单</h2><p id="outstanding-summary">登录后查看站点名单</p></div>
           <span class="quiet digits" id="outstanding-cutoff"></span>
+        </div>
+        <div id="review-tools" class="review-tools" hidden>
+          <div class="review-action"><button type="button" id="review-start" disabled>核对并更新站名</button><span class="quiet" id="review-note"></span></div>
+          <p id="review-feedback" class="list-status" role="status" hidden></p>
+          <details id="review-results" hidden>
+            <summary><strong>最近一次核名</strong><span id="review-progress" class="digits"></span></summary>
+            <p id="review-counts" class="quiet"></p>
+            <ul id="review-items" aria-label="核名结果"></ul>
+            <div class="list-pagination"><span id="review-page" class="quiet digits"></span><div><button id="review-prev" type="button">上一页</button><button id="review-next" type="button">下一页</button></div></div>
+          </details>
         </div>
         <form id="outstanding-filters" class="list-filters" role="search">
           <label for="outstanding-platform">任务归属
@@ -192,7 +203,7 @@
           </table>
         </div>
         <div class="list-pagination"><span class="quiet digits" id="outstanding-page"></span><div><button id="outstanding-prev" type="button" disabled>上一页</button><button id="outstanding-next" type="button" disabled>下一页</button></div></div>
-        <p class="panel-foot">按数据截止时刻核对今日尚无新数据的正式站点，主任务与跨端补采均已计入。名单随新入库自动更新；最近一次入库可能早于今日。</p>
+        <p class="panel-foot" id="outstanding-foot">按数据截止时刻核对今日尚无新数据的正式站点，主任务与跨端补采均已计入。名单随新入库自动更新；最近一次入库可能早于今日。</p>
       </div>
     </section>
     <footer id="data-note">入库速度按快照折算，同站重复入库计入站次。</footer>
@@ -207,6 +218,13 @@
       <p class="form-error" id="auth-error" role="alert" hidden></p>
       <div class="dialog-actions"><button id="auth-cancel" type="button">取消</button><button type="submit" id="auth-submit" class="primary-button">登录</button></div>
     </form>
+  </dialog>
+
+  <dialog id="review-dialog" aria-labelledby="review-title" aria-describedby="review-description">
+    <div class="stop-dialog-body"><h2 id="review-title">核对并更新站名？</h2>
+      <p id="review-description"></p><p>确认同一站后，地图新名将用于后续采集。无法确认的站点会标为「待人工核实」。</p>
+      <div class="dialog-actions"><button id="review-cancel" type="button" autofocus>取消</button><button class="primary-button" id="review-confirm" type="button">确认核名</button></div>
+    </div>
   </dialog>
 
   <dialog id="stop-dialog" aria-labelledby="stop-title">

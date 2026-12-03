@@ -3,6 +3,8 @@ from functools import lru_cache
 import json
 from pathlib import Path
 
+NAME_REVIEW_TABLE = "station_monitor_name_review_item"
+
 SCOPE_MODES = {
     "MONITOR_BAIDU_MIN240_499": "BAIDU_MIN240_499",
     "MONITOR_AMAP_MIN240_647": "AMAP_MIN240_647",
@@ -37,6 +39,18 @@ def scope_counts():
     return {key: scope["count"] for key, scope in load_scopes().items()}
 
 
+def _verified_names(cursor, platform):
+    # Older deployments and fresh installations have no name-review history yet.
+    cursor.execute("SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name=%s",
+                   (NAME_REVIEW_TABLE,))
+    if cursor.fetchone() is None:
+        return {}
+    cursor.execute(f"""SELECT source_key, map_name FROM {NAME_REVIEW_TABLE}
+                       WHERE platform=%s AND status='CHANGED' ORDER BY created_ms, job_id""", (platform,))
+    # A station can change names several times. The most recent confirmed name wins.
+    return {row["source_key"]: row["map_name"] for row in cursor.fetchall()}
+
+
 def candidate_rows(conn, scope_key):
     scope = load_scopes()[scope_key]
     stations = scope["stations"]
@@ -49,6 +63,7 @@ def candidate_rows(conn, scope_key):
             + ",".join(["%s"] * len(keys)) + ")", keys,
         )
         rows = {row["source_key"]: row for row in cursor.fetchall()}
+        verified_names = _verified_names(cursor, scope["collector"])
     if len(rows) != scope["count"]:
         raise RuntimeError(f"PRIORITY_STATION_RESULTS_MISSING: {scope_key}")
     candidates = []
@@ -62,7 +77,7 @@ def candidate_rows(conn, scope_key):
         candidates.append({
             "source_key": station["source_key"],
             "source_station_id": station["source_station_id"],
-            "matched_station_name": station["station_name"],
+            "matched_station_name": verified_names.get(station["source_key"], station["station_name"]),
             "city": station.get("city") or row.get("city") or "",
             "district": station.get("district") or row.get("district") or "",
             "station_address": row.get("source_address") or row.get("collected_address") or payload.get("address") or "",

@@ -1,6 +1,7 @@
 """Read-only collection metrics and the collector's structured DeepSeek event log."""
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -305,6 +306,8 @@ def summarize_ingestion(cutoff, membership, receipts, latest, has_supplements, *
         "rounds": summarize_round_times(cutoff, rounds, batches, ready),
         "supplementTasks": summarize_supplement_tasks(supplement_tasks, batches, ready),
         "outstandingToday": outstanding_today,
+        "threeDayOutstandingCount": (sum(stale_for_three_days(row, today_start) for row in outstanding_today)
+                                     if outstanding_today is not None else None),
         "speed": {
             "platforms": {p: {"windows": window_counts(collector_rows[p]), "latestAt": latest_collector.get(p)}
                           for p in PLATFORMS},
@@ -321,17 +324,38 @@ def summarize_ingestion(cutoff, membership, receipts, latest, has_supplements, *
     }
 
 
-def list_outstanding(ingestion, *, platform=None, query="", page=1, page_size=50):
+def stale_for_three_days(row, day_start):
+    return row["latestAt"] is None or row["latestAt"] < day_start - 2 * DAY_SECONDS
+
+
+def outstanding_rows(ingestion, days):
     rows = ingestion.get("outstandingToday")
     if rows is None or ingestion.get("total") is None:
         raise ValueError("MONITOR_STATION_LIST_UNAVAILABLE")
+    if days == 3:
+        return [row for row in rows if stale_for_three_days(row, ingestion["dayStart"])]
+    return rows
+
+
+def name_review_version(ingestion, rows):
+    # A confirmation covers all pages, but only these identities, owners and original names.
+    members = sorted((r["platform"], r["sourceKey"], r["name"]) for r in rows)
+    value = [ingestion["dayStart"], ingestion["batches"], members]
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def list_outstanding(ingestion, *, platform=None, query="", page=1, page_size=50, days=1):
+    rows = outstanding_rows(ingestion, days)
     term = query.strip().casefold()
     filtered = [row for row in rows if (not platform or row["platform"] == platform)
                 and (not term or term in " ".join((row["name"], row["city"], row["address"])).casefold())]
     pages = max(1, (len(filtered) + page_size - 1) // page_size)
     page = max(1, min(page, pages))
+    counts = Counter(row["platform"] for row in rows)
     return {"cutoff": ingestion["cutoff"], "dayStart": ingestion["dayStart"], "total": len(rows),
-            "platforms": {p: ingestion["platforms"][p]["today"]["outstanding"] for p in PLATFORMS},
+            "windowStart": ingestion["dayStart"] - (days - 1) * DAY_SECONDS,
+            "listVersion": name_review_version(ingestion, rows) if days == 3 else None,
+            "platforms": {p: counts[p] for p in PLATFORMS},
             "matched": len(filtered), "page": page, "pageSize": page_size, "pages": pages,
             "items": filtered[(page - 1) * page_size:page * page_size]}
 

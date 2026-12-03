@@ -126,6 +126,20 @@ systemctl reload nginx
 
 直接从远程仓库按本次交接 commit 取得代码，无需另传增量包。完整统计口径、五文件清单、备份/部署命令、验收与回退见 [采集总览更新说明](releases/20261130-collection-overview/README.md)。此前 [每日入库更新说明](releases/20261130-daily-ingestion/README.md) 仅适用于旧增量，最新发布以五文件清单为准。
 
+## 近三天未入库名单与地图核名
+
+从仓库 `AXXXt/amap-charging-station-crawler` 的 `codex/collector-monitor-device-control-20261125` 分支取交接的提交。已部署采集总览的环境，在 `/opt/amap-crawler` 备份后按原路径更新以下运行文件，只重启 `amap-api`。原 station-dashboard 日报服务、定时任务和 EVCS 接口继续按原配置运行。
+
+- `api_server.py`、`collector_monitor.py`、`collector_name_review.py`、`collector_map_names.py`、`priority_station_scopes.py`
+- `collector-monitor/index.html`、`collector-monitor/monitor.js`、`collector-monitor/monitor.css`
+- `config/collector-baidu-uids.csv`，供采用原高德编号的百度任务核对已知百度 UID
+
+在采集服务现有环境中配置 `AMAP_API_KEY` 和 `BAIDU_MAP_AK`，使用有地点检索权限的服务端 Key。登录监控台，在「采集总览 → 近三天未入库」检查名单与平台合计。仅打开页面时只读数据库。点击核名按钮可核对确认框内的两端站数，取消即可完成上线验收。
+
+名单按北京时间今天及前两个自然日计算，按正式名单中的站点标识去重。主任务或跨端补采有任一新快照即移出。确认后会对完整名单逐站查询所属地图，核实改名后更新正式名单和本轮待领取的主任务。已领取任务继续使用领取时的站名。同一平台以后重建正式批次时会沿用最近确认的新名。核对结果记录在采集数据库的 `station_monitor_name_review_item` 表中，最近一次的明细可在页面分页查看。
+
+首次确认时服务会建这张审计表。若采集数据库账号由运维限制建表，DBA 可先按 `collector_name_review.py` 中的 `DDL` 建表，再授予该表的查询、插入和更新权限，并核实采集账号具有正式名单与主任务的更新权限。回退程序时恢复上述运行文件并重启 `amap-api`，已确认的站名和审计记录保留在数据库中。
+
 ## 本机只读预览
 
 运行 python preview_collector_monitor.py，用终端给出的本机地址查看。preview=1&demo=1 使用明确标识的演示数据。预览不注册控制接口，不能用来验证生产设备启停。

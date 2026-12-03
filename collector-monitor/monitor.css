@@ -153,6 +153,25 @@ h2 { font-size: 16px; font-weight: 640; line-height: 1.3; }
 .list-filters label { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
 .list-filters input { width: 100%; min-width: 0; min-height: 36px; padding: 7px 10px; border: 1px solid var(--control); border-radius: 6px; background: var(--surface); font-size: 13px; }
 .list-filters .search-label { width: min(340px, 40%); }
+.stale-entry, .review-action, #review-results > summary { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 6px 16px; }
+.stale-entry { padding: 10px 18px; border-top: 1px solid var(--border); }
+.stale-entry:hover { background: var(--raised); }
+.stale-entry strong, #review-results strong { font-weight: 600; }
+.review-tools { padding: 12px 18px; border-top: 1px solid var(--border); }
+.review-action { justify-content: flex-start; align-items: center; }
+#review-feedback { padding: 8px 0 0; color: var(--warning); }
+#review-results { margin-top: 12px; }
+#review-results > summary { justify-content: flex-start; padding-block: 6px; cursor: pointer; color: var(--accent); }
+#review-results > summary::after { content: '展开明细'; font-size: 12px; }
+#review-results[open] > summary::after { content: '收起明细'; }
+#review-counts { margin: 2px 0 8px; }
+#review-items { list-style: none; margin: 0; padding: 0; }
+#review-items li { display: grid; grid-template-columns: 7em minmax(0, 1fr) minmax(10em, .7fr); gap: 4px 12px; padding: 8px 0; border-top: 1px solid var(--rule); overflow-wrap: anywhere; }
+#review-results .list-pagination { padding-inline: 0; }
+@media (max-width: 620px) {
+  .stale-entry, .review-tools { padding-inline: 12px; }
+  #review-items li { grid-template-columns: 1fr; }
+}
 .list-status { padding: 10px 18px; color: var(--muted); font-size: 12px; }
 .outstanding-table { table-layout: fixed; }
 .outstanding-table th:first-child { width: 64px; }

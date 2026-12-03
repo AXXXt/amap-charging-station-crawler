@@ -237,6 +237,7 @@ function renderOverview(ingestion) {
   setText('today-stations', digits(today?.stations));
   setText('scope-stations', digits(today?.stationsInScope));
   setText('today-outstanding', digits(today?.outstanding));
+  setText('stale-count', digits(ingestion?.threeDayOutstandingCount));
   setText('today-snapshots', digits(today?.snapshots));
   setText('today-coverage', today ? '今日覆盖率 ' + (today.stationsInScope ? (100 * today.stations / today.stationsInScope).toFixed(1) : '0.0') + '%'
     : connected ? '今日入库统计暂不可用' : '登录后查看今日入库');
@@ -314,15 +315,62 @@ let outstandingError = '';
 let outstandingFetchNumber = 0;
 let outstandingParams = new URLSearchParams((location.hash || '').split('?')[1] || '');
 
+const threeDayList = () => isOutstandingPage() && outstandingParams.get('days') === '3';
+const reviewLabels = { CHANGED: '已改名', UNCHANGED: '原名一致', REVIEW: '待人工核实', ERROR: '查询失败', SKIPPED: '已跳过' };
+let review = null;
+let reviewPage = 1;
+let reviewReadError = false;
+let reviewSending = false;
+let reviewMessage = '';
+let confirmation = null;
+let unacknowledged = null;
+
+function renderReview(data) {
+  const visible = threeDayList();
+  $('review-tools').hidden = !visible;
+  if (!visible) return;
+  const readOnly = previewMode || Boolean(snapshot?.preview);
+  const missing = (data?.missingMapKeys || []).map(p => platformNames[p]);
+  const locked = !connected || !data?.listVersion || !data.total || readOnly || missing.length || review?.running || reviewSending || reviewReadError;
+  $('review-start').disabled = Boolean(locked);
+  setText('review-note', readOnly ? '本机预览仅供查看' : missing.length ? '请在采集服务配置' + missing.join('、') + '地图 Key' : '按任务归属查询百度或高德地图');
+  message('review-feedback', connected ? reviewMessage || (reviewReadError ? '核名记录读取失败，请刷新。' : '') : '');
+  $('review-results').hidden = !connected || !review;
+  if (!connected || !review) return;
+  const completed = review.total - (review.counts.PENDING || 0);
+  const state = review.running ? '核对中' : review.interrupted ? '核对中断' : '核对完成';
+  setText('review-progress', at(review.startedAt, roundTime) + ' · ' + state + ' ' + digits(completed) + ' / ' + digits(review.total) + ' 站');
+  setText('review-counts', Object.entries(reviewLabels).map(([key, label]) => label + ' ' + digits(review.counts[key] || 0)).join(' · '));
+  const rows = review.items.map(item => {
+    const row = element('li');
+    const name = item.status === 'CHANGED' ? item.before + ' → ' + item.mapName
+      : item.status === 'REVIEW' && item.mapName ? item.before + '（地图候选：' + item.mapName + '）' : item.before;
+    row.append(element('strong', reviewLabels[item.status] || '待核对'), element('span', name),
+      element('span', [platformNames[item.platform], item.reason].filter(Boolean).join(' · '), 'quiet'));
+    return row;
+  });
+  $('review-items').replaceChildren(...rows);
+  setText('review-page', '核名明细 · 第 ' + digits(review.page) + ' / ' + digits(review.pages) + ' 页');
+  $('review-prev').disabled = outstandingLoading || review.page <= 1;
+  $('review-next').disabled = outstandingLoading || review.page >= review.pages;
+}
+
 function renderOutstanding() {
   const active = isOutstandingPage();
   $('overview-view').hidden = active;
   $('outstanding-view').hidden = !active;
-  setText('page-title', active ? '今日未入库站点' : '采集监控台');
+  const threeDays = threeDayList();
+  const title = threeDays ? '近三天未入库站点' : '今日未入库站点';
+  setText('page-title', active ? title : '采集监控台');
   if (!active) return;
   const data = outstandingSnapshot;
   const available = data && connected;
-  setText('finding', available ? at(data.dayStart, date) + ' 尚有 ' + digits(data.total) + ' 个正式站点没有新数据。' : '按今日实际入库记录核对正式站点名单。');
+  setText('outstanding-title', threeDays ? '近三天未入库名单' : '今日未入库名单');
+  $('outstanding-table').setAttribute('aria-label', title);
+  const range = available ? (threeDays ? at(data.windowStart, date) + ' 至 ' : '') + at(data.dayStart, date) : '';
+  setText('finding', available ? range + ' 有 ' + digits(data.total) + ' 个正式站点没有新数据。' : '按实际入库记录核对正式站点名单。');
+  setText('outstanding-foot', (threeDays ? '按北京时间今天及前两个自然日统计。' : '按北京时间今日统计。') + '主任务或跨端补采一旦有新数据入库，站点就会在名单刷新时移出。');
+  renderReview(available ? data : null);
   setText('outstanding-summary', available ? '合计 ' + digits(data.total) + ' 站 · 百度 ' + digits(data.platforms.BAIDU) + ' 站 · 高德 ' + digits(data.platforms.AMAP) + ' 站' : '站点名单暂不可用');
   setText('outstanding-cutoff', available ? at(data.dayStart, date) + ' · 截止 ' + at(data.cutoff) : '');
   setText('outstanding-status', !connected ? '登录后查看站点名单' : outstandingError || (outstandingLoading ? '正在更新名单…' : available ? '符合筛选 ' + digits(data.matched) + ' 站' : '等待入库数据'));
@@ -338,7 +386,7 @@ function renderOutstanding() {
   }
   if (!body.rows.length) {
     const row = body.insertRow();
-    const cell = element('td', outstandingLoading ? '正在读取…' : outstandingError || (!connected ? '登录后查看站点名单' : available ? data.total === 0 ? '今日全部正式站点已有新数据' : '没有符合筛选条件的站点' : '等待入库数据'), 'table-empty');
+    const cell = element('td', outstandingLoading ? '正在读取…' : outstandingError || (!connected ? '登录后查看站点名单' : available ? data.total === 0 ? (threeDays ? '近三天全部正式站点均有新数据' : '今日全部正式站点已有新数据') : '没有符合筛选条件的站点' : '等待入库数据'), 'table-empty');
     cell.colSpan = 4;
     row.append(cell);
   }
@@ -356,9 +404,16 @@ async function loadOutstanding() {
   outstandingError = '';
   renderOutstanding();
   try {
-    const data = await request('/outstanding-stations?' + outstandingParams);
+    const fetchReview = threeDayList() && !previewMode && !snapshot?.preview;
+    const [list, job] = await Promise.allSettled([request('/outstanding-stations?' + outstandingParams),
+      fetchReview ? request('/name-review?page=' + reviewPage) : Promise.resolve({ review: null })]);
     if (number !== outstandingFetchNumber || !connected || !isOutstandingPage()) return;
-    outstandingSnapshot = data;
+    if (list.status === 'rejected') throw list.reason;
+    outstandingSnapshot = list.value;
+    reviewReadError = job.status === 'rejected';
+    review = reviewReadError ? null : job.value.review;
+    if (review) reviewPage = review.page;
+    if (review && unacknowledged?.requestId === review.jobId) { unacknowledged = null; reviewMessage = ''; }
   } catch (error) {
     if (number !== outstandingFetchNumber) return;
     outstandingSnapshot = null;
@@ -370,12 +425,19 @@ async function loadOutstanding() {
 }
 
 function navigateOutstanding(params) {
+  if (threeDayList()) params.set('days', '3');
   const next = '#outstanding' + (params.size ? '?' + params : '');
   if (location.hash === next) { loadOutstanding(); return; }
   location.hash = next;
 }
 
 function outstandingRouteChanged() {
+  if ($('review-dialog').open) $('review-dialog').close();
+  confirmation = null;
+  review = null;
+  reviewPage = 1;
+  reviewReadError = false;
+  reviewMessage = '';
   outstandingFetchNumber++;
   outstandingSnapshot = null;
   outstandingLoading = false;
@@ -755,12 +817,55 @@ $('operator').addEventListener('click', () => {
   outstandingFetchNumber++;
   outstandingSnapshot = null;
   outstandingLoading = false;
+  confirmation = null;
+  unacknowledged = null;
+  review = null;
+  reviewMessage = '';
   failure = false;
   interactionNotice = '';
   stopRequestId = null;
   render();
 });
 $('refresh').addEventListener('click', () => refresh());
+$('review-start').addEventListener('click', () => {
+  if ($('review-start').disabled || !outstandingSnapshot) return;
+  const { listVersion, total, platforms } = outstandingSnapshot;
+  confirmation = unacknowledged?.listVersion === listVersion ? unacknowledged : { listVersion, requestId: newRequestId().slice(4) };
+  setText('review-description', '本次核对整份名单，共 ' + digits(total) + ' 站（百度 ' + digits(platforms.BAIDU) + '、高德 ' + digits(platforms.AMAP) + '），包含所有分页和筛选外的站点。');
+  $('review-dialog').showModal();
+});
+$('review-cancel').addEventListener('click', () => $('review-dialog').close());
+$('review-confirm').addEventListener('click', async () => {
+  if (!confirmation || reviewSending || !connected || !threeDayList() || previewMode || snapshot?.preview) return;
+  const body = confirmation;
+  confirmation = null;
+  $('review-dialog').close();
+  reviewSending = true;
+  unacknowledged = body;
+  reviewMessage = '正在提交核名…';
+  renderOutstanding();
+  try {
+    await request('/name-review', { method: 'POST', body });
+    unacknowledged = null;
+    reviewMessage = '';
+    reviewPage = 1;
+    $('review-results').open = true;
+  } catch (error) {
+    if (error.status === 409) unacknowledged = null;
+    if (error.message === 'NAME_REVIEW_LIST_CHANGED') reviewMessage = '名单已变化，请查看刷新后的名单再确认。';
+    else if (error.message === 'NAME_REVIEW_BUSY') reviewMessage = '已有核名在运行，进度会自动更新。';
+    else if (error.message.startsWith('NAME_REVIEW_KEY_MISSING')) reviewMessage = '采集服务缺少所需地图 Key，请检查配置。';
+    else reviewMessage = '提交结果待确认。刷新可查看进度，再次提交会复用本次请求。';
+  } finally {
+    reviewSending = false;
+    outstandingFetchNumber++;
+    outstandingLoading = false;
+    await loadOutstanding();
+  }
+});
+for (const [id, delta] of [['review-prev', -1], ['review-next', 1]]) {
+  $(id).addEventListener('click', () => { if (review && !outstandingLoading) { reviewPage = review.page + delta; loadOutstanding(); } });
+}
 for (const control of $('window-picker').querySelectorAll('button')) {
   control.addEventListener('click', () => {
     intervalMinutes = Number(control.dataset.window);

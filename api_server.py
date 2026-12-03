@@ -7,10 +7,10 @@ api_server.py — 重卡充电站数据API服务
   3. 支持数据导出
   4. MySQL持久化存储
 """
-from fastapi import FastAPI, Query, HTTPException, Header, Response
+from fastapi import BackgroundTasks, FastAPI, Query, HTTPException, Header, Response
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional, List, Literal
 import pymysql
 import json
@@ -29,6 +29,7 @@ import monitor_scheduler
 import priority_station_scopes
 import fleet_control
 import collector_monitor
+import collector_name_review
 import device_control
 from site_exploration_bridge import (
     SiteExplorationBridge,
@@ -1071,6 +1072,11 @@ class FleetStopRequest(BaseModel):
 
 class FleetGenerationRequest(BaseModel):
     stopGeneration: int
+
+
+class MonitorNameReviewRequest(BaseModel):
+    requestId: str = Field(pattern=r"^[0-9a-f]{32}$")
+    listVersion: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class MonitorDeviceCommandRequest(BaseModel):
@@ -2179,6 +2185,12 @@ def _monitor_ingestion():
         return _monitor_ingestion_cache
 
 
+def _expire_monitor_ingestion():
+    global _monitor_cache_until
+    with _monitor_ingestion_lock:
+        _monitor_cache_until = 0.0
+
+
 def _require_collector_monitor_key(key):
     expected = os.getenv("COLLECTOR_MONITOR_KEY", "").strip()
     if not expected:
@@ -2238,14 +2250,45 @@ def collector_monitor_outstanding_stations(
     q: str = Query("", max_length=128),
     page: int = Query(1, ge=1, le=100000),
     page_size: int = Query(50, ge=1, le=100),
+    days: Literal["1", "3"] = Query("1"),
 ):
     _require_collector_monitor_key(x_collector_monitor_key)
     response.headers["Cache-Control"] = "no-store"
     try:
-        return collector_monitor.list_outstanding(_monitor_ingestion(), platform=platform, query=q,
-                                                 page=page, page_size=page_size)
+        result = collector_monitor.list_outstanding(_monitor_ingestion(), platform=platform, query=q,
+                                                   page=page, page_size=page_size, days=int(days))
+        if days == "3":
+            result["missingMapKeys"] = collector_name_review.missing_keys(result["platforms"])
+        return result
     except (pymysql.MySQLError, RuntimeError, ValueError):
         raise HTTPException(503, detail="MONITOR_STATION_LIST_UNAVAILABLE")
+
+
+@app.get("/api/v1/collector-monitor/name-review")
+def collector_monitor_name_review(response: Response, page: int = Query(1, ge=1, le=100000),
+                                  x_collector_monitor_key: Optional[str] = Header(None)):
+    _require_collector_monitor_key(x_collector_monitor_key)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return {"review": collector_name_review.latest(_henan_mysql_conn, page)}
+    except pymysql.MySQLError:
+        raise HTTPException(503, detail="NAME_REVIEW_UNAVAILABLE")
+
+
+@app.post("/api/v1/collector-monitor/name-review", status_code=202)
+def collector_monitor_start_name_review(request: MonitorNameReviewRequest, background: BackgroundTasks,
+                                        response: Response, x_collector_monitor_key: Optional[str] = Header(None)):
+    _require_collector_monitor_key(x_collector_monitor_key)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return collector_name_review.submit(_henan_mysql_conn, site_exploration_bridge.dynamic_history_table,
+                                            request.listVersion, request.requestId, background, _expire_monitor_ingestion)
+    except collector_name_review.ReviewConflict as exc:
+        if str(exc) == "NAME_REVIEW_LIST_CHANGED":
+            _expire_monitor_ingestion()
+        raise HTTPException(409, detail=str(exc))
+    except (pymysql.MySQLError, ValueError):
+        raise HTTPException(503, detail="NAME_REVIEW_UNAVAILABLE")
 
 
 @app.post("/api/v1/collector-monitor/stop-all")

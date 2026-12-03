@@ -173,13 +173,13 @@ def snapshot(response: Response, demo: bool = False, outcome: Optional[str] = Qu
 def outstanding_stations(response: Response, demo: bool = False,
                          platform: Optional[Literal["BAIDU", "AMAP"]] = Query(None),
                          q: str = Query("", max_length=128), page: int = Query(1, ge=1, le=100000),
-                         page_size: int = Query(50, ge=1, le=100)):
+                         page_size: int = Query(50, ge=1, le=100), days: Literal["1", "3"] = Query("1")):
     response.headers["Cache-Control"] = "no-store"
     ingestion = demo_receipts(int(time.time()))[0] if demo else live_ingestion()
     if ingestion is None:
         raise HTTPException(503, detail="MONITOR_STATION_LIST_UNAVAILABLE")
     try:
-        return monitor.list_outstanding(ingestion, platform=platform, query=q, page=page, page_size=page_size)
+        return monitor.list_outstanding(ingestion, platform=platform, query=q, page=page, page_size=page_size, days=int(days))
     except ValueError:
         raise HTTPException(503, detail="MONITOR_STATION_LIST_UNAVAILABLE")
 

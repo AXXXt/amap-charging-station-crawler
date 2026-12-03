@@ -13,6 +13,7 @@ import api_server as api
 import collector_map_names as maps
 import collector_monitor as monitor
 import collector_name_review as review
+import cross_platform_monitor as supplements
 import priority_station_scopes as scopes
 from test_collector_overview import CUTOFF, KEY, members, receipt
 
@@ -57,7 +58,7 @@ class ThreeDayTests(unittest.TestCase):
             self.assertEqual(422, client.get(url, headers=KEY, params={'jobId': 'invalid'}).status_code)
             params = {'jobId': 'a' * 32, 'changedOnly': 'true', 'page': 2}
             self.assertEqual(404, client.get(url, headers=KEY, params=params).status_code)
-            latest.assert_called_with(api._henan_mysql_conn, 2, params['jobId'], True)
+            latest.assert_called_with(api._henan_mysql_conn, 2, params['jobId'], True, api.site_exploration_bridge.dynamic_history_table)
             submit.assert_not_called()
             self.assertEqual(409, client.post(url,headers=KEY,json=payload).status_code)
 
@@ -124,13 +125,14 @@ class MysqlTransactions(unittest.TestCase):
                 c.commit()
                 return rows
         # Deliberately CREATE (not IF NOT EXISTS) so a reused database cannot be overwritten.
-        execute('CREATE TABLE station_monitor_batch (id INT PRIMARY KEY, scope_key VARCHAR(50), status VARCHAR(16),current_round INT) ENGINE=InnoDB')
+        execute('CREATE TABLE station_monitor_batch (id INT PRIMARY KEY, scope_key VARCHAR(50) COLLATE utf8mb4_general_ci, status VARCHAR(16),current_round INT) ENGINE=InnoDB')
         execute('CREATE TABLE station_monitor_batch_station (batch_id INT, source_key CHAR(64), station_name VARCHAR(512),sequence_no INT, PRIMARY KEY(batch_id,source_key)) ENGINE=InnoDB')
         execute('CREATE TABLE station_monitor_task (batch_id INT, round_no INT,source_key CHAR(64), station_name VARCHAR(512),status VARCHAR(16), updated_at DATETIME) ENGINE=InnoDB')
         execute('CREATE TABLE history (source_key CHAR(64),received_at BIGINT, INDEX(source_key,received_at)) ENGINE=InnoDB')
         execute("INSERT INTO station_monitor_batch VALUES (10,%s,'ACTIVE',2),(11,%s,'ACTIVE',1)",tuple(monitor.SCOPES))
         execute("INSERT INTO station_monitor_batch_station VALUES (10,'entry','刚入库',1),(11,'rename','旧名字',2),(11,'claimed','已领取',3),(11,'failure','接口异常',4)")
         execute("INSERT INTO station_monitor_task VALUES (11,2,'rename','前轮行','DONE',NULL),(11,1,'rename','旧名字','PENDING',NULL),(11,1,'claimed','已领取','RUNNING',NULL)")
+        execute('ALTER TABLE station_monitor_task ADD started_at DATETIME, ADD progress JSON, ADD round_id INT, ADD local_task_id VARCHAR(64) COLLATE utf8mb4_general_ci')
         # Recreate a formal batch from its frozen roster before and after a confirmed name change.
         execute("""CREATE TABLE site_exploration_charging_station_result (
             source_key CHAR(64) PRIMARY KEY, source_station_id VARCHAR(20), city TEXT, district TEXT,
@@ -221,10 +223,10 @@ class MysqlTransactions(unittest.TestCase):
             queue.add_task.call_args.args[1].close()  # simulate process death before the worker starts
             self.assertTrue(review.latest(connect,1)['interrupted'])
             self.assertEqual({'SKIPPED':3},review.latest(connect,1)['counts'])
-            empty = review.latest(connect, 5, 'd' * 32, changed_only=True)
+            empty = review.latest(connect, 5, 'd' * 32, changed_only=True, history_table='history')
             self.assertEqual((0, 1, [], True), (empty['matched'], empty['pages'], empty['items'], empty['interrupted']))
             self.assertIsNone(review.latest(connect, 1, 'f' * 32))
-            original = review.latest(connect, 1, job, changed_only=True)
+            original = review.latest(connect, 1, job, changed_only=True, history_table='history')
             self.assertEqual((2, 4, False), (original['matched'], original['total'], original['interrupted']))
             self.assertEqual({'新旧名字', '新已领取'}, {item['mapName'] for item in original['items']})
             paged_job = 'e' * 32
@@ -235,13 +237,45 @@ class MysqlTransactions(unittest.TestCase):
                     [(paged_job, str(i), 10 if i % 2 else 11, 'BAIDU' if i % 2 else 'AMAP',
                       f'原站{i:03d}', f'新名{i:03d}', 'CHANGED' if i % 3 else 'UNCHANGED') for i in range(81)])
                 c.commit()
-            pages = [review.latest(connect, p, paged_job, changed_only=True) for p in (1, 200)]
+            pages = [review.latest(connect, p, paged_job, changed_only=True, history_table='history') for p in (1, 200)]
             self.assertEqual([50, 4], [len(p['items']) for p in pages])
             self.assertEqual([1, 2], [p['page'] for p in pages])
             self.assertEqual(54, len({i['before'] for p in pages for i in p['items']}))
             self.assertEqual({'AMAP','BAIDU'}, {i['platform'] for p in pages for i in p['items']})
             self.assertTrue(all(i['status'] == 'CHANGED' for p in pages for i in p['items']))
             self.assertEqual((54, 81), (pages[0]['matched'], pages[0]['total']))
+        self.check_recovery_and_queues(connect, execute, job)
+
+    def check_recovery_and_queues(self, connect, execute, job):
+        execute(supplements.CREATE_TABLE_SQL)
+        execute("ALTER TABLE station_monitor_task ADD finished_at DATETIME, ADD available_at DATETIME, ADD attempt INT DEFAULT 0, ADD max_attempts INT DEFAULT 2, ADD last_error VARCHAR(1000), ADD lease_device_id VARCHAR(64), ADD result_summary JSON")
+        execute("ALTER TABLE station_monitor_batch_station ADD city TEXT, ADD station_address TEXT")
+        execute("ALTER TABLE history ADD id INT AUTO_INCREMENT PRIMARY KEY, ADD task_id VARCHAR(64) COLLATE utf8mb4_general_ci, ADD device_id VARCHAR(64), ADD price_json JSON, ADD current_price VARCHAR(64), ADD pile_idle INT, ADD pile_busy INT, ADD pile_json JSON")
+        stamp = execute('SELECT UNIX_TIMESTAMP()-45 AS t')[0]['t']
+        execute(f'UPDATE {review.TABLE} SET checked_at=%s WHERE job_id=%s', (stamp, job))
+        def states():
+            return {i['before']:(i['effect'],i['firstRecoveredAt']) for i in
+                    review.latest(connect,1,job,changed_only=True,history_table='history')['items']}
+        execute("INSERT INTO history(source_key,received_at) VALUES ('rename',%s),('claimed',%s)", (stamp-1,stamp))
+        self.assertEqual({'旧名字':('WAITING',None), '已领取':('WAITING',None)}, states())
+        # Run the renamed station on a subsequent round, with a concurrent cross-platform failure.
+        execute("INSERT INTO station_monitor_round(batch_id,round_no,status,started_at) VALUES (11,2,'RUNNING',UTC_TIMESTAMP())")
+        execute("UPDATE station_monitor_round SET status='COMPLETED', finished_at=UTC_TIMESTAMP() WHERE batch_id=11 AND round_no=1")
+        execute("UPDATE station_monitor_batch SET current_round=2 WHERE id=11")
+        execute("UPDATE station_monitor_task SET local_task_id='origin', round_id=(SELECT id FROM station_monitor_round WHERE batch_id=11 AND round_no=1), status='FAILED', available_at=UTC_TIMESTAMP(),attempt=1 WHERE source_key='rename' AND round_no=1")
+        execute("UPDATE station_monitor_task SET local_task_id='later', round_id=(SELECT id FROM station_monitor_round WHERE batch_id=11 AND round_no=2), status='RUNNING', started_at=TIMESTAMPADD(SECOND,%s,'1970-01-01'),available_at=UTC_TIMESTAMP(),attempt=1 WHERE source_key='rename' AND round_no=2",(stamp+1,))
+        execute("INSERT INTO station_monitor_supplement_task(local_task_id,origin_task_id,origin_batch_id,origin_round_id,target_scope_key,status,attempt,started_at,finished_at) SELECT 'XPL-next','origin',11,round_id,%s,4,1,%s,%s FROM station_monitor_task WHERE local_task_id='origin'",(tuple(monitor.SCOPES)[0],stamp+3,stamp+4))
+        self.assertEqual(('RUNNING',None), states()['旧名字'])
+        execute("UPDATE station_monitor_task SET status='FAILED', finished_at=UTC_TIMESTAMP() WHERE local_task_id='later'")
+        self.assertEqual(('NO_RECEIPT',None),states()['旧名字'])
+        execute("UPDATE station_monitor_supplement_task SET status=2,finished_at=0 WHERE local_task_id='XPL-next'")
+        self.assertEqual(('RUNNING',None),states()['旧名字'])
+        execute("INSERT INTO history(source_key,received_at,task_id,device_id,price_json,pile_json,pile_busy) VALUES ('rename',%s,'XPL-next','fixture',JSON_OBJECT('priceTrendTitle','全时段统一电价','currentPrice','0.8'),JSON_ARRAY(JSON_OBJECT('status','充电中')),1),('rename',%s,'later','fixture',NULL,NULL,NULL)",(stamp+8,stamp+12))
+        self.assertEqual(('RECOVERED',stamp+8),states()['旧名字'])
+        stats = monitor.read_ingestion(connect, 'history')
+        self.assertEqual(1,stats['queues']['AMAP']['previousCross'])
+        self.assertEqual(1,stats['quality']['counts']['COMPLETE'])
+        self.assertEqual(1,stats['supplement']['AMAP']['today']['stations'])
 
 
 if __name__ == '__main__':

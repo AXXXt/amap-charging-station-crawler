@@ -2,6 +2,9 @@ package com.tigercode.evcollector.network
 
 import android.content.Context
 import android.os.Build
+import android.os.SystemClock
+import com.tigercode.evcollector.core.engine.AmapSliderRestartPolicy
+import com.tigercode.evcollector.engine.AmapSliderRecoveryStore
 import com.tigercode.evcollector.AppPreferences
 import android.os.Handler
 import android.os.Looper
@@ -25,7 +28,16 @@ internal fun collectorCapabilities(context: Context): Map<String, Any> = mapOf(
     "remoteDeviceControl" to 1,
     "collectionRunning" to AppPreferences.isScanning(context),
     "collectionMode" to if (AppPreferences.isMonitorMode(context) && AppPreferences.isPriorityStationMode(context)) "PRIORITY_DETAIL" else "OTHER",
-)
+) + plannedRest(context)
+
+private fun plannedRest(context: Context): Map<String, Any> {
+    val slider = runCatching {
+        AmapSliderRecoveryStore.state(context)?.let { AmapSliderRestartPolicy.remainingMs(it, SystemClock.elapsedRealtime()) }
+    }.getOrNull() ?: 0L
+    val remaining = maxOf(slider, AppPreferences.pacingCooldownUntil(context) - System.currentTimeMillis())
+    if (remaining <= 0L) return emptyMap()
+    return mapOf("plannedRestKind" to "COOLDOWN", "plannedRestSeconds" to (remaining + 999L) / 1000L)
+}
 
 class FleetStoppedException : CancellationException("收到全部停止指令")
 

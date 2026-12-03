@@ -55,6 +55,12 @@
           <progress id="day-progress" aria-label="今日站点入库覆盖率" max="1" value="0" hidden></progress>
           <p id="today-coverage">登录后查看今日入库</p>
         </div>
+        <a class="day-missing day-quality" id="quality-link" href="#outstanding?quality=COMPLETE" aria-label="查看今日完整入库及缺项站点">
+          <h3>今日完整入库</h3>
+          <div class="day-value"><strong class="digits" id="today-complete">—</strong><span>站</span></div>
+          <p id="quality-compare">等待昨日同期数据</p>
+          <span class="text-link">查看完整与缺项 <span aria-hidden="true">→</span></span>
+        </a>
         <a class="day-missing" id="outstanding-link" href="#outstanding" aria-label="查看今日未入库站点名单">
           <h3>今日尚无新数据</h3>
           <div class="day-value"><strong class="digits" id="today-outstanding">—</strong><span>站</span></div>
@@ -187,6 +193,7 @@
             <div class="list-pagination"><span id="review-page" class="quiet digits"></span><div><button id="review-prev" type="button">上一页</button><button id="review-next" type="button">下一页</button></div></div>
           </details>
         </div>
+        <nav id="list-breakdown" class="list-breakdown" aria-label="按统计分类筛选" hidden></nav>
         <form id="outstanding-filters" class="list-filters" role="search">
           <label for="outstanding-platform">任务归属
             <select id="outstanding-platform"><option value="">全部平台</option><option value="BAIDU">百度</option><option value="AMAP">高德</option></select>
@@ -203,7 +210,7 @@
         </div>
         <div class="table-scroll outstanding-scroll">
           <table id="outstanding-table" class="outstanding-table" aria-label="今日尚无新数据的正式站点">
-            <thead><tr><th scope="col" class="number">序号</th><th scope="col">站点名称 / 地址</th><th scope="col">任务归属</th><th scope="col">最近一次入库</th></tr></thead>
+            <thead><tr><th scope="col" class="number">序号</th><th scope="col">站点名称 / 地址</th><th scope="col" id="list-status-column">任务归属 / 当前状态</th><th scope="col">最近一次入库</th></tr></thead>
             <tbody></tbody>
           </table>
         </div>

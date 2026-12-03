@@ -6,6 +6,9 @@ const pageParams = new URLSearchParams(location.search);
 const previewMode = pageParams.get('preview') === '1';
 const demoMode = previewMode && pageParams.get('demo') === '1';
 const platformNames = { BAIDU: '百度', AMAP: '高德' };
+const reasonNames = { UNCLAIMED: '今日尚未领取', PRIMARY: '主任务采集中', RETRY: '本端重试', CROSS_WAIT: '跨端待领取', CROSS_RUN: '跨端采集中', ENDED: '已结束仍未入库' };
+const qualityNames = { COMPLETE: '电价和桩状态齐全', NO_PILES: '缺桩状态', NO_TARIFF: '缺有效电价', SEPARATE: '两项在不同记录', NEITHER: '两项均缺' };
+const effectNames = { WAITING: '更名后待领取', RUNNING: '更名后执行中', NO_RECEIPT: '已尝试，尚未入库', RECOVERED: '已恢复入库' };
 const outcomeNames = {
   REQUESTED: '等待结果', NO_ACTION: '未执行恢复', REJECTED: '校验未通过',
   RESUMED: '恢复续采', NEEDS_REVIEW: '恢复未完成', CANCELLED: '已取消',
@@ -107,6 +110,7 @@ function apply(result) {
   render();
   if (isOutstandingPage()) loadOutstanding();
   checkSubmittedReview();
+  if (stationList?.kind === 'changed' && stationList.page && !document.hidden) loadStationList(stationList.page, true);
 }
 
 async function refresh({ resetLogs = false, force = false } = {}) {
@@ -234,6 +238,24 @@ function duration(seconds) {
   return [days ? days + ' 天' : '', hours ? hours + ' 小时' : '', mins ? mins + ' 分钟' : ''].filter(Boolean).join(' ');
 }
 
+const queueExpanded = new Set();
+function queueDetails(platform, report) {
+  const details = element('details', null, 'queue-details');
+  const labels = { LOW_SAMPLE: '近期完成样本不足', PAUSED: '该端已停采', OFFLINE: '设备离线', UNKNOWN: '设备状态待确认', RESTING: '设备轮休中', STALLED: '设备暂无进展', WAIT_ROUND: '等待开轮', DONE: '本轮主任务与重试已结束' };
+  const summary = element('summary');
+  const eta = report.estimate;
+  summary.append(element('span', '本轮剩余 ' + digits(report.remaining) + ' 单'), element('span', eta ? '预计结束 ' + at(eta[0], roundTime) + '–' + at(eta[1], at(eta[0], date) === at(eta[1], date) ? minutes : roundTime) : labels[report.estimateState] || '暂无估时', 'queue-estimate'));
+  details.append(summary);
+  for (const [key, title] of [['main', '首次主任务'], ['retry', '本端重试']]) {
+    const phase = report[key];
+    details.append(element('p', title + ' · 待领取 ' + digits(phase.pending) + ' 单，执行中 ' + digits(phase.running) + ' 单 · 阶段用时 ' + duration(phase.elapsedSeconds), 'cell-note digits'));
+  }
+  details.append(element('p', '送往另一端的补采 · 本轮剩 ' + digits(report.currentCross) + ' 单，前轮遗留 ' + digits(report.previousCross) + ' 单。主任务结束估时按近 30 / 60 分钟实际完成量计算。', 'cell-note digits'));
+  details.open = queueExpanded.has(platform);
+  summary.addEventListener('click', () => { if (details.open) queueExpanded.delete(platform); else queueExpanded.add(platform); });
+  return details;
+}
+
 function renderOverview(ingestion) {
   const today = ingestion?.total?.today;
   setText('today-window', ingestion ? at(ingestion.dayStart, date) + ' · 00:00–' + at(ingestion.cutoff) : '北京时间 · 等待入库数据');
@@ -245,6 +267,12 @@ function renderOverview(ingestion) {
   setText('formal-count', digits(today?.stationsInScope));
   setText('today-stations', digits(today?.stations));
   setText('scope-stations', digits(today?.stationsInScope));
+  const quality = ingestion?.quality;
+  setText('today-complete', digits(quality?.counts.COMPLETE));
+  const diff = quality ? quality.counts.COMPLETE - quality.yesterdaySameTime : null;
+  setText('quality-compare', quality ? '昨日同期 ' + digits(quality.yesterdaySameTime) + ' 站 · ' + (diff === 0 ? '持平' : (diff > 0 ? '增加 ' : '减少 ') + digits(Math.abs(diff)) + ' 站') : '等待同期数据');
+  $('quality-link').setAttribute('aria-disabled', String(!quality));
+  $('quality-link').tabIndex = quality ? 0 : -1;
   setText('today-outstanding', digits(today?.outstanding));
   setText('stale-count', digits(ingestion?.threeDayOutstandingCount));
   setText('today-snapshots', digits(today?.snapshots));
@@ -288,6 +316,8 @@ function renderOverview(ingestion) {
     completed.append(element('strong', previous ? '用时 ' + duration(previous.elapsedSeconds) : times ? '暂无已结束轮次' : '耗时暂不可用', 'digits'));
     if (previous) completed.append(element('span', at(previous.startedAt, roundTime) + '–' + at(previous.finishedAt, roundTime), 'cell-note digits'));
     row.append(owner, day, running, completed);
+    const queue = ingestion?.queues?.[platform];
+    if (queue) row.append(queueDetails(platform, queue));
     platformBox.append(row);
   }
   const crossBox = $('cross-rows');
@@ -327,6 +357,7 @@ let outstandingFetchNumber = 0;
 let outstandingParams = new URLSearchParams((location.hash || '').split('?')[1] || '');
 
 const threeDayList = () => isOutstandingPage() && outstandingParams.get('days') === '3';
+const qualityList = () => !threeDayList() && isOutstandingPage() && outstandingParams.has('quality');
 const reviewLabels = { CHANGED: '已改名', UNCHANGED: '原名一致', REVIEW: '待人工核实', ERROR: '查询失败', SKIPPED: '已跳过' };
 let review = null;
 let reviewPage = 1;
@@ -359,6 +390,7 @@ function presentStationList(data) {
   const changed = kind === 'changed';
   const count = changed ? data.matched : data.total;
   stationList.page = data.page;
+  stationList.loaded = true;
   const summary = changed
     ? (data.interrupted ? '核名中断' : '核名完成') + ' · 本次名单 ' + digits(data.total) + ' 站，成功更名 ' + digits(count) + ' 站'
     : (query ? '符合搜索条件 ' : '共 ') + digits(count) + (kind === 'archive' ? ' 份档案' : ' 个站点');
@@ -369,6 +401,7 @@ function presentStationList(data) {
     if (changed) {
       li.append(element('span', item.before), element('span', ' => ', 'rename-arrow'), element('strong', item.mapName),
         element('span', '（归属' + platformNames[item.platform] + '任务）', 'rename-owner'));
+      if (item.effect) li.append(element('span', effectNames[item.effect] + (item.firstRecoveredAt ? ' · 首次恢复 ' + at(item.firstRecoveredAt, date) + ' ' + at(item.firstRecoveredAt) : ''), 'cell-note rename-effect ' + (item.effect === 'RECOVERED' ? 'state good' : '')));
     } else {
       li.append(element('strong', item.name || '未登记站名'),
         element('span', [item.city, item.district, item.address].filter(Boolean).join(' · ') || '暂无地址', 'cell-note'));
@@ -383,31 +416,42 @@ function presentStationList(data) {
   $('station-list-next').disabled = data.page >= data.pages;
 }
 
-async function loadStationList(page = 1) {
-  if (!stationList) return;
+async function loadStationList(page = 1, background = false) {
+  if (!stationList || (background && (stationList.loading || !stationList.loaded))) return;
+  const list = stationList;
+  list.loading = true;
   const number = ++listRequestNumber;
   const { kind, jobId, query } = stationList;
   const changed = kind === 'changed';
   const params = new URLSearchParams(changed ? { jobId, changedOnly: 'true', page } : { catalog: kind, q: query, page });
-  setText('station-list-summary', '正在读取名单…');
-  $('station-list-items').replaceChildren();
-  message('station-list-empty', '');
-  setText('station-list-page', '');
-  stationList.requestedPage = page;
-  $('station-list-retry').hidden = true;
-  $('station-list-prev').disabled = $('station-list-next').disabled = true;
+  if (!background) {
+    setText('station-list-summary', '正在读取名单…');
+    $('station-list-items').replaceChildren();
+    message('station-list-empty', '');
+    setText('station-list-page', '');
+    list.requestedPage = page;
+    list.loaded = false;
+    $('station-list-retry').hidden = true;
+    $('station-list-prev').disabled = $('station-list-next').disabled = true;
+  }
   try {
     const response = await request((changed ? '/name-review?' : '/station-catalog?') + params);
     if (number !== listRequestNumber || !stationList || !connected) return;
+    const scroll = $('station-list-items').scrollTop;
     presentStationList(changed ? response.review : response);
+    if (background) $('station-list-items').scrollTop = scroll;
   } catch (error) {
     if (number !== listRequestNumber || !stationList || !connected) return;
     if (error.status === 401) {
       connected = false; key = ''; snapshot = null; clearReviewSession(); showAuth(); render();
       return;
     }
-    setText('station-list-summary', '名单读取失败，请重新读取。');
-    $('station-list-retry').hidden = false;
+    if (!background) {
+      setText('station-list-summary', '名单读取失败，请重新读取。');
+      $('station-list-retry').hidden = false;
+    }
+  } finally {
+    if (number === listRequestNumber) list.loading = false;
   }
 }
 
@@ -483,21 +527,47 @@ function renderReview(data) {
   $('review-next').disabled = outstandingLoading || review.page >= review.pages;
 }
 
+function renderBreakdown(data, quality) {
+  const box = $('list-breakdown');
+  box.hidden = !data || threeDayList();
+  if (box.hidden) return;
+  const field = quality ? 'quality' : 'reason';
+  const counts = (quality ? data.qualityCounts : data.reasonCounts) || {};
+  const selected = outstandingParams.get(field) || 'ALL';
+  const options = { ALL: '全部', ...(quality ? qualityNames : reasonNames) };
+  const all = outstandingParams.get('platform') ? data.platforms[outstandingParams.get('platform')] : data.total;
+  const signature = JSON.stringify([outstandingParams.toString(), counts, all]);
+  if (box.dataset.signature === signature) return;
+  box.dataset.signature = signature;
+  box.replaceChildren(...Object.entries(options).map(([key, label]) => {
+    const params = new URLSearchParams(outstandingParams);
+    params.delete('page');
+    if (key !== 'ALL' || quality) params.set(field, key); else params.delete(field);
+    const link = element('a', null, 'breakdown-link');
+    link.href = '#outstanding' + (params.size ? '?' + params : '');
+    if (key === selected) link.setAttribute('aria-current', 'true');
+    link.append(element('span', label), element('strong', digits(key === 'ALL' ? all : counts[key]), 'digits'));
+    return link;
+  }));
+}
+
 function renderOutstanding() {
   const active = isOutstandingPage();
   $('overview-view').hidden = active;
   $('outstanding-view').hidden = !active;
   const threeDays = threeDayList();
-  const title = threeDays ? '近三天未入库站点' : '今日未入库站点';
+  const quality = qualityList();
+  const title = quality ? '今日入库完整度' : threeDays ? '近三天未入库站点' : '今日未入库站点';
   setText('page-title', active ? title : '采集监控台');
   if (!active) return;
   const data = outstandingSnapshot;
   const available = data && connected;
-  setText('outstanding-title', threeDays ? '近三天未入库名单' : '今日未入库名单');
+  setText('outstanding-title', quality ? '完整与缺项名单' : threeDays ? '近三天未入库名单' : '今日未入库名单');
   $('outstanding-table').setAttribute('aria-label', title);
   const range = available ? (threeDays ? at(data.windowStart, date) + ' 至 ' : '') + at(data.dayStart, date) : '';
-  setText('finding', available ? range + ' 有 ' + digits(data.total) + ' 个正式站点没有新数据。' : '按实际入库记录核对正式站点名单。');
-  setText('outstanding-foot', (threeDays ? '按北京时间今天及前两个自然日统计。' : '按北京时间今日统计。') + '主任务或跨端补采一旦有新数据入库，站点就会在名单刷新时移出。');
+  setText('finding', available ? range + ' 有 ' + digits(data.total) + (quality ? ' 个正式站点已有新数据。' : ' 个正式站点没有新数据。') : '按实际入库记录核对正式站点名单。');
+  setText('outstanding-foot', quality ? '按站点去重。同一条入库记录同时有有效分时或统一电价、桩状态，计为完整。' : (threeDays ? '按北京时间今天及前两个自然日统计。' : '按北京时间今日统计。') + '主任务或跨端补采一旦有新数据入库，站点就会在名单刷新时移出。');
+  renderBreakdown(available ? data : null, quality);
   renderReview(available ? data : null);
   setText('outstanding-summary', available ? '合计 ' + digits(data.total) + ' 站 · 百度 ' + digits(data.platforms.BAIDU) + ' 站 · 高德 ' + digits(data.platforms.AMAP) + ' 站' : '站点名单暂不可用');
   setText('outstanding-cutoff', available ? at(data.dayStart, date) + ' · 截止 ' + at(data.cutoff) : '');
@@ -510,11 +580,18 @@ function renderOutstanding() {
     row.append(element('td', digits((data.page - 1) * data.pageSize + index + 1), 'number digits'));
     const station = element('td', null, 'station-cell');
     station.append(element('strong', item.name), element('span', [item.city, item.address].filter(Boolean).join(' · ') || '暂无地址', 'cell-note'));
-    row.append(station, element('td', platformNames[item.platform] || '待核实', 'station-owner'), element('td', item.latestAt ? at(item.latestAt, date) + ' ' + at(item.latestAt, minutes) : '未查到历史入库', 'station-latest digits'));
+    const status = element('td', platformNames[item.platform] || '待核实', 'station-owner');
+    const category = quality ? qualityNames[item.quality] : reasonNames[item.reason];
+    if (category && !threeDays) status.append(element('strong', category, 'station-state'));
+    if (!quality && !threeDays) {
+      if (item.lastPlatform) station.append(element('span', '最近领取 · ' + platformNames[item.lastPlatform] + (item.lastClaimAt ? ' ' + at(item.lastClaimAt, roundTime) : ''), 'cell-note'));
+      if (item.lastFailure) station.append(element('span', '最近失败 · ' + (platformNames[item.failurePlatform] || '') + ' ' + item.lastFailure, 'cell-note failure-note'));
+    }
+    row.append(station, status, element('td', item.latestAt ? at(item.latestAt, date) + ' ' + at(item.latestAt, minutes) : '未查到历史入库', 'station-latest digits'));
   }
   if (!body.rows.length) {
     const row = body.insertRow();
-    const cell = element('td', outstandingLoading ? '正在读取…' : outstandingError || (!connected ? '登录后查看站点名单' : available ? data.total === 0 ? (threeDays ? '近三天全部正式站点均有新数据' : '今日全部正式站点已有新数据') : '没有符合筛选条件的站点' : '等待入库数据'), 'table-empty');
+    const cell = element('td', outstandingLoading ? '正在读取…' : outstandingError || (!connected ? '登录后查看站点名单' : available ? data.total === 0 ? (quality ? '今日暂无入库站点' : threeDays ? '近三天全部正式站点均有新数据' : '今日全部正式站点已有新数据') : '没有符合筛选条件的站点' : '等待入库数据'), 'table-empty');
     cell.colSpan = 4;
     row.append(cell);
   }
@@ -532,7 +609,7 @@ async function loadOutstanding() {
   outstandingError = '';
   renderOutstanding();
   try {
-    const fetchReview = threeDayList() && !previewMode && !snapshot?.preview;
+    const fetchReview = threeDayList() && (!previewMode || demoMode) && (!snapshot?.preview || demoMode);
     const [list, job] = await Promise.allSettled([request('/outstanding-stations?' + outstandingParams),
       fetchReview ? request('/name-review?page=' + reviewPage) : Promise.resolve({ review: null })]);
     if (number !== outstandingFetchNumber || !connected || !isOutstandingPage()) return;
@@ -553,6 +630,7 @@ async function loadOutstanding() {
 
 function navigateOutstanding(params) {
   if (threeDayList()) params.set('days', '3');
+  if (qualityList() && !params.has('quality')) params.set('quality', 'ALL');
   const next = '#outstanding' + (params.size ? '?' + params : '');
   if (location.hash === next) { loadOutstanding(); return; }
   location.hash = next;
@@ -592,6 +670,8 @@ function statusOf(device) {
   if (!isOnline(device)) return ['心跳超时', 'warn'];
   if (device.stopRequired) return device.stopAcknowledged ? ['已停止', 'neutral'] : ['等待停采回执', 'warn'];
   if (device.runRequested === false) return ['已停止', 'neutral'];
+  if (device.diagnostic?.state === 'STALLED') return ['在线 · 进度停滞', 'warn'];
+  if (device.diagnostic?.state === 'RESTING') return ['计划休息中', 'neutral'];
   if (device.currentTaskId) return ['正在执行任务', 'good'];
   if (device.runRequested === true) return ['采集中 · 等待任务', 'good'];
   return ({ RUNNING: ['采集中', 'good'], IDLE: ['空闲', 'neutral'], PAUSED: ['已暂停', 'warn'],
@@ -666,6 +746,12 @@ function renderDevices(view, ingestion, operations) {
     const state = row.insertCell();
     const [text, tone] = statusOf(device);
     state.append(element('span', device ? text : id ? '仅有入库记录' : text, `state ${tone}`));
+    if (device?.diagnostic) {
+      const d = device.diagnostic;
+      const steps = { AFTER_REST: '百度轮休结束后仍未领取', WAIT_CLAIM: '有任务可领，仍在等领', CLAIMED: '领取后等待开始', EXECUTING: '执行中未见新进展', SAVING: '保存入库', RETURNING: '返回搜索页', ...stageNames };
+      const note = d.state === 'RESTING' ? '预计 ' + at(d.until, minutes) + ' 结束休息' : (steps[d.step] || '任务未见新进展') + ' · ' + duration(d.seconds);
+      state.append(element('span', note, 'cell-note ' + (d.state === 'STALLED' ? 'stall-note' : '')));
+    }
     if (device?.currentTaskId) {
       const task = element('span', shortDeviceId(device.currentTaskId), 'cell-note digits');
       task.title = `在途任务：${device.currentTaskId}`; state.append(task);
@@ -885,10 +971,12 @@ function render() {
 }
 
 window.addEventListener('hashchange', outstandingRouteChanged);
+$('quality-link').addEventListener('click', event => { if (!snapshot?.ingestion?.quality) event.preventDefault(); });
 $('outstanding-link').addEventListener('click', event => { if (!snapshot?.ingestion?.total?.today) event.preventDefault(); });
 $('outstanding-filters').addEventListener('submit', event => {
   event.preventDefault();
-  const params = new URLSearchParams();
+  const params = new URLSearchParams(outstandingParams);
+  for (const field of ['page', 'platform', 'q']) params.delete(field);
   if ($('outstanding-platform').value) params.set('platform', $('outstanding-platform').value);
   if ($('outstanding-search').value.trim()) params.set('q', $('outstanding-search').value.trim());
   navigateOutstanding(params);

@@ -116,6 +116,8 @@ class CollectionEngine(
     private val runMutex = Mutex()
     private var activeJob: Job? = null
     private var verificationStation = ""
+    @Volatile var monitorStep: String = ""
+        private set
 
     @Volatile
     private var stopRequested = false
@@ -1400,7 +1402,7 @@ class CollectionEngine(
                     collectedCount,
                     card.name,
                 )
-                // No tariff sheet opened; remain on the homepage for the final live-field read.
+                merged = merged.copy(priceTrendTitle = "全时段统一电价")
             }
             is PriceEntryResult.NotFound -> {
                 emit(
@@ -2494,6 +2496,16 @@ class CollectionEngine(
         stationCount: Int,
         currentStation: String,
     ) {
+        monitorStep = when (state) {
+            CollectionState.OPENING_AMAP -> "OPEN_MAP"
+            CollectionState.SCANNING_RESULTS -> "SEARCH"
+            CollectionState.OPENING_DETAIL -> "OPEN_DETAIL"
+            CollectionState.READING_DETAIL -> "READ_DETAIL"
+            CollectionState.OPENING_PRICE, CollectionState.READING_PRICE -> "PRICE"
+            CollectionState.SAVING -> "SAVING"
+            CollectionState.RETURNING -> "RETURNING"
+            else -> ""
+        }
         AppPreferences.appendLog(context, message)
         listeners.forEach { listener ->
             listener.onEvent(state, message, stationCount, currentStation)

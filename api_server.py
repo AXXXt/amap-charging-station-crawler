@@ -1464,7 +1464,7 @@ def _require_mobile_device(authorization):
     return row
 
 
-def _update_monitor_device_task(device_id, task_id, status):
+def _update_monitor_device_task(device_id, task_id, status, stage=None):
     """更新设备当前任务指针（MONITOR 模式专用）。
 
     `collector_device.current_task_id` 上有部分唯一索引（`idx_device_current_task`）：
@@ -1499,6 +1499,7 @@ def _update_monitor_device_task(device_id, task_id, status):
             "UPDATE collector_device SET current_task_id=?, status=?, updated_at=? WHERE id=?",
             (task_id or None, status, now, device_id),
         )
+        collector_monitor.record_task_step(conn, device_id, task_id, stage, int(time.time()))
         conn.commit()
     except Exception as error:
         conn.rollback()
@@ -2083,6 +2084,7 @@ def mobile_heartbeat(
     device = _require_mobile_device(authorization)
     now = _mobile_utc()
     conn = mobile_conn()
+    collector_monitor.record_heartbeat(conn, device['id'], request.capabilities, device['last_heartbeat_at'], int(time.time()))
     conn.execute(
         """UPDATE collector_device SET
                status = ?, capabilities = ?, app_version = ?, parser_version = ?,
@@ -2229,7 +2231,7 @@ def collector_monitor_overview(
     response.headers["Cache-Control"] = "no-store"
     ingestion, operations = None, None
     try:
-        ingestion = {name: value for name, value in _monitor_ingestion().items() if name != "outstandingToday"}
+        ingestion = collector_monitor.public_ingestion(_monitor_ingestion())
     except (pymysql.MySQLError, RuntimeError):
         pass
     try:
@@ -2238,6 +2240,7 @@ def collector_monitor_overview(
         )
     except sqlite3.Error:
         pass
+    collector_monitor.attach_diagnostics(ingestion, operations)
     return {"ingestion": ingestion, "operations": operations,
             "deviceView": collector_monitor.read_device_view(ingestion, operations, MOBILE_DB_PATH)}
 
@@ -2251,12 +2254,16 @@ def collector_monitor_outstanding_stations(
     page: int = Query(1, ge=1, le=100000),
     page_size: int = Query(50, ge=1, le=100),
     days: Literal["1", "3"] = Query("1"),
+    reason: Optional[Literal["UNCLAIMED", "PRIMARY", "RETRY", "CROSS_WAIT", "CROSS_RUN", "ENDED"]] = Query(None),
+    quality: Optional[Literal["ALL", "COMPLETE", "NO_PILES", "NO_TARIFF", "SEPARATE", "NEITHER"]] = Query(None),
 ):
     _require_collector_monitor_key(x_collector_monitor_key)
     response.headers["Cache-Control"] = "no-store"
+    if not collector_monitor.valid_list_filters(int(days), reason, quality):
+        raise HTTPException(422, detail="INVALID_STATION_LIST_FILTERS")
     try:
         result = collector_monitor.list_outstanding(_monitor_ingestion(), platform=platform, query=q,
-                                                   page=page, page_size=page_size, days=int(days))
+                                                   page=page, page_size=page_size, days=int(days), reason=reason, quality=quality)
         if days == "3":
             result["missingMapKeys"] = collector_name_review.missing_keys(result["platforms"])
         return result
@@ -2285,7 +2292,8 @@ def collector_monitor_name_review(response: Response, page: int = Query(1, ge=1,
     _require_collector_monitor_key(x_collector_monitor_key)
     response.headers["Cache-Control"] = "no-store"
     try:
-        review = collector_name_review.latest(_henan_mysql_conn, page, job_id, changed_only)
+        review = collector_name_review.latest(_henan_mysql_conn, page, job_id, changed_only,
+                                             site_exploration_bridge.dynamic_history_table)
         if job_id is not None and review is None:
             raise HTTPException(404, detail="NAME_REVIEW_NOT_FOUND")
         return {"review": review}
@@ -2453,7 +2461,7 @@ def _mobile_claim_allowed(request, device):
             if tariff_scope:
                 collector = priority_station_scopes.EXPECTED_SCOPES[tariff_scope][0]
                 task = _with_daily_tariff(task, collector)
-            _update_monitor_device_task(device["id"], task["id"], "RUNNING")
+            _update_monitor_device_task(device["id"], task["id"], "RUNNING", "CLAIMED")
         return {"task": task, "reason": reason}
     collector = "BAIDU" if mode.startswith("BAIDU") else "AMAP"
     if HENAN_MYSQL_AUTHORITATIVE:
@@ -2670,7 +2678,7 @@ def mobile_ack_task(
             task = monitor_scheduler.ack(DB_CONFIG, task_id, device["id"], request.leaseToken)
         except monitor_scheduler.MonitorTaskError as error:
             raise HTTPException(409, detail=str(error))
-        _update_monitor_device_task(device["id"], task_id, "RUNNING")
+        _update_monitor_device_task(device["id"], task_id, "RUNNING", "EXECUTING")
         return {"task": task}
     henan_task = _henan_mysql_get_task(task_id) if HENAN_MYSQL_AUTHORITATIVE else None
     if HENAN_MYSQL_AUTHORITATIVE and henan_task is not None:
@@ -2770,7 +2778,8 @@ def mobile_progress_task(
             )
         except monitor_scheduler.MonitorTaskError as error:
             raise HTTPException(409, detail=str(error))
-        _update_monitor_device_task(device["id"], task_id, "RUNNING")
+        step = (request.progress or {}).get('stage') or (request.progress or {}).get('step')
+        _update_monitor_device_task(device["id"], task_id, "RUNNING", step if isinstance(step, str) and step in collector_monitor.MONITOR_STAGES else None)
         return {"task": task}
     henan_task = _henan_mysql_get_task(task_id) if HENAN_MYSQL_AUTHORITATIVE else None
     if HENAN_MYSQL_AUTHORITATIVE and henan_task is not None:
@@ -2856,7 +2865,7 @@ def mobile_complete_task(
             )
         except monitor_scheduler.MonitorTaskError as error:
             raise HTTPException(409, detail=str(error))
-        _update_monitor_device_task(device["id"], "", "IDLE")
+        _update_monitor_device_task(device["id"], "", "IDLE", "REPORTED")
         return {"task": task}
     henan_task = _henan_mysql_get_task(task_id) if HENAN_MYSQL_AUTHORITATIVE else None
     if HENAN_MYSQL_AUTHORITATIVE and henan_task is not None:
@@ -2963,7 +2972,8 @@ def mobile_release_task(
         task = monitor_scheduler.release(DB_CONFIG, task_id, device["id"], request.leaseToken)
     except monitor_scheduler.MonitorTaskError as error:
         raise HTTPException(409, detail=str(error))
-    _update_monitor_device_task(device["id"], "", "IDLE")
+    stage = "BAIDU_REST" if collector_monitor.device_platform(device) == "BAIDU" else "RETURNED"
+    _update_monitor_device_task(device["id"], "", "IDLE", stage)
     return {"released": True, "task": task}
 
 
@@ -2983,7 +2993,7 @@ def mobile_fail_task(
             )
         except monitor_scheduler.MonitorTaskError as error:
             raise HTTPException(409, detail=str(error))
-        _update_monitor_device_task(device["id"], "", "IDLE")
+        _update_monitor_device_task(device["id"], "", "IDLE", "REPORTED")
         return {"task": task}
     henan_task = _henan_mysql_get_task(task_id) if HENAN_MYSQL_AUTHORITATIVE else None
     if HENAN_MYSQL_AUTHORITATIVE and henan_task is not None:

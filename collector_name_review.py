@@ -163,7 +163,46 @@ def run(conn, table, job, rows, invalidate):
         conn.close()
 
 
-def latest(connect, page, job_id=None, changed_only=False):
+def recovery_after_rename(cur, table, job, rows):
+    """Batch only the displayed identities, across rounds and both executing platforms."""
+    keys = [r['source_key'] for r in rows if r['status'] == 'CHANGED' and r['checked_at']]
+    if not keys:
+        return {}
+    marks = ','.join(['%s'] * len(keys))
+    where = f"i.job_id=%s AND i.source_key IN ({marks})"
+    args = (job, *keys)
+    cur.execute(f"""SELECT i.source_key, MIN(h.received_at) AS recovered FROM {TABLE} i
+        JOIN {table} h ON h.source_key=i.source_key COLLATE utf8mb4_general_ci AND h.received_at>i.checked_at
+            AND h.received_at<=UNIX_TIMESTAMP() WHERE {where} GROUP BY i.source_key""", args)
+    recovered = {r['source_key']: int(r['recovered']) for r in cur.fetchall()}
+    last_claim = "GREATEST(COALESCE(TIMESTAMPDIFF(SECOND,'1970-01-01 00:00:00',t.started_at),0),COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(t.progress,'$._monitorClaimAt')) AS UNSIGNED),0))"
+    cur.execute(f"""SELECT i.source_key,t.status,{last_claim} AS claimed FROM {TABLE} i
+        JOIN station_monitor_task t ON t.source_key=i.source_key COLLATE utf8mb4_general_ci
+        WHERE {where} AND {last_claim}>i.checked_at""", args)
+    attempts = list(cur.fetchall())
+    cur.execute("SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='station_monitor_supplement_task'")
+    if cur.fetchone():
+        cross_claim = "GREATEST(s.started_at,COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(s.progress,'$._monitorClaimAt')) AS UNSIGNED),0))"
+        cur.execute(f"""SELECT i.source_key,CASE s.status WHEN 1 THEN 'LEASED' WHEN 2 THEN 'RUNNING'
+                WHEN 3 THEN 'COMPLETED' WHEN 4 THEN 'FAILED' ELSE 'PENDING' END AS status,{cross_claim} AS claimed
+            FROM {TABLE} i JOIN station_monitor_task t ON t.source_key=i.source_key COLLATE utf8mb4_general_ci
+            JOIN station_monitor_supplement_task s ON s.origin_task_id=t.local_task_id
+                AND s.origin_round_id=t.round_id AND s.origin_batch_id=t.batch_id
+            WHERE {where} AND {cross_claim}>i.checked_at""", args)
+        attempts.extend(cur.fetchall())
+    result = {key: {'effect': 'WAITING', 'firstRecoveredAt': None} for key in keys}
+    for attempt in attempts:
+        item = result[attempt['source_key']]
+        if attempt['status'] in ('RUNNING', 'LEASED'):
+            item['effect'] = 'RUNNING'
+        elif item['effect'] == 'WAITING':
+            item['effect'] = 'NO_RECEIPT'
+    for key, stamp in recovered.items():
+        result[key] = {'effect': 'RECOVERED', 'firstRecoveredAt': stamp}
+    return result
+
+
+def latest(connect, page, job_id=None, changed_only=False, history_table='site_exploration_charging_station_dynamic_history'):
     """Read one confirmed job (latest by default), with filtering before pagination."""
     page_size = 50
     conn = connect()
@@ -193,20 +232,22 @@ def latest(connect, page, job_id=None, changed_only=False):
                 if interrupted:
                     counts['SKIPPED'] = counts.get('SKIPPED', 0) + counts.pop('PENDING')
             status_filter = " AND status='CHANGED'" if changed_only else ""
-            cur.execute(f'''SELECT platform,old_name,map_name,status,reason FROM {TABLE} WHERE job_id=%s{status_filter}
+            cur.execute(f'''SELECT source_key,checked_at,platform,old_name,map_name,status,reason FROM {TABLE} WHERE job_id=%s{status_filter}
                             ORDER BY platform,old_name,source_key LIMIT %s OFFSET %s''',
                         (job, page_size, (page - 1) * page_size))
+            page_rows = cur.fetchall()
+            effects = recovery_after_rename(cur, quote_identifier(history_table, 'dynamic history table'), job, page_rows) if changed_only else {}
             items = []
-            for row in cur.fetchall():
+            for row in page_rows:
                 if interrupted and row['status'] == 'PENDING':
                     row.update(status='SKIPPED', reason='上次核对中断')
                 items.append({'platform': row['platform'], 'before': row['old_name'], 'mapName': row['map_name'],
-                              'status': row['status'], 'reason': row['reason']})
+                              'status': row['status'], 'reason': row['reason'], **effects.get(row['source_key'], {})})
             return {'jobId': job, 'startedAt': int(last['created_ms']) // 1000, 'counts': counts,
                     'running': running, 'interrupted': interrupted, 'total': total, 'items': items,
                     'matched': matched, 'page': page, 'pages': pages, 'pageSize': page_size}
     except pymysql.ProgrammingError as exc:
-        if exc.args[0] == 1146:  # Opening the page does not create tables.
+        if exc.args[0] == 1146 and TABLE in str(exc):  # Opening the page does not create tables.
             return None
         raise
     finally:

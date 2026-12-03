@@ -148,6 +148,17 @@ systemctl reload nginx
 - 当前轮和上一轮按各自正式批次已实际启动的轮次顺序显示，耗时取对应轮的起止时间。后台调度仍使用原轮号。
 - 在「近三天未入库」确认核名后，结果弹窗按本次请求列出已成功写入的站名，显示“旧站名 => 新站名（归属百度任务／高德任务）”，每页 50 条。结果为零时显示“本次没有成功更名的站点”。页面也可重新打开最近一次的成功名单。
 
+## 未入库原因、数据完整度、轮次用时、更名跟踪和设备提醒
+
+从上述监控分支取本次交接提交。已部署上一节版本的环境，备份后在 `/opt/amap-crawler` 按原路径更新以下文件。
+
+- 后端更新 `api_server.py`、`collector_monitor.py`、`collector_name_review.py`、`monitor_scheduler.py`，加入新文件 `collector_diagnostics.py`。
+- 网页同步更新 `collector-monitor/index.html`、`collector-monitor/monitor.js`、`collector-monitor/monitor.css`。若此前尚未发布三日核名功能，一并执行前两节对应的更新。
+- 沿用现有 `.env`、手机登记 SQLite、设备映射、核名 Key 和正式批次。服务启动时会在手机登记库自动创建 `collector_monitor_progress`。执行 `systemctl restart amap-api` 后验证采集接口。原 station-dashboard Go 服务继续处理日报、定时任务和 EVCS 请求。
+- 高德 App 的更新在同一提交的 `android/`。百度 App 在 `hjw-alt/collector-baidu` 的 `codex/baidu-monitor-control-20261125` 分支，提交 `eda8a94`。服务端先上线，再将这两处改动纳入手机当前发布版本，沿用现有签名、递增版本号并覆盖安装，保留设备登记。新版 App 上报执行步骤、计划轮休和页面明确标注的统一价，可在设备下一次采集时核验。
+
+验收时打开「今日完整入库」，检查同一条快照的分时或统一电价与桩状态，并核对昨日同期。进入「今日尚未入库」，六类原因站数之和应等于缺口。展开百度、高德的本轮进度，检查主任务、重试和跨端余量及预计结束时段。打开三日名单的「查看成功更名」检查首次恢复时间。设备行应在在线且任务无进展时显示相应步骤和时长，计划轮休期间显示休息状态。
+
 ## 本机只读预览
 
 运行 python preview_collector_monitor.py，用终端给出的本机地址查看。preview=1&demo=1 使用明确标识的演示数据。预览不注册控制接口，不能用来验证生产设备启停。

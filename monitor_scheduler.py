@@ -411,10 +411,11 @@ def _reap_expired(db_config):
             cursor.execute(
                 "UPDATE station_monitor_task "
                 "SET status='PENDING', lease_device_id='', lease_token='', lease_expires_at=NULL, "
+                "progress=IF(attempt=1,JSON_SET(COALESCE(progress,JSON_OBJECT()),'$._monitorFirstEnd',%s),progress), "
                 "available_at=%s, last_error='LEASE_EXPIRED', updated_at=%s "
                 "WHERE status IN ('LEASED','RUNNING') AND lease_expires_at IS NOT NULL "
                 "AND lease_expires_at < %s AND attempt < max_attempts",
-                (now, now, now),
+                (supplements.unix_time(now), now, now, now),
             )
             cursor.execute(
                 "UPDATE station_monitor_task "
@@ -824,14 +825,19 @@ def _claim_primary_task(cursor, device, batch_id, round_no, now):
     expires_at = (
         datetime.now(timezone.utc) + timedelta(seconds=LEASE_SECONDS)
     ).strftime("%Y-%m-%d %H:%M:%S")
+    # started_at stays the first claim. Preserve the actual retry lease separately for monitor diagnostics.
+    progress_value = _json_object(row.get("progress"))
+    progress_value["_monitorClaimAt"] = supplements.unix_time(now)
+    if row.get("attempt"):
+        progress_value["_monitorRetryAt"] = progress_value["_monitorClaimAt"]
     cursor.execute(
         "UPDATE station_monitor_task SET status='LEASED', lease_device_id=%s, "
         "lease_token=%s, lease_expires_at=%s, attempt=attempt+1, "
-        "started_at=COALESCE(started_at,%s), updated_at=%s WHERE id=%s",
-        (device["id"], token, expires_at, now, now, row["id"]),
+        "started_at=COALESCE(started_at,%s), updated_at=%s, progress=%s WHERE id=%s",
+        (device["id"], token, expires_at, now, now, json.dumps(progress_value), row["id"]),
     )
     row.update(status="LEASED", lease_device_id=device["id"], lease_token=token,
-               lease_expires_at=expires_at, attempt=int(row.get("attempt") or 0) + 1)
+               lease_expires_at=expires_at, progress=progress_value, attempt=int(row.get("attempt") or 0) + 1)
     return row
 
 
@@ -990,6 +996,8 @@ def release(db_config, task_id, device_id, lease_token):
             now = _now()
             attempt = max(0, int(row.get("attempt") or 0) - 1)
             progress_value = _json_object(row.get("progress"))
+            if row.get("started_at"):
+                progress_value.setdefault("_monitorClaimAt", supplements.unix_time(row["started_at"]))
             previous = progress_value.get("_scheduledRest")
             count = int(previous.get("count") or 0) if isinstance(previous, dict) else 0
             progress_value["_scheduledRest"] = {"at": now, "count": count + 1}
@@ -1196,6 +1204,8 @@ def _missing_station_data(error_code, message):
 def _requeue_primary(cursor, row, now, summary, reason):
     retry_at = (_as_utc(now) + timedelta(seconds=10)).strftime("%Y-%m-%d %H:%M:%S")
     progress_value = _json_object(row.get("progress"))
+    if int(row.get("attempt") or 0) == 1:
+        progress_value["_monitorFirstEnd"] = supplements.unix_time(now)
     progress_value["_effectiveResultRetry"] = {"reason": reason, "at": now, "summary": summary}
     cursor.execute(
         "UPDATE station_monitor_task SET status='PENDING',lease_device_id='',lease_token='',"

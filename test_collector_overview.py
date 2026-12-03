@@ -122,7 +122,7 @@ class OverviewAggregationTests(unittest.TestCase):
         connection = MagicMock()
         cursor = connection.cursor.return_value.__enter__.return_value
         cursor.fetchone.side_effect = [{"cutoff": CUTOFF}, {"exists": 1}, {"n": 2986}, {"n": 3045}]
-        cursor.fetchall.side_effect = [members(), [], [], [], []]
+        cursor.fetchall.side_effect = [members(), [], [], [], [], [], []]
         stats = monitor.read_ingestion(lambda: connection, "dynamic_history")
         queries = [call.args[0] for call in cursor.execute.call_args_list]
         self.assertIn("s.station_name", queries[2])

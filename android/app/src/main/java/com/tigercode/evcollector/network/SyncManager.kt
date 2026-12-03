@@ -569,6 +569,7 @@ class SyncManager(
                             leaseToken = task.leaseToken,
                             progress = mapOf(
                                 "leaseHeartbeatAt" to System.currentTimeMillis(),
+                                "stage" to engine.monitorStep,
                             ),
                         ),
                     )

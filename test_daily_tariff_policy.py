@@ -104,7 +104,7 @@ class MonitorClaimTariffTests(unittest.TestCase):
                 self.assertEqual(later["reason"], "MONITOR_CLAIMED")
                 self.assertEqual(later["task"]["leaseToken"], "test-lease")
                 self.claim_task.assert_called_with(self.api.DB_CONFIG, self.device, scope_key=scope)
-                self.update_device.assert_called_with("test-device", "monitor-task", "RUNNING")
+                self.update_device.assert_called_with("test-device", "monitor-task", "RUNNING", "CLAIMED")
                 sql, args = self.cursor.execute.call_args.args
                 self.assertIn("source_key=%s", sql)
                 self.assertIn("'$.priceSchedulePlatform'))=%s", sql)

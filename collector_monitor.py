@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sqlite3
 import time
+import collector_diagnostics as diagnostics
 import fleet_control
 from typing import Literal, Optional
 
@@ -165,7 +166,8 @@ def read_ingestion(connect, history_table, result_table=DEFAULT_RESULT_TABLE):
             earliest = min(midnight(cutoff) - DAY_SECONDS, cutoff - BIN_SECONDS * TREND_BINS)
             cursor.execute(f"""
                 SELECT h.source_key, h.device_id, h.received_at, {scope} AS collector_scope,
-                       {supplement_batch} AS supplement_batch
+                       {supplement_batch} AS supplement_batch, h.price_json, h.current_price, h.pile_idle, h.pile_busy,
+                       JSON_LENGTH(h.pile_json) AS pile_items, JSON_EXTRACT(h.pile_json, '$[*].status') AS pile_statuses
                   FROM {table} h {task_joins}
                  WHERE h.received_at >= %s AND h.received_at < %s
             """, (*scope_args, earliest, cutoff))
@@ -197,8 +199,9 @@ def read_ingestion(connect, history_table, result_table=DEFAULT_RESULT_TABLE):
                 """, (midnight(cutoff), cutoff, *SCOPES, *SCOPES, cutoff, midnight(cutoff), cutoff))
                 supplement_tasks = cursor.fetchall()
             catalogs = catalog_sizes(cursor, result_table)
+            tasks = diagnostics.read_tasks(cursor, SCOPES, cutoff, midnight(cutoff), has_supplements)
         return summarize_ingestion(cutoff, membership, receipts, latest, has_supplements,
-                                   rounds=rounds, supplement_tasks=supplement_tasks, catalogs=catalogs)
+                                   rounds=rounds, supplement_tasks=supplement_tasks, catalogs=catalogs, tasks=tasks)
     finally:
         try:
             conn.rollback()
@@ -262,7 +265,7 @@ def summarize_supplement_tasks(rows, batches, ready):
 
 
 def summarize_ingestion(cutoff, membership, receipts, latest, has_supplements, *,
-                        rounds=None, supplement_tasks=None, catalogs=None):
+                        rounds=None, supplement_tasks=None, catalogs=None, tasks=None):
     batches = {platform: set() for platform in PLATFORMS}
     members = {platform: set() for platform in PLATFORMS}
     for row in membership:
@@ -341,17 +344,26 @@ def summarize_ingestion(cutoff, membership, receipts, latest, has_supplements, *
     # Retain the name snapshot in the cache. The overview omits this list and the
     # authenticated paginated endpoint reads it without a second database scan.
     covered_today = {r["source_key"] for r in all_formal_rows if today_start <= r["received_at"] < cutoff}
+    quality = diagnostics.quality_by_station(all_formal_rows, today_start, cutoff)
+    previous = diagnostics.quality_by_station(all_formal_rows, yesterday_start, cutoff - DAY_SECONDS)
+    quality_counts = Counter(quality.values())
+    task_map, queues, claimable = diagnostics.summarize_tasks(tasks or [], SCOPES, cutoff)
+    quality_rows = []
     outstanding_today = None
     if all_ready:
         outstanding_today = []
         for row in membership:
             source = row["source_key"]
-            if source not in ownership or source in covered_today:
+            if source not in ownership:
                 continue
-            outstanding_today.append({"sourceKey": source, "name": row.get("station_name") or "未登记站名",
-                                      "platform": ownership[source], "city": row.get("city") or "",
-                                      "address": row.get("station_address") or "",
-                                      "latestAt": latest_station.get(source)})
+            station = {"sourceKey": source, "name": row.get("station_name") or "未登记站名",
+                       "platform": ownership[source], "city": row.get("city") or "",
+                       "address": row.get("station_address") or "", "latestAt": latest_station.get(source)}
+            if source in covered_today:
+                quality_rows.append({**station, "quality": quality[source]})
+            else:
+                outstanding_today.append({**station, **diagnostics.missing_reason(task_map[source], today_start, cutoff)})
+        quality_rows.sort(key=lambda r: (r['name'], r['sourceKey']))
         outstanding_today.sort(key=lambda row: (PLATFORMS.index(row["platform"]), row["name"], row["sourceKey"]))
     devices = {}
     for device in (by_device.keys() | latest_device.keys()):
@@ -372,7 +384,11 @@ def summarize_ingestion(cutoff, membership, receipts, latest, has_supplements, *
         "catalogs": catalogs,
         "rounds": summarize_round_times(cutoff, rounds, batches, ready),
         "supplementTasks": summarize_supplement_tasks(supplement_tasks, batches, ready),
-        "outstandingToday": outstanding_today,
+        "outstandingToday": outstanding_today, "qualityRows": quality_rows if all_ready else None,
+        "quality": {"counts": {k: quality_counts[k] for k in diagnostics.QUALITY},
+                    "yesterdaySameTime": sum(v == 'COMPLETE' for v in previous.values())} if all_ready else None,
+        "queues": {p: queues[p] if ready[p] and tasks is not None else None for p in PLATFORMS},
+        "claimableSince": claimable if all_ready and tasks is not None else None,
         "threeDayOutstandingCount": (sum(stale_for_three_days(row, today_start) for row in outstanding_today)
                                      if outstanding_today is not None else None),
         "speed": {
@@ -411,15 +427,35 @@ def name_review_version(ingestion, rows):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
-def list_outstanding(ingestion, *, platform=None, query="", page=1, page_size=50, days=1):
-    rows = outstanding_rows(ingestion, days)
+def public_ingestion(ingestion):
+    return {key: value for key, value in ingestion.items() if key not in {"outstandingToday", "qualityRows"}}
+
+
+def valid_list_filters(days, reason, quality):
+    return ((days == 1 or (days == 3 and not (reason or quality))) and not (reason and quality)
+            and (reason is None or reason in diagnostics.REASONS)
+            and (quality is None or quality in ('ALL', *diagnostics.QUALITY)))
+
+
+def list_outstanding(ingestion, *, platform=None, query="", page=1, page_size=50, days=1, reason=None, quality=None):
+    if not valid_list_filters(days, reason, quality):
+        raise ValueError("INVALID_STATION_LIST_FILTERS")
+    rows = ingestion.get('qualityRows') if quality else outstanding_rows(ingestion, days)
+    if rows is None:
+        raise ValueError("MONITOR_STATION_LIST_UNAVAILABLE")
     term = query.strip().casefold()
     filtered = [row for row in rows if (not platform or row["platform"] == platform)
+                and (not reason or row.get("reason") == reason)
+                and (not quality or quality == "ALL" or row.get("quality") == quality)
                 and (not term or term in " ".join((row["name"], row["city"], row["address"])).casefold())]
     pages = max(1, (len(filtered) + page_size - 1) // page_size)
     page = max(1, min(page, pages))
     counts = Counter(row["platform"] for row in rows)
+    reason_counts = Counter(row.get("reason") for row in rows if not platform or row["platform"] == platform)
+    quality_counts = Counter(row.get("quality") for row in rows if not platform or row["platform"] == platform)
     return {"cutoff": ingestion["cutoff"], "dayStart": ingestion["dayStart"], "total": len(rows),
+            "reasonCounts": {k: reason_counts[k] for k in diagnostics.REASONS},
+            "qualityCounts": {k: quality_counts[k] for k in diagnostics.QUALITY},
             "windowStart": ingestion["dayStart"] - (days - 1) * DAY_SECONDS,
             "listVersion": name_review_version(ingestion, rows) if days == 3 else None,
             "platforms": {p: counts[p] for p in PLATFORMS},
@@ -550,6 +586,11 @@ class RecoveryEvent(BaseModel):
 
 def init_schema(conn):
     conn.executescript("""
+        CREATE TABLE IF NOT EXISTS collector_monitor_progress (
+            device_id TEXT PRIMARY KEY, enabled_at INTEGER NOT NULL DEFAULT 0,
+            task_ref TEXT NOT NULL DEFAULT '', stage TEXT NOT NULL DEFAULT '', changed_at INTEGER NOT NULL DEFAULT 0,
+            rest_until INTEGER NOT NULL DEFAULT 0, rest_kind TEXT NOT NULL DEFAULT ''
+        );
         CREATE TABLE IF NOT EXISTS collector_recovery_event (
             device_id TEXT NOT NULL,
             invocation_id TEXT NOT NULL,
@@ -567,6 +608,102 @@ def init_schema(conn):
         );
         CREATE INDEX IF NOT EXISTS idx_recovery_received ON collector_recovery_event(received_at);
     """)
+
+
+def record_heartbeat(conn, device_id, capabilities, previous_heartbeat, now):
+    running = capabilities.get('collectionRunning')
+    if not isinstance(running, bool):
+        return
+    conn.execute('INSERT OR IGNORE INTO collector_monitor_progress(device_id) VALUES (?)', (device_id,))
+    if not running:
+        conn.execute("""UPDATE collector_monitor_progress SET enabled_at=0, rest_until=0, rest_kind='',
+                     task_ref='', stage='', changed_at=0 WHERE device_id=? AND enabled_at<>0""", (device_id,))
+        return
+    conn.execute('''UPDATE collector_monitor_progress SET enabled_at=?
+                    WHERE device_id=? AND (enabled_at=0 OR ?)''',
+                 (now, device_id, not heartbeat_recent(previous_heartbeat, now)))
+    kind = capabilities.get('plannedRestKind')
+    left = capabilities.get('plannedRestSeconds')
+    if kind in ('BAIDU_REST', 'COOLDOWN') and type(left) is int and 0 < left <= 3600:
+        # Convert remaining duration to server time. Repeated heartbeats must not push a fixed deadline out.
+        conn.execute('''UPDATE collector_monitor_progress SET rest_until=?,rest_kind=? WHERE device_id=?
+                        AND (rest_kind<>? OR ABS(rest_until-?)>5)''', (now + left, kind, device_id, kind, now + left))
+
+
+MONITOR_STAGES = {'OPEN_MAP', 'SEARCH_INPUT', 'SEARCH', 'OPEN_DETAIL', 'READ_DETAIL', 'PRICE', 'SAVING', 'RETURNING'}
+
+
+def record_task_step(conn, device_id, task_id, stage, now):
+    if not stage:
+        return  # A lease heartbeat alone is not a change of step.
+    conn.execute('INSERT OR IGNORE INTO collector_monitor_progress(device_id) VALUES (?)', (device_id,))
+    if stage == 'BAIDU_REST':
+        conn.execute("""UPDATE collector_monitor_progress SET task_ref='',stage=?,changed_at=?,rest_until=?,rest_kind=?
+                        WHERE device_id=?""", (stage, now, now + 300, stage, device_id))
+    else:
+        conn.execute("""UPDATE collector_monitor_progress SET task_ref=?,stage=?,changed_at=?,rest_until=0,rest_kind=''
+                        WHERE device_id=? AND (task_ref<>? OR stage<>?)""", (task_id or '', stage, now, device_id, task_id or '', stage))
+
+
+def device_diagnostic(device, ingestion, now):
+    track = device.pop('_track', {})
+    if not device['online'] or device['stopRequired'] or device['runRequested'] is not True or not track.get('enabled_at'):
+        return None
+    if device.get('collectionMode') == 'OTHER':
+        return None
+    platform = device['platform']
+    rest = track.get('rest_until', 0)
+    if rest > now:
+        return {'state': 'RESTING', 'step': track['rest_kind'], 'until': rest}
+    if not ingestion or not ingestion.get('claimableSince') or abs(now - ingestion['cutoff']) > 90:
+        return None
+    receipt = ingestion.get('devices', {}).get(device['id'], {}).get('latestByPlatform', {}).get(platform, 0)
+    since = max(track['enabled_at'], track['changed_at'], receipt or 0, rest)
+    busy = bool(device['currentTaskId'])
+    if busy:
+        if device['currentTaskId'] != track['task_ref']:
+            return None  # Old pointer: wait for a confirmed task event.
+        step, threshold = track['stage'], 300
+    else:
+        ready_at = ingestion['claimableSince'].get(platform)
+        if ready_at is None:
+            return None
+        since = max(since, ready_at)
+        after_rest = bool(rest and track['rest_kind'] == 'BAIDU_REST')
+        step, threshold = ('AFTER_REST', 120) if after_rest else ('WAIT_CLAIM', 480)
+    if now - since < threshold:
+        return None
+    return {'state': 'STALLED', 'step': step, 'since': since, 'seconds': now - since}
+
+
+def attach_diagnostics(ingestion, operations):
+    devices = operations['devices'] if operations else []
+    for device in devices:
+        device['diagnostic'] = device_diagnostic(device, ingestion, operations['checkedAt'])
+    if not ingestion or not ingestion.get('queues'):
+        return
+    # The copy belongs to this response, not to the shared MySQL snapshot cache.
+    queues = dict(ingestion['queues'])
+    for platform, report in queues.items():
+        if not report or not report['remaining']:
+            continue
+        clients = [d for d in devices if d['platform'] == platform and d.get('collectionMode') != 'OTHER']
+        active = [d for d in clients if d['online'] and not d['stopRequired'] and d['runRequested'] is True]
+        active_states = {(d['diagnostic'] or {}).get('state') for d in active}
+        if active and None in active_states:
+            continue
+        if 'STALLED' in active_states:
+            state = 'STALLED'
+        elif active:
+            state = 'RESTING'
+        elif any(d['online'] for d in clients) and all(d['stopRequired'] or d['runRequested'] is False for d in clients if d['online']):
+            state = 'PAUSED'
+        elif clients and not any(d['online'] for d in clients):
+            state = 'OFFLINE'
+        else:
+            state = 'UNKNOWN'
+        queues[platform] = {**report, 'estimateState': state, 'estimate': None}
+    ingestion['queues'] = queues
 
 
 def save_event(conn, device_id, event, now):
@@ -622,6 +759,9 @@ def read_operations(conn, now=None, outcome=None, device_id=None, before=None, l
         now = int(time.time())
     state = conn.execute("SELECT * FROM fleet_control WHERE id=1").fetchone()
     generation = state["generation"]
+    tracks = {}
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='collector_monitor_progress'").fetchone():
+        tracks = {r['device_id']: dict(r) for r in conn.execute('SELECT * FROM collector_monitor_progress')}
     devices = []
     for row in conn.execute("""
         SELECT d.*, COALESCE(c.allowed_generation, 0) AS allowed_gen,
@@ -637,6 +777,7 @@ def read_operations(conn, now=None, outcome=None, device_id=None, before=None, l
             capabilities = {}
         control = fleet_control.snapshot(conn, row)
         devices.append({"id": row["id"], "name": row["name"], "platform": device_platform(row),
+                        "_track": tracks.get(row["id"], {}),
                         "deviceCode": row["device_code"] if "device_code" in row.keys() else None,
                         "adbSerial": row["adb_serial"] if "adb_serial" in row.keys() else None,
                         "appVersion": row["app_version"], "status": row["status"], "heartbeatAt": row["last_heartbeat_at"],

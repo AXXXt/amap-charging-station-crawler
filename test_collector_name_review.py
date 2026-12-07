@@ -2,7 +2,7 @@
 import os
 import unittest
 from contextlib import closing
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -87,6 +87,92 @@ class ResolverTests(unittest.TestCase):
         uppercase = {**self.station, 'amap_poi_id': 'BAIDU-' + self.poi['uid'].upper()}
         with patch.object(maps, 'baidu_uids', side_effect=AssertionError('expected direct UID lookup')):
             self.assertEqual('CHANGED', maps.resolve(uppercase, 'BAIDU', lookup)[0])
+
+    def test_amap_same_id_cannot_rename_when_detailed_address_conflicts(self):
+        station = {**self.station, 'amap_poi_id': 'B0LR05MLMN', 'city': '新乡市', 'district': '辉县市',
+                   'longitude': 113.863880, 'latitude': 35.436657,
+                   'station_name': '旭电通汽车充电站(大金店泓焱重卡充电站)',
+                   'station_address': '登封市大金店镇乌海线大金店泓焱重卡超充站'}
+        poi = {'id': 'B0LR05MLMN', 'cityname': '新乡市', 'adname': '辉县市', 'pname': '河南省',
+               'location': '113.863880,35.436657', 'name': '旭电通汽车充电站(盛祥重卡快充站)',
+               'address': '太行大道s306号'}
+        lookup = Mock(return_value={'pois': [poi]})
+        status, candidate, reason = maps.resolve(station, 'AMAP', lookup)
+        self.assertEqual(('REVIEW', poi['name']), (status, candidate))
+        self.assertIn('详细地址', reason)
+        self.assertEqual('REVIEW', maps.resolve({**station, 'station_address': ''}, 'AMAP', lookup)[0])
+        self.assertEqual('CHANGED', maps.resolve({**station, 'station_address': '河南省新乡市辉县市太行大道S306号'},
+                                                 'AMAP', lookup)[0])
+
+    def test_baidu_same_uid_can_rename_at_same_normalized_address(self):
+        station = {**self.station, 'amap_poi_id': self.poi['uid'], 'city': '新乡市', 'district': '延津县',
+                   'station_name': '云快充充电站(永利重卡充电站)',
+                   'station_address': '河南省-新乡市-延津县-塔铺街道永利石化加油站'}
+        poi = {**self.poi, 'province': '河南省', 'city': '新乡市', 'area': '延津县',
+               'name': '云快充充电站(祥安社区充电站)', 'address': '塔铺街道永利石化加油站'}
+        lookup = Mock(return_value={'result': poi})
+        self.assertEqual('CHANGED', maps.resolve(station, 'BAIDU', lookup)[0])
+        poi['address'] = ''
+        self.assertEqual('REVIEW', maps.resolve(station, 'BAIDU', lookup)[0])
+
+    def test_same_map_id_can_rename_when_branch_name_is_kept(self):
+        cases = (
+            ('BAIDU', '新电途充电站(安顺全天一口价站)', '新电途(舞阳安顺重卡充电站)',
+             '辛安镇北环路舞阳县中心汽车站', '北环路与人民路交叉口'),
+            ('AMAP', '新电途汽车充电站(万安重卡充电站)', '新电途汽车充电站(吕店万安重卡充电站)',
+             '吕店镇拉马店村', ''),
+        )
+        for platform, old_name, new_name, old_address, new_address in cases:
+            with self.subTest(platform=platform):
+                station = {**self.station, 'station_name': old_name, 'station_address': old_address}
+                poi = {**self.poi, 'name': new_name, 'address': new_address}
+                if platform == 'BAIDU':
+                    station['amap_poi_id'] = poi['uid']
+                    payload = {'result': poi}
+                else:
+                    poi.update(id=station['amap_poi_id'], location='113.1,34.2',
+                               cityname=station['city'], adname=station['district'])
+                    payload = {'pois': [poi]}
+                lookup = Mock(return_value=payload)
+                status, candidate, reason = maps.resolve(station, platform, lookup)
+                self.assertEqual(('CHANGED', new_name), (status, candidate))
+                self.assertIn('分站名', reason)
+
+                area_field = 'area' if platform == 'BAIDU' else 'adname'
+                poi[area_field] = '另一个区'
+                self.assertEqual('REVIEW', maps.resolve(station, platform, lookup)[0])
+                poi[area_field] = station['district']
+                poi['location'] = {'lng':113.2,'lat':34.2} if platform == 'BAIDU' else '113.2,34.2'
+                self.assertEqual('REVIEW', maps.resolve(station, platform, lookup)[0])
+
+    def test_common_words_or_partial_overlap_do_not_identify_the_branch(self):
+        cases = (
+            ('新电途充电站(万安重卡充电站)', '新电途充电站(盛祥重卡充电站)'),
+            ('新电途充电站(万安东门充电站)', '新电途充电站(万安西门充电站)'),
+            ('新电途充电站(全天一口价站)', '新电途充电站(万安全天一口价站)'),
+            ('新电途充电站', '新电途充电站(万安重卡充电站)'),
+        )
+        for old_name, new_name in cases:
+            with self.subTest(old_name=old_name, new_name=new_name):
+                station = {**self.station, 'station_name': old_name}
+                poi = {**self.poi, 'id': station['amap_poi_id'], 'location': '113.1,34.2',
+                       'name': new_name, 'address': '另一条路66号'}
+                result = maps.resolve(station, 'AMAP', Mock(return_value={'pois': [poi]}))
+                self.assertEqual(('REVIEW', new_name), result[:2])
+
+    def test_write_rechecks_station_address_after_map_lookup(self):
+        conn = Mock()
+        cursor_context = MagicMock()
+        cursor = cursor_context.__enter__.return_value
+        conn.cursor.return_value = cursor_context
+        cursor.fetchone.side_effect = [self.station, {'id': 11}, {**self.station, 'station_address': '物流园西路88号'}]
+        item = {'batchId': 11, 'sourceKey': self.station['source_key'],
+                'oldName': self.station['station_name'], 'platform': 'AMAP'}
+        with patch.object(maps, 'resolve', return_value=('CHANGED', self.poi['name'], '编号和地址一致')):
+            self.assertEqual('SKIPPED', review.check_one(conn, 'history', 'a' * 32, item))
+        updates = [c.args[0] for c in cursor.execute.call_args_list if c.args[0].startswith('UPDATE')]
+        self.assertEqual(1, len(updates))
+        self.assertTrue(updates[0].startswith(f'UPDATE {review.TABLE}'))
 
     def test_nearby_requires_single_branch_address_and_gcj_input(self):
         def search(*pois):

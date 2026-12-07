@@ -104,10 +104,26 @@ def branch_token(name):
     return clean(text)
 
 
+def matching_branch_name(old_name, new_name):
+    def distinctive_part(name):
+        branch = re.search(r'\(([^()]*)\)', unicodedata.normalize('NFKC', name))
+        if not branch:
+            return ''
+        text = branch_token(branch.group(1))
+        for word in ('全天一口价', '一口价', '快充', '超充', '换电', '补能'):
+            text = text.replace(word, '')
+        return text.removesuffix('站')
+
+    shorter, longer = sorted((distinctive_part(old_name), distinctive_part(new_name)), key=len)
+    generic = {'停车场', '物流园', '预约', '专用', '东门', '西门', '南门', '北门'}
+    return len(shorter) >= 2 and shorter not in generic and shorter in longer
+
+
 def same_address(row, poi):
     def local(value):
         text = clean(value)
-        for area in (poi.get('province'), row.get('city'), row.get('district')):
+        province = poi.get('province') or poi.get('pname')
+        for area in (province, row.get('city'), row.get('district')):
             if clean(area):
                 text = text.removeprefix(clean(area))
         return text
@@ -178,4 +194,11 @@ def resolve(row, platform, lookup=fetch):
     meters = distance(row,poi,platform)
     if not area_matches(row,poi,platform) or (meters is not None and meters > 600):
         return 'REVIEW', '', '同编号的行政区或坐标与原站冲突'
-    return decide_name(row,poi,'已核对原地图站点编号')
+    status, name, reason = decide_name(row, poi, '已核对原地图站点编号')
+    if status != 'CHANGED':
+        return status, name, reason
+    if same_address(row, poi):
+        return status, name, '原地图站点编号、详细地址一致'
+    if matching_branch_name(row['station_name'], name):
+        return status, name, '原地图站点编号一致，分站名保留相同识别词'
+    return 'REVIEW', name, '详细地址无法确认且分站名缺少共同识别词，待人工核实'

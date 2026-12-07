@@ -118,7 +118,7 @@ def check_one(conn, table, job, item):
         cur.execute(select,args)
         station = cur.fetchone()
     conn.rollback()  # Network I/O never holds a row lock or an open transaction.
-    skipped = ('SKIPPED', '', '已有新入库、名单归属或原名已变化')
+    skipped = ('SKIPPED', '', '已有新入库、名单归属或站点资料已变化')
     if station:
         try:
             status, name, reason = maps.resolve(station,item['platform'])
@@ -132,7 +132,7 @@ def check_one(conn, table, job, item):
             cur.execute('SELECT id FROM station_monitor_batch WHERE id=%s FOR UPDATE',(batch,))
             cur.fetchone()
             cur.execute(select + ' FOR UPDATE',args)
-            if not cur.fetchone():
+            if cur.fetchone() != station:
                 status, name, reason = skipped
             elif status == 'CHANGED':
                 cur.execute('UPDATE station_monitor_batch_station SET station_name=%s WHERE batch_id=%s AND source_key=%s',

@@ -24,6 +24,7 @@ const modelNames = {
   INVALID_RESPONSE: '建议格式或内容校验失败', TIMEOUT: '模型请求超时', CANCELLED: '模型请求已取消',
 };
 const digitFormat = new Intl.NumberFormat('zh-CN');
+const compactUsage = new Intl.NumberFormat('zh-CN', { notation: 'compact', maximumFractionDigits: 1 });
 const timeZone = 'Asia/Shanghai';
 const clock = new Intl.DateTimeFormat('zh-CN', { timeZone, hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
 const minutes = new Intl.DateTimeFormat('zh-CN', { timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
@@ -59,6 +60,7 @@ let stopRequestId = null;
 let sendingStop = false;
 let chartIndex = null;
 let chartPlot = null;
+let selectedUsageDate = null;
 let failure = false;
 let interactionNotice = '';
 const deviceRequests = new Map();
@@ -314,7 +316,7 @@ function renderOverview(ingestion) {
     const completed = element('div', null, 'platform-previous');
     completed.append(element('span', previous?.displayNumber != null ? '上一轮 · 第 ' + digits(previous.displayNumber) + ' 轮' : '上一轮主任务', 'small-label'));
     completed.append(element('strong', previous ? '用时 ' + duration(previous.elapsedSeconds) : times ? '暂无已结束轮次' : '耗时暂不可用', 'digits'));
-    if (previous) completed.append(element('span', at(previous.startedAt, roundTime) + '–' + at(previous.finishedAt, roundTime), 'cell-note digits'));
+    if (previous) completed.append(element('span', at(previous.startedAt, roundTime) + ' – ' + at(previous.finishedAt, roundTime), 'cell-note digits'));
     row.append(owner, day, running, completed);
     const queue = ingestion?.queues?.[platform];
     if (queue) row.append(queueDetails(platform, queue));
@@ -349,7 +351,9 @@ function renderOverview(ingestion) {
   }
 }
 
-const isOutstandingPage = () => (location.hash || '').startsWith('#outstanding');
+const currentRoute = () => (location.hash || '').split('?')[0];
+const isOutstandingPage = () => currentRoute() === '#outstanding';
+const isDevicesPage = () => currentRoute() === '#devices';
 let outstandingSnapshot = null;
 let outstandingLoading = false;
 let outstandingError = '';
@@ -553,7 +557,6 @@ function renderBreakdown(data, quality) {
 
 function renderOutstanding() {
   const active = isOutstandingPage();
-  $('overview-view').hidden = active;
   $('outstanding-view').hidden = !active;
   const threeDays = threeDayList();
   const quality = qualityList();
@@ -636,7 +639,7 @@ function navigateOutstanding(params) {
   location.hash = next;
 }
 
-function outstandingRouteChanged() {
+function routeChanged() {
   if ($('review-dialog').open) $('review-dialog').close();
   confirmation = null;
   review = null;
@@ -651,7 +654,12 @@ function outstandingRouteChanged() {
   $('outstanding-platform').value = outstandingParams.get('platform') || '';
   $('outstanding-search').value = outstandingParams.get('q') || '';
   render();
-  window.scrollTo(0, 0);
+  if (location.hash === '#ai') {
+    $('ai').focus({ preventScroll: true });
+    $('ai').scrollIntoView();
+  } else {
+    window.scrollTo(0, 0);
+  }
   if (isOutstandingPage()) loadOutstanding();
 }
 
@@ -844,6 +852,77 @@ async function sendDeviceCommand(id, action) {
   await refresh({ force: true });
 }
 
+function makeUsageDay() {
+  const button = element('button', null, 'usage-day');
+  button.type = 'button';
+  for (const series of ['calls', 'tokens']) {
+    const measure = element('span', null, `usage-measure usage-${series}`);
+    const plot = element('span', null, 'usage-plot');
+    plot.append(element('i', null, 'usage-bar'));
+    measure.append(element('span', null, 'usage-label digits'), plot);
+    button.append(measure);
+  }
+  button.append(element('span', null, 'usage-date digits'));
+  button.addEventListener('click', () => {
+    selectedUsageDate = button.dataset.date;
+    renderRecoveryUsage(snapshot?.operations?.recovery, true);
+  });
+  return button;
+}
+
+function updateUsageBar(button, series, count, maximum, partial = false) {
+  const measure = button.querySelector(`.usage-${series}`);
+  measure.dataset.state = count == null ? 'missing' : count === 0 ? 'zero' : 'value';
+  measure.dataset.partial = String(partial);
+  measure.querySelector('.usage-label').textContent = count >= 10_000 ? compactUsage.format(count) : count ?? '—';
+  measure.style.setProperty('--bar-height', `${count > 0 ? count / maximum * 100 : 0}%`);
+}
+
+function renderRecoveryUsage(recovery, visible) {
+  const days = visible ? recovery?.daily ?? [] : [];
+  const today = days.at(-1);
+  const todayValue = $('ai-tokens');
+  todayValue.textContent = today?.calls && today.totalTokens == null ? '未上报' : digits(today?.totalTokens);
+  todayValue.dataset.missing = String(today?.totalTokens == null);
+  const isPartial = today && today.usageReported > 0 && today.usageReported < today.calls;
+  message('ai-usage-coverage', isPartial ? `${digits(today.usageReported)} / ${digits(today.calls)} 次调用已上报用量` : '');
+  $('usage-chart').hidden = $('usage-readout').hidden = !today;
+  $('usage-empty').hidden = Boolean(today);
+  if (!today) {
+    setText('usage-empty', !connected ? '登录后查看调用与消耗'
+      : !recovery ? '调用与消耗暂不可用'
+        : visible ? '暂无每日用量统计' : '等待百度客户端上报');
+    return;
+  }
+
+  const selected = days.find(day => day.date === selectedUsageDate) ?? today;
+  const callsMax = Math.max(1, ...days.map(day => day.calls));
+  const tokensMax = Math.max(1, ...days.map(day => day.totalTokens ?? 0));
+  const container = $('usage-days');
+  if (container.children.length !== days.length) container.replaceChildren(...days.map(makeUsageDay));
+  for (const [index, day] of days.entries()) {
+    const button = container.children[index];
+    const report = day.totalTokens == null ? 'Token 用量未上报' : `${digits(day.totalTokens)} Token`;
+    const partial = day.usageReported > 0 && day.usageReported < day.calls;
+    const label = `${day.date}，${digits(day.calls)} 次调用，${report}`
+      + (partial ? `，已上报 ${digits(day.usageReported)} / ${digits(day.calls)} 次用量` : '');
+    button.dataset.date = day.date;
+    button.setAttribute('aria-pressed', String(day === selected));
+    button.setAttribute('aria-label', label);
+    button.title = label;
+    button.querySelector('.usage-date').textContent = day.date.slice(5).replace('-', '/');
+    updateUsageBar(button, 'calls', day.calls, callsMax);
+    updateUsageBar(button, 'tokens', day.totalTokens, tokensMax, partial);
+  }
+  const total = `${selected.date.slice(5).replace('-', '/')} · ${digits(selected.calls)} 次调用 · `
+    + (selected.totalTokens == null ? 'Token 用量未上报' : `${digits(selected.totalTokens)} Token`);
+  const parts = selected.totalTokens == null ? '已上报 0 / ' + digits(selected.calls) + ' 次用量'
+    : `输入 ${digits(selected.promptTokens)} · 输出 ${digits(selected.completionTokens)}`
+      + (selected.usageReported < selected.calls ? ` · 已上报 ${digits(selected.usageReported)} / ${digits(selected.calls)} 次` : '');
+  if ($('usage-readout-total').textContent !== total) setText('usage-readout-total', total);
+  if ($('usage-readout-detail').textContent !== parts) setText('usage-readout-detail', parts);
+}
+
 function renderRecovery(operations, { appended = false } = {}) {
   const recovery = operations?.recovery;
   const supported = operations?.devices.filter(d => d.recoveryTelemetry) ?? [];
@@ -851,6 +930,7 @@ function renderRecovery(operations, { appended = false } = {}) {
   setText('ai-calls', digits(visible ? recovery.todayCalls : null));
   setText('ai-resumed', digits(visible ? recovery.todayOutcomes.RESUMED ?? 0 : null));
   setText('ai-review', digits(visible ? recovery.todayAttention : null));
+  renderRecoveryUsage(recovery, visible);
   setText('ai-note', !connected ? 'deepseek-v4-flash · 百度采集'
     : !recovery ? '恢复日志服务暂不可用'
       : !visible ? '百度客户端尚未接入遥测 · 高德未接入模型'
@@ -892,6 +972,8 @@ function renderRecovery(operations, { appended = false } = {}) {
     const elapsed = event.model_ms == null ? '' : ` · ${digits(event.model_ms)} 毫秒`;
     detail.append(element('p', `${stageNames[event.stage] || event.stage} · ${modelNames[event.model_status] || event.model_status}${http}${elapsed}`),
       element('p', `建议动作 ${actionNames[event.action] || '—'} · 已执行 ${digits(event.applied_actions)} 步`));
+    detail.append(element('p', event.total_tokens == null ? 'Token 用量未上报'
+      : `Token 合计 ${digits(event.total_tokens)} · 输入 ${digits(event.prompt_tokens)} · 输出 ${digits(event.completion_tokens)}`, 'digits'));
     if (event.outcome === 'RESUMED') detail.append(element('p', '已确认回到百度地图首页，采集继续。'));
     if (event.outcome === 'NEEDS_REVIEW') detail.append(element('p', '未确认回到百度地图首页，等待设备端处理。'));
     details.append(summary, detail);
@@ -949,7 +1031,16 @@ function render() {
       : ingestion?.speed ? '该时段数据暂不可用' : ingestion ? '正式名单待核实' : '等待入库数据';
   }
   const today = ingestion?.total?.today;
-  setText('finding', today ? '今日 ' + digits(today.stations) + ' 个站点已有新数据，' + digits(today.outstanding) + ' 个站点尚未入库。' : '百度与高德采集的今日覆盖、轮次和跨端补采情况。');
+  const devicesPage = isDevicesPage();
+  const overviewPage = !devicesPage && !isOutstandingPage();
+  $('overview-view').hidden = !overviewPage;
+  $('devices-view').hidden = !devicesPage;
+  $('nav-overview').setAttribute('aria-current', overviewPage ? 'page' : 'false');
+  $('nav-devices').setAttribute('aria-current', devicesPage ? 'page' : 'false');
+  setText('page-title', devicesPage ? '采集设备' : '采集监控台');
+  setText('finding', devicesPage ? '查看设备速度、心跳与运行状态，逐台启停采集。'
+    : today ? `今日 ${digits(today.stations)} 个站点已有新数据，${digits(today.outstanding)} 个站点尚未入库。`
+      : '百度与高德采集的今日覆盖、轮次和跨端补采情况。');
   renderOverview(ingestion);
   renderOutstanding();
   drawTrend(ingestion);
@@ -970,7 +1061,7 @@ function render() {
   setText('data-note', note);
 }
 
-window.addEventListener('hashchange', outstandingRouteChanged);
+window.addEventListener('hashchange', routeChanged);
 $('quality-link').addEventListener('click', event => { if (!snapshot?.ingestion?.quality) event.preventDefault(); });
 $('outstanding-link').addEventListener('click', event => { if (!snapshot?.ingestion?.total?.today) event.preventDefault(); });
 $('outstanding-filters').addEventListener('submit', event => {
@@ -1111,10 +1202,11 @@ $('station-list-dialog').addEventListener('close', () => {
 for (const [id, delta] of [['review-prev', -1], ['review-next', 1]]) {
   $(id).addEventListener('click', () => { if (review && !outstandingLoading) { reviewPage = review.page + delta; loadOutstanding(); } });
 }
-for (const control of $('window-picker').querySelectorAll('button')) {
+const speedControls = [$('window-picker'), $('device-window-picker')].flatMap(picker => [...picker.querySelectorAll('button')]);
+for (const control of speedControls) {
   control.addEventListener('click', () => {
     intervalMinutes = Number(control.dataset.window);
-    for (const button of $('window-picker').querySelectorAll('button')) button.setAttribute('aria-pressed', String(button === control));
+    for (const button of speedControls) button.setAttribute('aria-pressed', String(Number(button.dataset.window) === intervalMinutes));
     render();
   });
 }

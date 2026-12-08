@@ -164,13 +164,24 @@ def demo_operations(devices, now, **filters):
                    ("OPEN_DETAIL", "POPUP", "RESUMED", "DECISION", "CLICK_NODE"),
                    ("SEARCH", "UNEXPECTED_PAGE", "REJECTED", "DECISION", "PAUSE_AND_BACK"),
                    ("SEARCH_INPUT", "STAGE_TIMEOUT", "NO_ACTION", "TIMEOUT", None)]
-        for index in reversed(range(24)):
-            stage, cause, outcome, model, action = pattern[index % len(pattern)]
-            event = monitor.RecoveryEvent(invocationId=f"00000000-0000-4000-8000-{index:012x}",
-                stage=stage, cause=cause, outcome=outcome, modelStatus=model, action=action,
-                modelMs=10_000 if model == "TIMEOUT" else 810 + index * 37,
-                appliedActions=int(outcome == "RESUMED"))
-            monitor.save_event(conn, devices[index % 2][0], event, now - 45 - index * 95)
+        today = monitor.midnight(now)
+        for day, count in enumerate((8, 0, 16, 11, 20, 9, 24)):
+            start = today - (monitor.RECOVERY_TREND_DAYS - 1 - day) * monitor.DAY_SECONDS
+            end = now if start == today else start + 18 * 3600
+            results = pattern[:3] if day in (3, 4) else pattern
+            for index in range(count):
+                age = count - 1 - index
+                stage, cause, outcome, model, action = results[age % len(results)]
+                usage = None
+                if day > 0 and model != "TIMEOUT" and not (day == 2 and index % 2 == 0):
+                    prompt, completion = 680 + (index * 83 + day * 131) % 1100, 28 + index % 31
+                    usage = monitor.RecoveryUsage(promptTokens=prompt, completionTokens=completion,
+                                                  totalTokens=prompt + completion)
+                event = monitor.RecoveryEvent(invocationId=f"00000000-0000-4000-8000-{day * 100 + index:012x}",
+                    stage=stage, cause=cause, outcome=outcome, modelStatus=model, action=action,
+                    modelMs=10_000 if model == "TIMEOUT" else 810 + index * 37,
+                    appliedActions=int(outcome == "RESUMED"), usage=usage)
+                monitor.save_event(conn, devices[index % 2][0], event, max(start, end - 45 - age * 95))
         return monitor.read_operations(conn, now=now, **filters)
     finally:
         conn.close()

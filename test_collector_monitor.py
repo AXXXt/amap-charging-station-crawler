@@ -315,6 +315,9 @@ class CollectorMonitorHttpTests(unittest.TestCase):
         self.assertEqual(403, self.client.post(endpoint, json=event, headers=amap).status_code)
         self.assertEqual(422, self.client.post(endpoint, json={**event, "stage": "unstructured"}, headers=auth).status_code)
         finish = {**event, "outcome": "RESUMED", "modelStatus": "DECISION", "action": "PAUSE_AND_BACK", "appliedActions": 1}
+        finish["usage"] = {"promptTokens": 700, "completionTokens": 40, "totalTokens": 740}
+        self.assertEqual(422, self.client.post(endpoint, json={**finish, "usage": {
+            **finish["usage"], "totalTokens": 741}}, headers=auth).status_code)
         for payload in (event, finish, event, finish):
             self.assertEqual(204, self.client.post(endpoint, json=payload, headers=auth).status_code)
         conn = api_server.mobile_conn()
@@ -335,6 +338,56 @@ class CollectorMonitorHttpTests(unittest.TestCase):
         filtered = self.operations(outcome="RESUMED", device_id=device_id)["recovery"]
         self.assertEqual(21, filtered["todayCalls"])
         self.assertEqual(["DECISION"], [e["model_status"] for e in filtered["events"]])
+        self.assertEqual(740, older["events"][0]["total_tokens"])
+        self.assertEqual(log["daily"], older["daily"])
+        self.assertEqual(log["daily"], filtered["daily"])
+        self.assertEqual({"date": datetime.now(monitor.SHANGHAI).date().isoformat(), "calls": 21,
+                         "usageReported": 1, "promptTokens": 700, "completionTokens": 40, "totalTokens": 740},
+                         log["daily"][-1])
+
+    def test_recovery_old_schema_keeps_unknown_usage_and_migrates_with_history(self):
+        device_id = self.register("BAIDU")["device"]["id"]
+        now = int(datetime(2026, 12, 8, 10, tzinfo=monitor.SHANGHAI).timestamp())
+        conn = api_server.mobile_conn()
+        event = monitor.RecoveryEvent(invocationId=str(uuid4()), stage="OPEN_DETAIL", cause="POPUP",
+                                      outcome="RESUMED", modelStatus="DECISION")
+        try:
+            monitor.save_event(conn, device_id, event, now - 1)
+            with conn:
+                for name in monitor.RECOVERY_TOKEN_COLUMNS:
+                    conn.execute(f"ALTER TABLE collector_recovery_event DROP COLUMN {name}")
+            old = monitor.read_operations_db(api_server.MOBILE_DB_PATH, now=now)["recovery"]
+            self.assertIsNone(old["daily"][-1]["totalTokens"])
+            self.assertNotIn("total_tokens", old["events"][0])
+            monitor.init_schema(conn)
+            monitor.init_schema(conn)
+            current = monitor.read_operations_db(api_server.MOBILE_DB_PATH, now=now)["recovery"]
+            self.assertEqual(old["daily"], current["daily"])
+            self.assertEqual(event.invocationId, current["events"][0]["invocation_id"])
+            self.assertIsNone(current["events"][0]["total_tokens"])
+        finally:
+            conn.close()
+
+    def test_recovery_late_usage_belongs_to_first_receipt_day(self):
+        device_id = self.register("BAIDU")["device"]["id"]
+        midnight = int(datetime(2026, 12, 8, tzinfo=monitor.SHANGHAI).timestamp())
+        event = monitor.RecoveryEvent(invocationId=str(uuid4()), stage="OPEN_DETAIL", cause="POPUP", outcome="REQUESTED")
+        usage = monitor.RecoveryUsage(promptTokens=245, completionTokens=55, totalTokens=300)
+        finished = event.model_copy(update={"outcome": "NO_ACTION", "modelStatus": "INVALID_RESPONSE", "usage": usage})
+        conn = api_server.mobile_conn()
+        try:
+            monitor.save_event(conn, device_id, event, midnight - 1)
+            monitor.save_event(conn, device_id, finished, midnight + 2)
+            monitor.save_event(conn, device_id, finished, midnight + 3)
+            daily = monitor.read_operations(conn, now=midnight + 4)["recovery"]["daily"]
+        finally:
+            conn.close()
+        self.assertEqual(7, len(daily))
+        self.assertEqual({"date": "2026-12-07", "calls": 1, "usageReported": 1,
+                          "promptTokens": 245, "completionTokens": 55, "totalTokens": 300}, daily[-2])
+        self.assertEqual({"date": "2026-12-08", "calls": 0, "usageReported": 0,
+                          "promptTokens": 0, "completionTokens": 0, "totalTokens": 0}, daily[-1])
+
 
     def test_partial_stop_retries_same_generation_and_reports_ack(self):
         baidu = self.register("BAIDU")

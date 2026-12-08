@@ -11,7 +11,7 @@ import fleet_control
 from typing import Literal, Optional
 
 import pymysql
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from site_exploration_bridge import quote_identifier
 
@@ -22,6 +22,8 @@ SHANGHAI = timezone(timedelta(hours=8))
 DAY_SECONDS = 24 * 60 * 60
 BIN_SECONDS = 300
 TREND_BINS = 24
+RECOVERY_TREND_DAYS = 7
+RECOVERY_TOKEN_COLUMNS = ("prompt_tokens", "completion_tokens", "total_tokens")
 WINDOWS = (10, 30, 60)
 UNCLASSIFIED = "UNCLASSIFIED"
 DEVICE_PLATFORMS = (*PLATFORMS, UNCLASSIFIED)
@@ -572,6 +574,18 @@ def build_device_view(ingestion, operations, roster=None):
     return {"phones": list(phones.values()), "unassigned": unassigned}
 
 
+class RecoveryUsage(BaseModel):
+    promptTokens: int = Field(strict=True, ge=0, le=10_000_000)
+    completionTokens: int = Field(strict=True, ge=0, le=10_000_000)
+    totalTokens: int = Field(strict=True, ge=0, le=10_000_000)
+
+    @model_validator(mode="after")
+    def check_total(self):
+        if self.totalTokens != self.promptTokens + self.completionTokens:
+            raise ValueError("totalTokens must equal promptTokens plus completionTokens")
+        return self
+
+
 class RecoveryEvent(BaseModel):
     invocationId: str = Field(pattern=r"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$", min_length=36, max_length=36)
     stage: Literal["OPEN_MAP", "SEARCH_INPUT", "SEARCH", "OPEN_DETAIL", "READ_DETAIL", "PRICE"]
@@ -582,6 +596,7 @@ class RecoveryEvent(BaseModel):
     modelMs: Optional[int] = Field(default=None, ge=0, le=120_000)
     httpStatus: Optional[int] = Field(default=None, ge=100, le=599)
     appliedActions: int = Field(default=0, ge=0, le=20)
+    usage: Optional[RecoveryUsage] = None
 
 
 def init_schema(conn):
@@ -604,10 +619,19 @@ def init_schema(conn):
             model_ms INTEGER,
             http_status INTEGER,
             applied_actions INTEGER NOT NULL,
+            prompt_tokens INTEGER,
+            completion_tokens INTEGER,
+            total_tokens INTEGER,
             PRIMARY KEY (device_id, invocation_id)
         );
         CREATE INDEX IF NOT EXISTS idx_recovery_received ON collector_recovery_event(received_at);
     """)
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(collector_recovery_event)")}
+        for name in RECOVERY_TOKEN_COLUMNS:
+            if name not in columns:
+                conn.execute(f"ALTER TABLE collector_recovery_event ADD COLUMN {name} INTEGER")
 
 
 def record_heartbeat(conn, device_id, capabilities, previous_heartbeat, now):
@@ -707,18 +731,24 @@ def attach_diagnostics(ingestion, operations):
 
 
 def save_event(conn, device_id, event, now):
+    usage = event.usage if event.outcome != "REQUESTED" else None
+    tokens = (usage.promptTokens, usage.completionTokens, usage.totalTokens) if usage else (None, None, None)
     with conn:
         conn.execute("""
-            INSERT INTO collector_recovery_event VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO collector_recovery_event (device_id, invocation_id, received_at, updated_at, stage, cause,
+                outcome, model_status, action, model_ms, http_status, applied_actions,
+                prompt_tokens, completion_tokens, total_tokens)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(device_id, invocation_id) DO UPDATE SET
                 updated_at=excluded.updated_at, outcome=excluded.outcome, model_status=excluded.model_status,
                 action=excluded.action, model_ms=excluded.model_ms, http_status=excluded.http_status,
-                applied_actions=excluded.applied_actions
+                applied_actions=excluded.applied_actions, prompt_tokens=excluded.prompt_tokens,
+                completion_tokens=excluded.completion_tokens, total_tokens=excluded.total_tokens
             WHERE collector_recovery_event.outcome='REQUESTED' AND excluded.outcome<>'REQUESTED'
               AND collector_recovery_event.stage=excluded.stage AND collector_recovery_event.cause=excluded.cause
         """, (device_id, event.invocationId, now, now, event.stage, event.cause, event.outcome,
-              event.modelStatus, event.action, event.modelMs, event.httpStatus, event.appliedActions))
-        conn.execute("DELETE FROM collector_recovery_event WHERE received_at < ?", (now - 30 * 86400,))
+              event.modelStatus, event.action, event.modelMs, event.httpStatus, event.appliedActions, *tokens))
+        conn.execute("DELETE FROM collector_recovery_event WHERE received_at < ?", (now - 30 * DAY_SECONDS,))
 
 
 def device_platform(device):
@@ -751,6 +781,43 @@ def read_operations_db(db_path, **filters):
             conn.rollback()
         finally:
             conn.close()
+
+
+def summarize_recovery(conn, now):
+    """Use the original receipt time for both call and usage totals, including late results."""
+    start = midnight(now) - (RECOVERY_TREND_DAYS - 1) * DAY_SECONDS
+    daily = [
+        {"date": datetime.fromtimestamp(start + offset * DAY_SECONDS, SHANGHAI).date().isoformat(),
+         "calls": 0, "usageReported": 0, "promptTokens": 0, "completionTokens": 0, "totalTokens": 0}
+        for offset in range(RECOVERY_TREND_DAYS)
+    ]
+    counts_today = Counter()
+    attention = 0
+    # Local read-only previews can point at a database the new release has not migrated yet.
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(collector_recovery_event)")}
+    token_summary = ("COUNT(total_tokens), SUM(prompt_tokens), SUM(completion_tokens), SUM(total_tokens)"
+                     if set(RECOVERY_TOKEN_COLUMNS) <= columns else "0, NULL, NULL, NULL")
+    for offset, outcome, model_status, calls, reported, prompt, completion, tokens in conn.execute(f"""
+        SELECT (received_at - ?) / ? AS day_offset, outcome, model_status, COUNT(*), {token_summary}
+          FROM collector_recovery_event WHERE received_at BETWEEN ? AND ?
+         GROUP BY day_offset, outcome, model_status
+    """, (start, DAY_SECONDS, start, now)):
+        day = daily[offset]
+        day["calls"] += calls
+        day["usageReported"] += reported
+        day["promptTokens"] += prompt or 0
+        day["completionTokens"] += completion or 0
+        day["totalTokens"] += tokens or 0
+        if offset == len(daily) - 1:
+            counts_today[outcome] += calls
+            if outcome in {"NEEDS_REVIEW", "REJECTED"} or (outcome == "NO_ACTION" and model_status in {
+                "HTTP_ERROR", "NETWORK_ERROR", "INVALID_RESPONSE", "TIMEOUT"
+            }):
+                attention += calls
+    for day in daily:
+        if day["calls"] and not day["usageReported"]:
+            day.update(promptTokens=None, completionTokens=None, totalTokens=None)
+    return daily, counts_today, attention
 
 
 def read_operations(conn, now=None, outcome=None, device_id=None, before=None, log_days=1):
@@ -795,20 +862,10 @@ def read_operations(conn, now=None, outcome=None, device_id=None, before=None, l
                         "stopAcknowledged": (control["deviceCommand"]["status"] == "APPLIED" if control.get("deviceStopRequired")
                             else generation > 0 and row["stopped_gen"] >= generation)})
     pending = sum(d["stopRequired"] and not d["stopAcknowledged"] for d in devices)
-    counts_today = Counter()
-    attention = 0
-    for row in conn.execute("""
-        SELECT outcome, model_status, COUNT(*) AS total FROM collector_recovery_event
-         WHERE received_at >= ? AND received_at <= ? GROUP BY outcome, model_status
-    """, (midnight(now), now)):
-        counts_today[row["outcome"]] += row["total"]
-        if row["outcome"] in {"NEEDS_REVIEW", "REJECTED"} or (row["outcome"] == "NO_ACTION" and row["model_status"] in {
-            "HTTP_ERROR", "NETWORK_ERROR", "INVALID_RESPONSE", "TIMEOUT"
-        }):
-            attention += row["total"]
+    daily, counts_today, attention = summarize_recovery(conn, now)
     first = conn.execute("SELECT MIN(received_at) FROM collector_recovery_event").fetchone()[0]
     clauses = ["e.received_at >= ?", "e.received_at <= ?"]
-    values = [midnight(now) - (log_days - 1) * 86400, now]
+    values = [midnight(now) - (log_days - 1) * DAY_SECONDS, now]
     if outcome:
         clauses.append("e.outcome = ?")
         values.append(outcome)
@@ -835,5 +892,6 @@ def read_operations(conn, now=None, outcome=None, device_id=None, before=None, l
                       "releasedTasks": released_tasks,
                       "retryRequestId": state["request_id"] if not state["release_complete"] else None},
             "recovery": {"model": "deepseek-v4-flash", "since": first, "todayCalls": sum(counts_today.values()),
-                         "todayOutcomes": dict(counts_today), "todayAttention": attention, "events": events,
+                         "todayOutcomes": dict(counts_today), "todayAttention": attention, "daily": daily,
+                         "events": events,
                          "nextBefore": events[-1]["event_id"] if len(rows) > 20 else None}}

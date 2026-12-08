@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <meta name="theme-color" content="#ffffff">
+  <meta name="theme-color" content="#f6f8fa">
   <title>采集监控台 · 充电站采集</title>
   <link rel="stylesheet" href="/station-dashboard/monitor.css">
   <script src="/station-dashboard/monitor.js" defer></script>
@@ -13,14 +13,17 @@
   <header class="topbar">
     <div class="frame topbar-inner">
       <a class="brand" href="#overview"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>充电站采集</a>
+      <nav class="main-nav" aria-label="监控台导航">
+        <a id="nav-overview" href="#overview" aria-current="page">采集总览</a>
+        <a id="nav-devices" href="#devices">采集设备</a>
+      </nav>
       <div class="toolbar">
         <button class="operator-button" id="operator" type="button">监控登录</button>
-        <button class="stop-button" id="stop" type="button" disabled><span class="stop-mark" aria-hidden="true"></span><span id="stop-label">停止全部采集</span></button>
       </div>
     </div>
   </header>
 
-  <main class="frame workspace" id="overview">
+  <main class="frame workspace">
     <div class="title-row">
       <div>
         <h1 id="page-title">采集监控台</h1>
@@ -37,127 +40,115 @@
     <div id="notice" class="notice" role="status" hidden></div>
     <div id="fleet" class="notice" role="status" hidden></div>
 
-    <div id="overview-view">
-    <section class="panel collection-overview" aria-labelledby="collection-title" aria-describedby="collection-note">
-      <div class="panel-head">
-        <div><h2 id="collection-title">采集总览</h2><p>今日覆盖按正式采集名单计算，含百度、高德及跨端补采</p></div>
-        <span class="quiet digits" id="today-window">等待入库数据</span>
-      </div>
-      <div class="scope-strip" role="group" aria-label="站库与采集范围">
-        <button type="button" id="catalog-tasks" aria-haspopup="dialog" disabled>原始任务站点 <strong id="catalog-tasks-count" class="digits">—</strong> 站 <span aria-hidden="true">↗</span></button>
-        <button type="button" id="catalog-archive" aria-haspopup="dialog" disabled>全库站点档案 <strong id="catalog-archive-count" class="digits">—</strong> 份 <span aria-hidden="true">↗</span></button>
-        <span>本期正式采集 <strong id="formal-count" class="digits">—</strong> 站</span>
-      </div>
-      <div class="day-summary">
-        <div class="day-covered">
-          <h3>今日已有新数据</h3>
-          <div class="day-value"><strong class="digits" id="today-stations">—</strong><span> / <span class="digits" id="scope-stations">—</span> 站</span></div>
-          <progress id="day-progress" aria-label="今日站点入库覆盖率" max="1" value="0" hidden></progress>
-          <p id="today-coverage">登录后查看今日入库</p>
-        </div>
-        <a class="day-missing day-quality" id="quality-link" href="#outstanding?quality=COMPLETE" aria-label="查看今日完整入库及缺项站点">
-          <h3>今日完整入库</h3>
-          <div class="day-value"><strong class="digits" id="today-complete">—</strong><span>站</span></div>
-          <p id="quality-compare">等待昨日同期数据</p>
-          <span class="text-link">查看完整与缺项 <span aria-hidden="true">→</span></span>
-        </a>
-        <a class="day-missing" id="outstanding-link" href="#outstanding" aria-label="查看今日未入库站点名单">
-          <h3>今日尚无新数据</h3>
-          <div class="day-value"><strong class="digits" id="today-outstanding">—</strong><span>站</span></div>
-          <span class="text-link">查看站点名单 <span aria-hidden="true">→</span></span>
-        </a>
-        <div class="day-records">
-          <h3>今日累计入库记录</h3>
-          <div class="day-value"><strong class="digits" id="today-snapshots">—</strong><span>条</span></div>
-          <p>同一站重复入库，站点数只计一次</p>
-        </div>
-      </div>
-      <a class="stale-entry" id="stale-link" href="#outstanding?days=3"><span><strong>近三天未入库</strong></span><span class="text-link"><span class="digits" id="stale-count">—</span> 站 <span aria-hidden="true">→</span></span></a>
-      <div class="platform-overview" id="platform-overview" aria-label="各平台今日覆盖与轮次耗时"></div>
-      <div class="supplement-overview">
-        <div class="overview-subhead"><h3>跨端补采</h3><p>补采入库已计入上方今日站点数</p></div>
-        <div class="cross-rows" id="cross-rows"></div>
-        <p class="section-note">待领取、采集中包含上一轮的未结束补采；失败按今日结束的任务计数。</p>
-      </div>
-      <details class="yesterday-details" id="yesterday-details">
-        <summary><span>昨日入库 <span class="digits" id="yesterday-date">—</span></span><span class="digits" id="yesterday-summary">等待入库数据</span><span class="detail-action">查看明细</span></summary>
-        <div id="yesterday-breakdown" class="yesterday-breakdown"></div>
-      </details>
-      <p class="panel-foot" id="collection-note">今日与昨日覆盖均按北京时间自然日和本期正式名单统计。百度、高德分别从本批次第一次开轮起计数。每轮耗时包含休息和暂停，结束时仍可能有站点未入库。</p>
-    </section>
-
-    <section class="panel speeds" aria-labelledby="speed-title">
-      <div class="panel-head">
-        <div><h2 id="speed-title">真实入库速度</h2><p id="speed-window">近 30 分钟 · 实际采集端</p></div>
-        <div id="window-picker" class="tab-row" role="group" aria-label="入库速度统计窗口">
-          <button type="button" data-window="10" aria-pressed="false">近 10 分钟</button>
-          <button type="button" data-window="30" aria-pressed="true">近 30 分钟</button>
-          <button type="button" data-window="60" aria-pressed="false">近 60 分钟</button>
-        </div>
-      </div>
-      <div class="speed-grid" id="speed-grid">
-        <div class="metric primary" data-metric="total">
-          <div class="metric-label">两端合计</div>
-          <div class="metric-value"><strong class="digits rate">—</strong><span>站次/小时</span></div>
-          <div class="metric-detail">等待入库数据</div>
-        </div>
-        <div class="metric" data-metric="BAIDU">
-          <div class="metric-label"><i class="platform-dot baidu"></i>百度</div>
-          <div class="metric-value"><strong class="digits rate">—</strong><span>站次/小时</span></div>
-          <div class="metric-detail">等待入库数据</div>
-        </div>
-        <div class="metric" data-metric="AMAP">
-          <div class="metric-label"><i class="platform-dot amap"></i>高德</div>
-          <div class="metric-value"><strong class="digits rate">—</strong><span>站次/小时</span></div>
-          <div class="metric-detail">等待入库数据</div>
-        </div>
-      </div>
-    </section>
-
-      <section class="panel" id="devices" aria-labelledby="devices-title">
-        <div class="panel-head"><div><h2 id="devices-title">采集设备</h2><p id="device-summary">等待设备数据</p></div><span class="quiet">每个客户端单独控制</span></div>
-        <div class="table-scroll" tabindex="0" aria-label="采集设备表格">
-          <table id="device-table" class="device-table">
-            <thead><tr><th scope="col">设备 / 客户端</th><th scope="col">采集模式</th><th scope="col">运行状态</th><th scope="col" class="number" id="device-window">近 30 分钟速度</th><th scope="col">设备心跳</th><th scope="col">最近入库</th><th scope="col">设备操作</th></tr></thead>
-            <tbody><tr><td class="table-empty" colspan="7">等待设备数据</td></tr></tbody>
-          </table>
-        </div>
-        <div id="device-foot" class="panel-foot">百度开始设备调度，高德开始重点站点详情采集。速度按实际入库快照折算。</div>
-      </section>
-
-    <div class="dashboard-grid upper">
-      <section class="panel trend-panel" aria-labelledby="trend-title">
+    <div id="overview-view" class="overview-grid">
+      <section class="panel collection-overview" aria-labelledby="collection-title" aria-describedby="overview-scope">
         <div class="panel-head">
-          <div><h2 id="trend-title">采集速度趋势</h2><p id="trend-description">近 2 小时 · 每 5 分钟折算 · 站次/小时</p></div>
-          <div class="legend" id="trend-legend" hidden>
-            <span><i class="swatch total"></i>两端合计</span>
-            <span><i class="swatch baidu"></i>百度</span>
-            <span><i class="swatch amap"></i>高德</span>
+          <div><h2 id="collection-title">采集总览</h2><p id="overview-scope">今日覆盖按正式采集名单统计，含跨端补采</p></div>
+          <div class="overview-head-tools">
+            <span class="quiet digits" id="today-window">等待入库数据</span>
+            <a class="recovery-jump text-link" href="#ai">DeepSeek 用量 <span aria-hidden="true">↓</span></a>
           </div>
         </div>
-        <div class="chart-area">
-          <canvas id="trend" aria-label="采集速度走势图，可用左右方向键选取时段" aria-describedby="trend-description chart-readout" role="img" tabindex="0" hidden></canvas>
-          <div id="trend-empty" class="empty">等待入库数据</div>
-          <div class="chart-readout digits" id="chart-readout" hidden>
-            <span id="chart-time"></span>
-            <span class="chart-values">
-              <span>合计 <strong id="chart-total"></strong></span>
-              <span class="baidu">百度 <strong id="chart-baidu"></strong></span>
-              <span class="amap">高德 <strong id="chart-amap"></strong></span>
-            </span>
+        <div class="scope-strip" role="group" aria-label="站库与采集范围">
+          <button type="button" id="catalog-tasks" aria-haspopup="dialog" disabled>原始任务站点 <strong id="catalog-tasks-count" class="digits">—</strong> 站 <span aria-hidden="true">↗</span></button>
+          <button type="button" id="catalog-archive" aria-haspopup="dialog" disabled>全库站点档案 <strong id="catalog-archive-count" class="digits">—</strong> 份 <span aria-hidden="true">↗</span></button>
+          <span>本期正式采集 <strong id="formal-count" class="digits">—</strong> 站</span>
+        </div>
+        <div class="day-summary">
+          <div class="day-covered">
+            <h3>今日已有新数据</h3>
+            <div class="day-value"><strong class="digits" id="today-stations">—</strong><span> / <span class="digits" id="scope-stations">—</span> 站</span></div>
+            <progress id="day-progress" aria-label="今日站点入库覆盖率" max="1" value="0" hidden></progress>
+            <p id="today-coverage">登录后查看今日入库</p>
+          </div>
+          <a class="day-missing day-quality" id="quality-link" href="#outstanding?quality=COMPLETE" aria-label="查看今日完整入库及缺项站点">
+            <h3>今日完整入库</h3>
+            <div class="day-value"><strong class="digits" id="today-complete">—</strong><span>站</span></div>
+            <p id="quality-compare">等待昨日同期数据</p>
+            <span class="text-link">查看完整与缺项 <span aria-hidden="true">→</span></span>
+          </a>
+          <a class="day-missing" id="outstanding-link" href="#outstanding" aria-label="查看今日未入库站点名单">
+            <h3>今日尚无新数据</h3>
+            <div class="day-value"><strong class="digits" id="today-outstanding">—</strong><span>站</span></div>
+            <span class="text-link">查看站点名单 <span aria-hidden="true">→</span></span>
+          </a>
+          <div class="day-records">
+            <h3>今日累计入库记录</h3>
+            <div class="day-value"><strong class="digits" id="today-snapshots">—</strong><span>条</span></div>
+            <p>同一站重复入库，站点数只计一次</p>
           </div>
         </div>
+        <a class="stale-entry" id="stale-link" href="#outstanding?days=3"><span><strong>近三天未入库</strong></span><span class="text-link"><span class="digits" id="stale-count">—</span> 站 <span aria-hidden="true">→</span></span></a>
+        <section class="speeds" aria-labelledby="speed-title">
+          <div class="panel-head">
+            <div><h3 id="speed-title">真实入库速度</h3><p id="speed-window">近 30 分钟 · 实际采集端</p></div>
+            <div id="window-picker" class="tab-row" role="group" aria-label="入库速度统计窗口">
+              <button type="button" data-window="10" aria-pressed="false">近 10 分钟</button>
+              <button type="button" data-window="30" aria-pressed="true">近 30 分钟</button>
+              <button type="button" data-window="60" aria-pressed="false">近 60 分钟</button>
+            </div>
+          </div>
+          <div class="speed-grid" id="speed-grid">
+            <div class="metric primary" data-metric="total">
+              <div class="metric-label">两端合计</div>
+              <div class="metric-value"><strong class="digits rate">—</strong><span>站次/小时</span></div>
+              <div class="metric-detail">等待入库数据</div>
+            </div>
+            <div class="metric" data-metric="BAIDU">
+              <div class="metric-label"><i class="platform-dot baidu"></i>百度</div>
+              <div class="metric-value"><strong class="digits rate">—</strong><span>站次/小时</span></div>
+              <div class="metric-detail">等待入库数据</div>
+            </div>
+            <div class="metric" data-metric="AMAP">
+              <div class="metric-label"><i class="platform-dot amap"></i>高德</div>
+              <div class="metric-value"><strong class="digits rate">—</strong><span>站次/小时</span></div>
+              <div class="metric-detail">等待入库数据</div>
+            </div>
+          </div>
+          <div class="trend-panel">
+            <div class="panel-head">
+              <p id="trend-description">速度趋势 · 近 2 小时 · 每 5 分钟折算</p>
+              <div class="legend" id="trend-legend" hidden>
+                <span><i class="swatch total"></i>两端合计</span>
+                <span><i class="swatch baidu"></i>百度</span>
+                <span><i class="swatch amap"></i>高德</span>
+              </div>
+            </div>
+            <div class="chart-area">
+              <canvas id="trend" aria-label="采集速度走势图，可用左右方向键选取时段" aria-describedby="trend-description chart-readout" role="img" tabindex="0" hidden></canvas>
+              <div id="trend-empty" class="empty">等待入库数据</div>
+              <div class="chart-readout digits" id="chart-readout" hidden>
+                <span id="chart-time"></span>
+                <span class="chart-values">
+                  <span>合计 <strong id="chart-total"></strong></span>
+                  <span class="baidu">百度 <strong id="chart-baidu"></strong></span>
+                  <span class="amap">高德 <strong id="chart-amap"></strong></span>
+                </span>
+              </div>
+            </div>
+          </div>
+        </section>
       </section>
 
-    </div>
-
-    <div class="recovery-row">
-      <section class="panel recovery" id="ai" aria-labelledby="ai-title">
+      <section class="panel recovery" id="ai" aria-labelledby="ai-title" tabindex="-1">
         <div class="panel-head"><div><h2 id="ai-title">DeepSeek 恢复日志</h2><p id="ai-note">deepseek-v4-flash · 百度采集</p></div></div>
-        <div class="ai-counts" id="ai-counts">
-          <div><strong class="digits" id="ai-calls">—</strong><span>今日已上报调用</span></div>
-          <div><strong class="digits" id="ai-resumed">—</strong><span>恢复续采</span></div>
-          <div><strong class="digits" id="ai-review">—</strong><span>需关注</span></div>
+        <div class="ai-counts">
+          <div><span>今日已上报调用</span><div class="ai-value"><strong class="digits" id="ai-calls">—</strong><span>次</span></div></div>
+          <div><span>今日 Token 消耗</span><div class="ai-value"><strong class="digits" id="ai-tokens">—</strong></div><small id="ai-usage-coverage" hidden></small></div>
+        </div>
+        <div class="recovery-results digits">
+          <span>恢复续采 <strong id="ai-resumed">—</strong></span><span>需关注 <strong id="ai-review">—</strong></span>
+        </div>
+        <div class="usage-trend" aria-labelledby="usage-title">
+          <div class="usage-head"><h3 id="usage-title">近 7 日调用与消耗</h3><span>北京时间</span></div>
+          <div class="usage-chart" id="usage-chart" hidden>
+            <div class="usage-axis" aria-hidden="true"><span>调用</span><span>Token</span></div>
+            <div class="usage-days" id="usage-days" role="group" aria-label="选择日期查看当日 Token 明细"></div>
+          </div>
+          <p id="usage-empty" class="empty small">登录后查看调用与消耗</p>
+          <div class="usage-readout digits" id="usage-readout" role="status" hidden>
+            <p id="usage-readout-total"></p><p id="usage-readout-detail"></p>
+          </div>
         </div>
         <div class="log-filters">
           <label class="sr-only" for="days-filter">筛选恢复日志日期</label>
@@ -174,8 +165,42 @@
         <div id="logs" class="logs"><div class="empty small">等待上报状态</div></div>
         <div class="panel-foot" id="more-wrap" hidden><button type="button" id="load-more">查看更早日志</button></div>
       </section>
+
+      <section class="panel round-overview" aria-labelledby="round-title">
+        <div class="panel-head"><div><h2 id="round-title">采集轮次与补采</h2><p>按原任务归属查看今日覆盖与轮次用时</p></div></div>
+        <div class="platform-overview" id="platform-overview" aria-label="各平台今日覆盖与轮次耗时"></div>
+        <div class="supplement-overview">
+          <div class="overview-subhead"><h3>跨端补采</h3><p>补采入库已计入上方今日站点数</p></div>
+          <div class="cross-rows" id="cross-rows"></div>
+          <p class="section-note">待领取、采集中包含上一轮的未结束补采；失败按今日结束的任务计数。</p>
+        </div>
+        <details class="yesterday-details" id="yesterday-details">
+          <summary><span>昨日入库 <span class="digits" id="yesterday-date">—</span></span><span class="digits" id="yesterday-summary">等待入库数据</span><span class="detail-action">查看明细</span></summary>
+          <div id="yesterday-breakdown" class="yesterday-breakdown"></div>
+        </details>
+        <p class="panel-foot" id="collection-note">今日与昨日覆盖均按北京时间自然日和本期正式名单统计。百度、高德分别从本批次第一次开轮起计数。每轮耗时包含休息和暂停，结束时仍可能有站点未入库。</p>
+      </section>
     </div>
-    </div>
+    <section id="devices-view" hidden aria-labelledby="page-title">
+      <div class="panel" id="device-panel">
+        <div class="panel-head"><div><h2>设备运行列表</h2><p id="device-summary">等待设备数据</p></div>
+          <button class="stop-button" id="stop" type="button" disabled><span class="stop-mark" aria-hidden="true"></span><span id="stop-label">停止全部采集</span></button></div>
+        <div class="device-window-tools">
+          <div id="device-window-picker" class="tab-row" role="group" aria-label="设备速度统计窗口">
+            <button type="button" data-window="10" aria-pressed="false">近 10 分钟</button>
+            <button type="button" data-window="30" aria-pressed="true">近 30 分钟</button>
+            <button type="button" data-window="60" aria-pressed="false">近 60 分钟</button>
+          </div>
+        </div>
+        <div class="table-scroll" tabindex="0" aria-label="采集设备表格">
+          <table id="device-table" class="device-table">
+            <thead><tr><th scope="col">设备 / 客户端</th><th scope="col">采集模式</th><th scope="col">运行状态</th><th scope="col" class="number" id="device-window">近 30 分钟速度</th><th scope="col">设备心跳</th><th scope="col">最近入库</th><th scope="col">设备操作</th></tr></thead>
+            <tbody><tr><td class="table-empty" colspan="7">等待设备数据</td></tr></tbody>
+          </table>
+        </div>
+        <div id="device-foot" class="panel-foot">百度开始设备调度，高德开始重点站点详情采集。速度按实际入库快照折算。</div>
+      </div>
+    </section>
     <section id="outstanding-view" hidden aria-labelledby="outstanding-title">
       <a class="back-link text-link" href="#overview">← 返回采集总览</a>
       <div class="panel outstanding-panel">

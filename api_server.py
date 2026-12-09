@@ -26,6 +26,7 @@ from datetime import datetime, timezone, timedelta
 import urllib.parse
 import urllib.request
 import monitor_scheduler
+import nonformal_collection
 import priority_station_scopes
 import fleet_control
 import collector_monitor
@@ -1399,7 +1400,7 @@ def _mobile_task_payload(row):
 
 def _with_daily_tariff(task, collector):
     """Enrich claims only; listings/progress must not query tariff history per task."""
-    if not task or task.get("type") not in {"SITE_STATION_DETAIL", "HENAN_POI_DETAIL", "HENAN_POI_LIST"}:
+    if not task or task.get("requirePileDetails") or task.get("type") not in {"SITE_STATION_DETAIL", "HENAN_POI_DETAIL", "HENAN_POI_LIST"}:
         return task
     station_id = str(task.get("stationId") or "").strip()
     if not station_id:
@@ -2073,6 +2074,7 @@ def mobile_register(request: MobileRegisterRequest):
         "heartbeatIntervalSeconds": 15,
         "taskPollIntervalSeconds": 5,
         "priorityStationScopes": priority_station_scopes.scope_counts(),
+        "features": {nonformal_collection.CAPABILITY: 1},
     }
 
 
@@ -2434,6 +2436,27 @@ def mobile_acknowledge_stop(request: FleetGenerationRequest, authorization: Opti
             conn.close()
 
 
+@app.post("/api/v1/nonformal-collection/start")
+def mobile_prepare_nonformal(authorization: Optional[str] = Header(None)):
+    device = _require_mobile_device(authorization)
+    if not nonformal_collection.capable(device):
+        raise HTTPException(409, detail="NONFORMAL_APP_UPDATE_REQUIRED")
+    with fleet_control.dispatch_guard(MOBILE_DB_PATH):
+        control = _fleet_snapshot(device)
+        if control["stopRequired"] or not control["releaseComplete"]:
+            raise HTTPException(409, detail="FLEET_STOPPED")
+        return monitor_scheduler.prepare_nonformal_batch(DB_CONFIG)
+
+
+@app.get("/api/v1/nonformal-collection/status")
+def mobile_nonformal_status(authorization: Optional[str] = Header(None)):
+    device = _require_mobile_device(authorization)
+    if not nonformal_collection.capable(device):
+        raise HTTPException(409, detail="NONFORMAL_APP_UPDATE_REQUIRED")
+    monitor_scheduler.init_tables(DB_CONFIG)
+    return monitor_scheduler.nonformal_status(DB_CONFIG)
+
+
 @app.post("/api/v1/device-tasks/claim")
 def mobile_claim_task(
     request: MobileClaimRequest,
@@ -2452,13 +2475,13 @@ def mobile_claim_task(
 def _mobile_claim_allowed(request, device):
     mode = request.mode.strip().upper()
     if mode.startswith("MONITOR"):
-        scope_key = priority_station_scopes.SCOPE_MODES.get(mode, "")
+        scope_key = nonformal_collection.MODES.get(mode) or priority_station_scopes.SCOPE_MODES.get(mode, "")
         if mode != "MONITOR" and not scope_key:
             raise HTTPException(400, detail="UNKNOWN_MONITOR_SCOPE")
         task, reason = monitor_scheduler.claim(DB_CONFIG, device, scope_key=scope_key)
         if task is not None:
             tariff_scope = task["crossPlatform"]["targetScopeKey"] if task.get("crossPlatform") else scope_key
-            if tariff_scope:
+            if tariff_scope in priority_station_scopes.EXPECTED_SCOPES:
                 collector = priority_station_scopes.EXPECTED_SCOPES[tariff_scope][0]
                 task = _with_daily_tariff(task, collector)
             _update_monitor_device_task(device["id"], task["id"], "RUNNING", "CLAIMED")

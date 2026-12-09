@@ -26,8 +26,14 @@ internal fun collectorCapabilities(context: Context): Map<String, Any> = mapOf(
     "model" to Build.MODEL,
     "fleetStopSupported" to true,
     "remoteDeviceControl" to 1,
+    "nonformalPileDetails" to 1,
+    "nonformalMode" to AppPreferences.isNonformalMode(context),
     "collectionRunning" to AppPreferences.isScanning(context),
-    "collectionMode" to if (AppPreferences.isMonitorMode(context) && AppPreferences.isPriorityStationMode(context)) "PRIORITY_DETAIL" else "OTHER",
+    "collectionMode" to when {
+        AppPreferences.isNonformalMode(context) -> "NONFORMAL_DETAIL"
+        AppPreferences.isMonitorMode(context) && AppPreferences.isPriorityStationMode(context) -> "PRIORITY_DETAIL"
+        else -> "OTHER"
+    },
 ) + plannedRest(context)
 
 private fun plannedRest(context: Context): Map<String, Any> {

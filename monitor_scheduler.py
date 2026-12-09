@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 import pymysql
 import priority_station_scopes
 import cross_platform_monitor as supplements
+import nonformal_collection as nonformal
 
 
 def _env_int(name: str, fallback: int, allow_zero: bool = False) -> int:
@@ -333,6 +334,7 @@ def task_payload(row):
         "address": row.get("station_address") or "",
         "latitude": latitude,
         "longitude": longitude,
+        "requirePileDetails": row.get("scope_key") == nonformal.BAIDU_SCOPE,
     }
     return {
         "id": row["local_task_id"],
@@ -347,7 +349,8 @@ def task_payload(row):
         "attempt": int(row.get("attempt") or 0),
         "maxAttempts": int(row.get("max_attempts") or MAX_ATTEMPTS),
         "recoveryAttempt": 0,
-        "maxRecoveryAttempts": 0 if row.get("_supplement") else 2,
+        "maxRecoveryAttempts": 0 if row.get("_supplement") or row.get("scope_key") == nonformal.BAIDU_SCOPE else 2,
+        "requirePileDetails": row.get("scope_key") == nonformal.BAIDU_SCOPE,
         "sourceSiteId": "",
         "sourceSiteOrder": 0,
         "stationId": row.get("amap_poi_id") or "",
@@ -408,6 +411,20 @@ def _reap_expired(db_config):
     conn = _conn(db_config)
     try:
         with conn.cursor() as cursor:
+            # A nonformal primary is tried once. Lease expiry must also transfer
+            # atomically, even if the Baidu phone disappears before reporting.
+            cursor.execute(
+                "SELECT t.* FROM station_monitor_task t JOIN station_monitor_batch b ON b.id=t.batch_id "
+                "WHERE b.scope_key=%s AND t.status IN ('LEASED','RUNNING') "
+                "AND t.lease_expires_at IS NOT NULL AND t.lease_expires_at < %s FOR UPDATE",
+                (nonformal.BAIDU_SCOPE, now),
+            )
+            for row in cursor.fetchall():
+                row["scope_key"] = nonformal.BAIDU_SCOPE
+                valid = _has_valid_task_result(cursor, row)
+                _finish_primary(cursor, row, now, "COMPLETED" if valid else "FAILED",
+                                {"effectiveResult": valid}, "LEASE_EXPIRED",
+                                "" if valid else "LEASE_EXPIRED")
             cursor.execute(
                 "UPDATE station_monitor_task "
                 "SET status='PENDING', lease_device_id='', lease_token='', lease_expires_at=NULL, "
@@ -633,7 +650,10 @@ def create_batch(db_config, size=DEFAULT_BATCH_SIZE, target_rounds=DEFAULT_TARGE
     try:
         if all_stations is None:
             all_stations = FULL_LIBRARY_MODE
-        if scope_key:
+        if scope_key == nonformal.BAIDU_SCOPE:
+            collection_mode, target_rounds, interval_minutes = "DETAIL", 1, 0
+            candidates = nonformal.candidate_rows(conn)
+        elif scope_key:
             scope = priority_station_scopes.load_scopes()[scope_key]
             collection_mode = scope["collection_mode"]
             target_rounds = 0
@@ -702,6 +722,12 @@ def _ensure_active_batch(db_config, scope_key=""):
             got = cursor.fetchone()
             if not got or int(got.get("got") or 0) != 1:
                 raise RuntimeError("MONITOR_BATCH_LOCK_TIMEOUT")
+        if scope_key == nonformal.BAIDU_SCOPE:
+            with lock_conn.cursor() as cursor:
+                cursor.execute("SELECT id FROM station_monitor_batch WHERE scope_key=%s ORDER BY id DESC LIMIT 1", (scope_key,))
+                previous = cursor.fetchone()
+                if previous:
+                    return int(previous["id"])
         batch_id = _active_batch_id(db_config, scope_key)
         if batch_id:
             return batch_id
@@ -712,6 +738,46 @@ def _ensure_active_batch(db_config, scope_key=""):
                 cursor.execute("SELECT RELEASE_LOCK(%s)", (lock_name,))
         finally:
             lock_conn.close()
+
+
+def prepare_nonformal_batch(db_config):
+    """Idempotent one-pass preparation. A completed batch is never restarted."""
+    init_tables(db_config)
+    batch_id = _ensure_active_batch(db_config, nonformal.BAIDU_SCOPE)
+    _start_next_round(db_config, batch_id)
+    return nonformal_status(db_config)
+
+
+def nonformal_status(db_config):
+    conn = _conn(db_config)
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT id,status FROM station_monitor_batch WHERE scope_key=%s ORDER BY id DESC LIMIT 1",
+                           (nonformal.BAIDU_SCOPE,))
+            batch = cursor.fetchone()
+    finally:
+        conn.close()
+    if not batch:
+        return {"status": "NOT_STARTED", "stationCount": 0}
+    if batch["status"] == "ACTIVE":
+        # Also closes the batch after the last Amap lease expires; Baidu may
+        # already have stopped its polling after finishing its primary lane.
+        _start_next_round(db_config, int(batch["id"]))
+    conn = _conn(db_config)
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT id,status,station_count FROM station_monitor_batch WHERE id=%s", (batch["id"],))
+            batch = cursor.fetchone()
+            cursor.execute("SELECT status,COUNT(*) AS count FROM station_monitor_task WHERE batch_id=%s GROUP BY status", (batch["id"],))
+            primary = {row["status"]: int(row["count"]) for row in cursor.fetchall()}
+            cursor.execute("SELECT status,COUNT(*) AS count FROM station_monitor_supplement_task WHERE origin_batch_id=%s GROUP BY status", (batch["id"],))
+            cross = {supplements.STATUS_NAMES[int(row["status"])]: int(row["count"]) for row in cursor.fetchall()}
+            return {"batchId": int(batch["id"]), "status": batch["status"], "stationCount": int(batch["station_count"]),
+                    "primary": primary, "crossPlatform": cross,
+                    "primaryRemaining": sum(primary.get(s, 0) for s in ("PENDING", "LEASED", "RUNNING")),
+                    "crossRemaining": sum(cross.get(s, 0) for s in ("PENDING", "LEASED", "RUNNING"))}
+    finally:
+        conn.close()
 
 
 def _start_next_round(db_config, batch_id):
@@ -793,7 +859,9 @@ def _start_next_round(db_config, batch_id):
                 "FROM station_monitor_batch_station bs "
                 "JOIN station_monitor_batch b ON b.id=bs.batch_id "
                 "WHERE bs.batch_id=%s",
-                (batch_id, next_round, round_id, next_round, MAX_ATTEMPTS, next_available_at, now, now, batch_id),
+                (batch_id, next_round, round_id, next_round,
+                 1 if batch.get("scope_key") == nonformal.BAIDU_SCOPE else MAX_ATTEMPTS,
+                 next_available_at, now, now, batch_id),
             )
             cursor.execute(
                 "UPDATE station_monitor_batch SET current_round=%s, started_at=COALESCE(started_at,%s), updated_at=%s WHERE id=%s",
@@ -811,11 +879,11 @@ def _start_next_round(db_config, batch_id):
 def _claim_primary_task(cursor, device, batch_id, round_no, now):
     """Lease a ready main task in the caller's transaction."""
     cursor.execute(
-        "SELECT t.*, b.collection_mode "
+        "SELECT t.*, b.collection_mode, b.scope_key "
         "FROM station_monitor_task t JOIN station_monitor_batch b ON b.id=t.batch_id "
         "WHERE t.batch_id=%s AND t.round_no=%s AND t.status='PENDING' "
         "AND available_at<=%s AND attempt<max_attempts "
-        "ORDER BY attempt, id LIMIT 1 FOR UPDATE SKIP LOCKED",
+        "ORDER BY t.attempt, t.id LIMIT 1 FOR UPDATE SKIP LOCKED",
         (batch_id, round_no, now),
     )
     row = cursor.fetchone()
@@ -862,6 +930,25 @@ def _lock_dispatch_order(cursor, scope_key, now):
 def claim(db_config, device, scope_key=""):
     init_tables(db_config)
     _reap_expired(db_config)
+    if scope_key in (nonformal.BAIDU_SCOPE, nonformal.AMAP_SCOPE) and not nonformal.capable(device):
+        return None, "NONFORMAL_APP_UPDATE_REQUIRED"
+    if scope_key == nonformal.AMAP_SCOPE:
+        conn = _conn(db_config)
+        try:
+            with conn.cursor() as cursor:
+                row = supplements.claim(cursor, device, scope_key, _now(), secrets.token_urlsafe(24))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        if row:
+            return task_payload(row), "CROSS_PLATFORM_CLAIMED"
+        status = nonformal_status(db_config)
+        if status and status["status"] == "COMPLETED":
+            return None, "NONFORMAL_COMPLETED"
+        return None, "NONFORMAL_WAITING_FOR_BAIDU"
     alternating = scope_key == "AMAP_MIN240_647"
     if scope_key in supplements.SCOPES and not alternating:
         conn = _conn(db_config)
@@ -889,7 +976,7 @@ def claim(db_config, device, scope_key=""):
         # own batch transaction. Incoming supplements remain usable on their own.
         round_no = _start_next_round(db_config, batch_id) if batch_id is not None else None
         if round_no is None and not alternating:
-            return None, "QUEUE_EMPTY"
+            return None, "NONFORMAL_BAIDU_COMPLETED" if scope_key == nonformal.BAIDU_SCOPE else "QUEUE_EMPTY"
         now = _now()
         conn = _conn(db_config)
         try:
@@ -925,6 +1012,8 @@ def claim(db_config, device, scope_key=""):
                     active = None
                 conn.commit()
                 if active == 0:
+                    if scope_key == nonformal.BAIDU_SCOPE:
+                        return None, "NONFORMAL_BAIDU_COMPLETED"
                     continue
                 return None, "ALL_BATCHES_COMPLETED" if batch_id is None else "QUEUE_EMPTY"
         except Exception:
@@ -948,7 +1037,7 @@ def _get_row(db_config, task_id):
         with conn.cursor() as cursor:
             if task_id.startswith(supplements.PREFIX):
                 return supplements.get_row(cursor, task_id)
-            cursor.execute("SELECT * FROM station_monitor_task WHERE local_task_id=%s LIMIT 1", (task_id,))
+            cursor.execute("SELECT t.*,b.scope_key FROM station_monitor_task t JOIN station_monitor_batch b ON b.id=t.batch_id WHERE t.local_task_id=%s LIMIT 1", (task_id,))
             return cursor.fetchone()
     finally:
         conn.close()
@@ -1147,6 +1236,16 @@ def _has_usable_amap_tariff(snapshot):
     return False
 
 
+def _is_nonformal(cursor, row):
+    scope = row.get("scope_key")
+    if scope is None:
+        cursor.execute("SELECT scope_key FROM station_monitor_batch WHERE id=%s", (row["batch_id"],))
+        batch = cursor.fetchone()
+        scope = batch.get("scope_key") if batch else ""
+        row["scope_key"] = scope
+    return scope == nonformal.BAIDU_SCOPE
+
+
 def _has_valid_task_result(cursor, row):
     """Use this task's own snapshot; Amap may supply tariff without pile status.
 
@@ -1154,6 +1253,10 @@ def _has_valid_task_result(cursor, row):
     including Baidu-origin supplements assigned to Amap. It does not mean that
     live pile fields or a complete full-day tariff schedule were collected.
     """
+    if _is_nonformal(cursor, row):
+        cursor.execute("SELECT price_json,pile_json FROM site_exploration_charging_station_dynamic_history "
+                       "WHERE task_id=%s AND source_key=%s", (row["local_task_id"], row["source_key"]))
+        return any(nonformal.valid_snapshot(snapshot) for snapshot in cursor.fetchall())
     cursor.execute(
         "SELECT current_price,pile_total,pile_idle,pile_busy,pile_unknown,price_json "
         "FROM site_exploration_charging_station_dynamic_history "
@@ -1321,7 +1424,7 @@ def fail(db_config, task_id, device_id, lease_token, error_code, error_message, 
             _assert_lease(row, device_id, lease_token)
             now = _now()
             supported = _supports_supplement(cursor, row)
-            missing = _missing_station_data(error_code, error_message)
+            missing = _missing_station_data(error_code, error_message) or _is_nonformal(cursor, row)
             valid = _has_valid_task_result(cursor, row) if supported else False
             can_retry = (bool(retryable) or (supported and missing)) and int(row.get("attempt") or 0) < int(row.get("max_attempts") or MAX_ATTEMPTS)
             if supported and valid:

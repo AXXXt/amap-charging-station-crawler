@@ -6,7 +6,12 @@ object ResultMerger {
     private val neverOverwrite = setOf("stationName", "address")
 
     fun merge(first: StationDetail, second: StationDetail): StationDetail {
+        val proof = if (first.pileDetailsRequired) first else second
         return StationDetail(
+            pileDetailsRequired = proof.pileDetailsRequired,
+            pileDetailsEntered = proof.pileDetailsEntered,
+            pileDetailsComplete = proof.pileDetailsComplete,
+            pileDetailsExpectedTotal = proof.pileDetailsExpectedTotal,
             stationName = first.stationName,
             address = first.address,
             tags = mergeList(first.tags, second.tags),

@@ -58,10 +58,12 @@ class SyncManager(
     private suspend fun runOnceAllowed(): SyncOutcome {
         return withContext(Dispatchers.IO) {
             val deviceCode = AppPreferences.deviceCode(context)
+            val nonformalMode = AppPreferences.isNonformalMode(context)
             val activationCode = AppPreferences.activationCode(context)
-            val priorityStationMode = AppPreferences.isMonitorMode(context) &&
+            val priorityStationMode = !nonformalMode && AppPreferences.isMonitorMode(context) &&
                 AppPreferences.isPriorityStationMode(context)
             val collectionMode = when {
+                nonformalMode -> "MONITOR_AMAP_NONFORMAL"
                 priorityStationMode -> "MONITOR_AMAP_MIN240_647"
                 AppPreferences.isMonitorMode(context) -> "MONITOR"
                 else -> "NORMAL"
@@ -93,6 +95,10 @@ class SyncManager(
                     (registerResponse.priorityStationScopes?.get("AMAP_MIN240_647") ?: 0) <= 0
                 ) {
                     throw IllegalStateException("服务器尚未提供高德重点站点循环范围，请先更新服务器")
+                }
+                if (nonformalMode && registerResponse.features?.get("nonformalPileDetails") != 1) {
+                    AppPreferences.setScanning(context, false)
+                    error("服务端尚未部署名单外电桩详情采集，请先部署")
                 }
                 activeApi.heartbeat(
                     HeartbeatRequest(
@@ -153,7 +159,16 @@ class SyncManager(
                         leaseToken = "",
                         remoteTasksOnly = true,
                     )
-                    return@withContext SyncOutcome.NoTask
+                    val finished = claim.reason in setOf("NONFORMAL_BAIDU_COMPLETED", "NONFORMAL_COMPLETED")
+                    val message = when (claim.reason) {
+                        "NONFORMAL_BAIDU_COMPLETED" -> "百度名单外任务已完成；待高德端完成转入补采"
+                        "NONFORMAL_COMPLETED" -> "本批名单外站点及高德补采已结束"
+                        "NONFORMAL_WAITING_FOR_BAIDU" -> "等待百度转入名单外补采任务"
+                        "NONFORMAL_NOT_STARTED" -> "请先在百度端建立名单外采集批次"
+                        "NONFORMAL_APP_UPDATE_REQUIRED" -> "请更新App和服务端后使用名单外入口"
+                        else -> "当前暂无待领取任务，正在等待新任务"
+                    }
+                    return@withContext SyncOutcome.NoTask(message, finished)
                 }
 
                 if (claim.reason == "CLAIMED_FAILED_RETRY") {
@@ -198,7 +213,8 @@ class SyncManager(
                             latitude = task.stationLatitude,
                             longitude = task.stationLongitude,
                             remoteTaskId = task.id,
-                            dailyTariff = task.dailyTariff,
+                            dailyTariff = if (nonformalMode) null else task.dailyTariff,
+                            requirePileDetails = task.requirePileDetails,
                         ) ?: throw IllegalStateException("未采集到目标站点: $requestedName")
                         listOf(detail)
                     } else {
@@ -614,5 +630,8 @@ sealed class SyncOutcome {
     ) : SyncOutcome()
     data class Failed(val message: String, val title: String = "同步失败") : SyncOutcome()
     object FleetStopped : SyncOutcome()
-    object NoTask : SyncOutcome()
+    data class NoTask(
+        val message: String = "当前暂无待领取任务，正在等待新任务",
+        val finished: Boolean = false,
+    ) : SyncOutcome()
 }

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import uuid
+import nonformal_collection as nonformal
 from datetime import datetime, timezone
 
 TABLE = "station_monitor_supplement_task"
@@ -14,6 +15,7 @@ PREFIX = "XPL-"
 SCOPES = {
     "BAIDU_MIN240_499": "AMAP_MIN240_647",
     "AMAP_MIN240_647": "BAIDU_MIN240_499",
+    nonformal.BAIDU_SCOPE: nonformal.AMAP_SCOPE,
 }
 PENDING, LEASED, RUNNING, COMPLETED, FAILED = range(5)
 STATUS_NAMES = ("PENDING", "LEASED", "RUNNING", "COMPLETED", "FAILED")
@@ -53,7 +55,7 @@ CREATE TABLE IF NOT EXISTS station_monitor_supplement_task (
 IDENTITY_COLUMNS = (
     "t.batch_id,t.round_id,t.round_no,t.source_key,t.amap_poi_id,t.station_name,"
     "t.station_address,t.city,t.district,t.latitude,t.longitude,t.sequence_no,"
-    "t.priority,t.collection_mode,t.type"
+    "t.priority,t.collection_mode,t.type,b.scope_key"
 )
 
 
@@ -100,7 +102,7 @@ def get_row(cursor, task_id, lock=False, skip_locked=False):
     row = cursor.fetchone()
     if row is None:
         return None
-    cursor.execute(f"SELECT {IDENTITY_COLUMNS} FROM station_monitor_task t WHERE t.local_task_id=%s", (row["origin_task_id"],))
+    cursor.execute(f"SELECT {IDENTITY_COLUMNS} FROM station_monitor_task t JOIN station_monitor_batch b ON b.id=t.batch_id WHERE t.local_task_id=%s", (row["origin_task_id"],))
     identity = cursor.fetchone()
     return decode({**row, **identity}) if identity else None
 
@@ -156,7 +158,7 @@ def has_active_for_batch(cursor, batch_id, now):
 
 
 def claim(cursor, device, scope_key, now, token):
-    if scope_key not in SCOPES:
+    if scope_key not in SCOPES.values():
         return None
     stamp = unix_time(now)
     expire(cursor, now, scope_key=scope_key)

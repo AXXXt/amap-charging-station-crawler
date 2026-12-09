@@ -139,6 +139,20 @@
             android:text="开始设备调度" />
 
         <Button
+            android:id="@+id/start_nonformal_collect_button"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="补采名单外站点（仅接百度转入）" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="独立补采队列；进入电桩详情列表，读取本次完整电桩编号与状态。"
+            android:textSize="12sp"
+            android:padding="4dp" />
+
+        <Button
             android:id="@+id/stop_collect_button"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

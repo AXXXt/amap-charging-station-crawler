@@ -85,6 +85,14 @@ object AppPreferences {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getBoolean(KEY_HENAN_IMPORT_READY, false)
 
+    fun isNonformalMode(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("nonformal_collection_mode", false)
+
+    fun setNonformalMode(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean("nonformal_collection_mode", enabled).apply()
+    }
+
     fun isMonitorMode(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getBoolean(KEY_MONITOR_MODE, false)

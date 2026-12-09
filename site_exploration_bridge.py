@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import unquote, urlparse
 
 import pymysql
+import nonformal_collection
 
 
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -637,7 +638,8 @@ class SiteExplorationBridge:
         }
         # Preserve tariff provenance and missing live-field markers on this snapshot.
         for field in ("priceScheduleCapturedAt", "priceScheduleMode", "priceSchedulePlatform",
-                      "stationCardComplete", "missingStationCardFields"):
+                      "stationCardComplete", "missingStationCardFields",
+                      "pileDetailsRequired", "pileDetailsEntered", "pileDetailsComplete", "pileDetailsExpectedTotal"):
             if payload.get(field) is not None:
                 price_json[field] = payload[field]
         pile_json = payload.get("chargingPiles") or []
@@ -716,11 +718,11 @@ class SiteExplorationBridge:
             )
 
     def _merge_latest_result_payload(self, conn, source_key: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Replace live station-card counts while retaining static piles and prices.
+        """Merge fresh station observations and retain absent historical fields.
 
-        Apply the same policy to full details, visible details and list snapshots
-        from either collector. Lock the existing latest-result row until commit
-        so concurrent uploads cannot replace previously stored pile details.
+        Formal modes retain static equipment. The nonformal mode replaces it only
+        after a complete fresh enumeration. Lock the latest row until commit so
+        concurrent uploads apply the policy against the most recent stored list.
         Dynamic history still receives the unmodified observation payload.
         """
         table = quote_identifier(self.result_table, "result table")
@@ -772,9 +774,16 @@ class SiteExplorationBridge:
 
         has_new_summary = _has_pile_card_summary(payload)
         old_piles = previous.get("chargingPiles")
-        if isinstance(old_piles, list) and old_piles:
-            # Existing pile records are intentionally immutable, including their
-            # power/status fields. Later rounds only fill stations without them.
+        detail_mode = payload.get("pileDetailsRequired") is True
+        fresh_piles = payload.get("chargingPiles")
+        complete_details = detail_mode and nonformal_collection.complete_piles(payload, fresh_piles)
+        if complete_details:
+            canonical = lambda rows: sorted(json.dumps(item, sort_keys=True, ensure_ascii=False) for item in rows)
+            merged["chargingPiles"] = old_piles if isinstance(old_piles, list) and canonical(old_piles) == canonical(fresh_piles) else fresh_piles
+            merged["chargingPileTotal"] = len(fresh_piles)
+        elif isinstance(old_piles, list) and old_piles:
+            # Formal observations retain static equipment; incomplete nonformal
+            # observations also preserve the last complete list.
             merged["chargingPiles"] = old_piles
             if not has_new_summary and has_text(previous.get("chargingPileTotal")):
                 merged["chargingPileTotal"] = previous["chargingPileTotal"]
@@ -808,6 +817,15 @@ class SiteExplorationBridge:
             for field in ("chargingPileTotal", "chargingPileCount"):
                 if not has_text(merged.get(field)) and has_text(previous.get(field)):
                     merged[field] = previous[field]
+        if detail_mode:
+            # Incomplete enumeration cannot shrink/replace the last full list.
+            if complete_details:
+                merged["chargingPileCount"] = len(fresh_piles)
+                merged["chargingPileTotal"] = len(fresh_piles)
+            else:
+                merged["chargingPiles"] = old_piles if isinstance(old_piles, list) else []
+                for field in ("chargingPileCount", "chargingPileTotal"):
+                    merged[field] = previous.get(field, len(merged["chargingPiles"]))
         return merged
 
     def upsert_result(

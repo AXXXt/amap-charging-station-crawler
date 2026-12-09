@@ -78,7 +78,8 @@ SCHEMA = """
 CREATE TABLE station_monitor_batch (
  id INTEGER PRIMARY KEY, status TEXT, scope_key TEXT, current_round INTEGER,
  target_rounds INTEGER DEFAULT 0, target_interval_minutes INTEGER DEFAULT 0,
- collection_mode TEXT DEFAULT 'DETAIL', started_at TEXT, finished_at TEXT, updated_at TEXT
+ collection_mode TEXT DEFAULT 'DETAIL', started_at TEXT, finished_at TEXT, updated_at TEXT,
+ station_count INTEGER DEFAULT 1, batch_code TEXT, name TEXT, created_at TEXT
 );
 CREATE TABLE station_monitor_round (
  id INTEGER PRIMARY KEY, batch_id INTEGER, round_no INTEGER, status TEXT,
@@ -99,7 +100,7 @@ CREATE TABLE station_monitor_task (
 CREATE TABLE station_monitor_batch_station (
  id INTEGER PRIMARY KEY, batch_id INTEGER, source_key TEXT, amap_poi_id TEXT,
  station_name TEXT, station_address TEXT, city TEXT, district TEXT, latitude REAL,
- longitude REAL, sequence_no INTEGER
+ longitude REAL, sequence_no INTEGER, created_at TEXT
 );
 CREATE TABLE station_monitor_supplement_task (
  id INTEGER PRIMARY KEY, local_task_id TEXT UNIQUE, origin_task_id TEXT UNIQUE,
@@ -115,7 +116,7 @@ CREATE TABLE station_monitor_dispatch_turn (
 );
 CREATE TABLE site_exploration_charging_station_dynamic_history (
  id INTEGER PRIMARY KEY, task_id TEXT, source_key TEXT, current_price TEXT,
- pile_total INTEGER, pile_idle INTEGER, pile_busy INTEGER, pile_unknown INTEGER, price_json TEXT
+ pile_total INTEGER, pile_idle INTEGER, pile_busy INTEGER, pile_unknown INTEGER, price_json TEXT, pile_json TEXT
 );
 """
 
@@ -612,7 +613,7 @@ class CrossPlatformTests(unittest.TestCase):
 class CrossPlatformApiTests(unittest.TestCase):
     def test_claim_uses_target_platform_tariff_cache(self):
         import api_server
-        for target in extra.SCOPES:
+        for target in ("BAIDU_MIN240_499", "AMAP_MIN240_647"):
             payload = {'id': 'XPL-test', 'crossPlatform': {'targetScopeKey': target}}
             mode = 'MONITOR_' + target
             with patch.object(api_server.monitor_scheduler, 'claim', return_value=(payload, 'CROSS_PLATFORM_CLAIMED')), \

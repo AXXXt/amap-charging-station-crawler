@@ -21,6 +21,7 @@ import com.tigercode.evcollector.core.model.NodeSnapshot
 import com.tigercode.evcollector.core.model.PageKind
 import com.tigercode.evcollector.core.model.PricePeriod
 import com.tigercode.evcollector.core.model.StationCandidate
+import com.tigercode.evcollector.core.model.ChargingPileDetail
 import com.tigercode.evcollector.core.model.StationDetail
 import com.tigercode.evcollector.core.parser.DetailPageClassifier
 import com.tigercode.evcollector.core.parser.DetailPageType
@@ -104,6 +105,10 @@ private sealed interface PriceEntryResult {
     object UniformPrice : PriceEntryResult
     data class NotFound(val entryClicked: Boolean = false) : PriceEntryResult
 }
+
+private data class ChargingPileCollectionResult(
+    val detail: StationDetail, val completed: Boolean, val dialogClosed: Boolean,
+)
 
 class CollectionEngine(
     private val context: Context,
@@ -443,6 +448,7 @@ class CollectionEngine(
         longitude: Double?,
         remoteTaskId: String = "",
         dailyTariff: DailyTariffCache? = null,
+        requirePileDetails: Boolean = false,
     ): StationDetail? = runMutex.withLock {
         withContext(Dispatchers.Main.immediate) {
             stopRequested = false
@@ -518,7 +524,8 @@ class CollectionEngine(
                         district = "",
                         query = requestedName,
                         remoteTaskId = remoteTaskId,
-                        dailyTariff = dailyTariff,
+                        dailyTariff = if (requirePileDetails) null else dailyTariff,
+                        requirePileDetails = requirePileDetails,
                         detailStationName = match.detailStationName(requestedName),
                     )
                     break
@@ -578,7 +585,8 @@ class CollectionEngine(
                     latitude = latitude,
                     longitude = longitude,
                     remoteTaskId = remoteTaskId,
-                    dailyTariff = dailyTariff,
+                    dailyTariff = if (requirePileDetails) null else dailyTariff,
+                    requirePileDetails = requirePileDetails,
                 )
                 if (fallbackDetail != null) {
                     collectedCount = 1
@@ -742,6 +750,7 @@ class CollectionEngine(
         longitude: Double?,
         remoteTaskId: String,
         dailyTariff: DailyTariffCache? = null,
+        requirePileDetails: Boolean = false,
     ): StationDetail? {
         if (stopRequested) return null
         emit(CollectionState.SCANNING_RESULTS, "NO_MATCH，尝试联想搜索: $requestedName", 0, requestedName)
@@ -808,10 +817,12 @@ class CollectionEngine(
         if (stopRequested) return null
         logMissingStationCardBeforeTariff(detail, requestedName)
 
-        // Availability comes from the station page; static per-gun details are retained server-side.
+        if (requirePileDetails) detail = collectNonformalPileDetails(service, detail, detailName)
+
+        // The normal mode keeps reading station-page status.
         emit(CollectionState.READING_DETAIL, "联想详情：读取页面电桩状态", 0, requestedName)
 
-        val reused = DailyTariffPolicy.reuse(detail, dailyTariff, "AMAP")
+        val reused = DailyTariffPolicy.reuse(detail, if (requirePileDetails) null else dailyTariff, "AMAP")
         if (reused != null) {
             detail = reused
             emit(CollectionState.READING_PRICE, "当前价核对一致，沿用今日分时方案，仅更新桩状态", 0, requestedName)
@@ -1238,6 +1249,7 @@ class CollectionEngine(
         remoteTaskId: String = "",
         dailyTariff: DailyTariffCache? = null,
         detailStationName: String = card.name,
+        requirePileDetails: Boolean = false,
     ): StationDetail? {
         if (verificationStation != card.name) beginVerificationStation(card.name)
         var detailSnapshot = openMatchedStationDetail(service, detailStationName, card.address, query) ?: run {
@@ -1277,7 +1289,8 @@ class CollectionEngine(
             if (observed != null) merged = StationCardCapturePolicy.merge(merged, observed)
         }
         logMissingStationCardBeforeTariff(merged, card.name)
-        val reused = DailyTariffPolicy.reuse(merged, dailyTariff, "AMAP")
+        if (requirePileDetails) merged = collectNonformalPileDetails(service, merged, detailStationName)
+        val reused = DailyTariffPolicy.reuse(merged, if (requirePileDetails) null else dailyTariff, "AMAP")
         if (reused != null) {
             merged = reused
             emit(CollectionState.READING_DETAIL, "当前价核对一致，沿用今日分时方案，仅更新桩状态", collectedCount, card.name)
@@ -1558,7 +1571,7 @@ class CollectionEngine(
 
     private fun requireUsableStationResult(detail: StationDetail, stationName: String) {
         val missing = StationCardCapturePolicy.missingFields(detail)
-        if (StationCardCapturePolicy.canSave(detail)) {
+        if (StationCardCapturePolicy.canSave(detail) || detail.pileDetailsComplete) {
             if (missing.isNotEmpty()) {
                 AppPreferences.appendLog(context,
                     "已采到有效分时电价，保留结果；详情首页缺少${missing.joinToString("、")}: $stationName")
@@ -1671,6 +1684,10 @@ class CollectionEngine(
             "priceTrendTitle" to detail.priceTrendTitle,
             "fastPrices" to detail.fastPrices,
             "slowPrices" to detail.slowPrices,
+            "pileDetailsRequired" to detail.pileDetailsRequired,
+            "pileDetailsEntered" to detail.pileDetailsEntered,
+            "pileDetailsComplete" to detail.pileDetailsComplete,
+            "pileDetailsExpectedTotal" to detail.pileDetailsExpectedTotal,
             "chargingPileCount" to detail.chargingPiles.size,
             "chargingPileTotal" to detail.chargingPileTotal,
             "chargingPiles" to detail.chargingPiles,
@@ -1706,6 +1723,215 @@ class CollectionEngine(
         // not be treated as a locally claimed task.
         repository.saveResult(task, resultJson, markLocalTaskSucceeded = false)
     }
+
+    private suspend fun collectNonformalPileDetails(
+        service: ChargingAccessibilityService, detail: StationDetail, stationName: String,
+    ): StationDetail {
+        val result = collectChargingPileDetailsIfVisible(service, stationName, waitForEntryLoad = true)
+            ?: return detail.copy(pileDetailsRequired = true)
+        check(result.dialogClosed) { "电桩详情未能关闭，本次任务结束" }
+        return detail.copy(
+            pileDetailsRequired = true, pileDetailsEntered = result.detail.pileDetailsEntered,
+            pileDetailsComplete = result.completed, pileDetailsExpectedTotal = result.detail.pileDetailsExpectedTotal,
+            chargingPileTotal = result.detail.chargingPileTotal, chargingPiles = result.detail.chargingPiles,
+        )
+    }
+
+    private suspend fun collectChargingPileDetailsIfVisible(
+        service: ChargingAccessibilityService,
+        stationName: String,
+        waitForEntryLoad: Boolean = false,
+    ): ChargingPileCollectionResult? {
+        if (stopRequested) return null
+        // AMap may render the detail shell first and add "查看历史空闲" after a
+        // short network delay. Give the first attempt one bounded warm-up; the
+        // retry remains fast so a truly absent entry does not wait twice.
+        if (waitForEntryLoad && !stopRequested) {
+            emit(
+                CollectionState.READING_DETAIL,
+                "等待查看历史空闲入口渲染",
+                collectedCount,
+                stationName,
+            )
+            humanDelay(1500L, 2500L)
+        }
+        val current = service.freshSnapshot() ?: return null
+        var dialogSnapshot = current.takeIf(ChargingPileDialogParser::isDialog)
+
+        if (dialogSnapshot == null) {
+            var entryBounds = service.findChargingPileHistoryEntryBounds()
+            if (entryBounds == null && waitForEntryLoad && !stopRequested) {
+                val waitDeadline = System.currentTimeMillis() + 3_500L
+                while (entryBounds == null && !stopRequested &&
+                    System.currentTimeMillis() < waitDeadline
+                ) {
+                    delay(350L)
+                    entryBounds = service.findChargingPileHistoryEntryBounds()
+                }
+            }
+            if (entryBounds == null) return null
+            emit(
+                CollectionState.READING_DETAIL,
+                "打开查看历史空闲，采集电桩详情",
+                collectedCount,
+                stationName,
+            )
+            humanDelay(700L, 1200L)
+            if (!service.clickChargingPileHistoryEntry()) {
+                AppPreferences.appendLog(context, "查看历史空闲入口点击失败: $entryBounds")
+                return null
+            }
+            dialogSnapshot = waitForPage(10_000, 400) { root ->
+                ChargingPileDialogParser.isDialog(root)
+            }
+            if (dialogSnapshot == null) {
+                // The dialog can finish opening just after the last regular
+                // poll. Always use a fresh snapshot for this final check.
+                dialogSnapshot = service.freshSnapshot()
+                    ?.takeIf(ChargingPileDialogParser::isDialog)
+            }
+            if (dialogSnapshot == null) {
+                throw IllegalStateException("点击查看历史空闲后未确认电桩详情，本次任务结束")
+            }
+        }
+
+        // Seeing the dialog title is not enough: AMap may expose the shell of
+        // the dialog before the pile list has rendered. Wait for usable data
+        // and for one repeated, stable snapshot before parsing/scrolling.
+        var readySnapshot = dialogSnapshot
+        var previousReadySignature = ""
+        var stableReadyPolls = 0
+        val readyDeadline = System.currentTimeMillis() + 12_000L
+        while (!stopRequested && System.currentTimeMillis() < readyDeadline) {
+            val fresh = service.freshSnapshot()
+            if (fresh == null || !ChargingPileDialogParser.isDialog(fresh)) break
+            readySnapshot = fresh
+            val parsed = ChargingPileDialogParser.parse(fresh)
+            val signature = buildPileSignature(parsed)
+            val hasUsableContent = parsed.expectedTotal > 0 || parsed.piles.isNotEmpty()
+            stableReadyPolls = if (hasUsableContent && signature == previousReadySignature) {
+                stableReadyPolls + 1
+            } else {
+                0
+            }
+            previousReadySignature = signature
+            if (hasUsableContent && stableReadyPolls >= 1) break
+            delay(450L)
+        }
+        dialogSnapshot = readySnapshot
+        val initialParsed = ChargingPileDialogParser.parse(dialogSnapshot)
+        val contentReady = initialParsed.expectedTotal > 0 || initialParsed.piles.isNotEmpty()
+        if (!contentReady) {
+            AppPreferences.appendLog(context, "电桩详情弹窗已出现但内容仍未加载完成: $stationName")
+        }
+
+        var expectedTotal = 0
+        var piles = emptyList<ChargingPileDetail>()
+        var previousSignature = ""
+        var noProgressScrolls = 0
+        var reachedBottom = false
+        var activeDialogSnapshot = checkNotNull(dialogSnapshot)
+        var dialogClosed = false
+
+        try {
+            for (scrollIndex in 0..30) {
+                if (stopRequested) break
+                val parsed = ChargingPileDialogParser.parse(activeDialogSnapshot)
+                expectedTotal = maxOf(expectedTotal, parsed.expectedTotal)
+                val beforeCount = piles.size
+                piles = ChargingPileDialogParser.merge(piles, parsed.piles)
+                val signature = buildPileSignature(parsed)
+                noProgressScrolls = if (
+                    piles.size == beforeCount &&
+                    signature.isNotBlank() &&
+                    signature == previousSignature
+                ) {
+                    noProgressScrolls + 1
+                } else {
+                    0
+                }
+                previousSignature = signature
+
+                emit(
+                    CollectionState.READING_DETAIL,
+                    "读取电桩详情 ${piles.size}/${expectedTotal.takeIf { it > 0 } ?: "?"}",
+                    collectedCount,
+                    stationName,
+                )
+                // A known total needs one stable no-op scroll at the bottom;
+                // an unknown total needs three unchanged snapshots. Merely
+                // seeing the dialog or reaching a failed scroll is not enough.
+                val reachedExpectedTotal = expectedTotal > 0 && piles.size >= expectedTotal
+                val confirmedAtBottom = reachedExpectedTotal && noProgressScrolls >= 1
+                val stableWithoutKnownTotal = expectedTotal <= 0 &&
+                    piles.isNotEmpty() && noProgressScrolls >= 3
+                if (confirmedAtBottom || stableWithoutKnownTotal) {
+                    reachedBottom = true
+                    break
+                }
+                if (scrollIndex >= 30) {
+                    reachedBottom = piles.isNotEmpty() && expectedTotal > 0 &&
+                        piles.size >= expectedTotal
+                    break
+                }
+
+                val stillOpen = service.freshSnapshot()
+                    ?.let(ChargingPileDialogParser::isDialog)
+                    ?: false
+                if (!stillOpen || !service.scrollChargingPileDialog()) break
+                humanDelay(1100L, 1700L)
+                activeDialogSnapshot = service.freshSnapshot()
+                    ?.takeIf(ChargingPileDialogParser::isDialog)
+                    ?: break
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Throwable) {
+            AppPreferences.appendLog(
+                context,
+                "电桩详情采集异常，继续原流程: ${error.message ?: error.javaClass.simpleName}",
+            )
+        } finally {
+            // Price lookup is not allowed to start until this function has
+            // confirmed that the visual dialog is actually gone.
+            dialogClosed = closeChargingPileDialogAndReturn(service, stationName)
+        }
+
+        val complete = contentReady && reachedBottom && dialogClosed &&
+            com.tigercode.evcollector.core.engine.PileDetailsPolicy.isComplete(expectedTotal, piles)
+        if (complete) {
+            AppPreferences.appendLog(
+                context,
+                "电桩详情采集完成: ${piles.size}/${expectedTotal.takeIf { it > 0 } ?: "?"}",
+            )
+        } else {
+            AppPreferences.appendLog(
+                context,
+                "电桩详情采集未完成: ${piles.size}/${expectedTotal.takeIf { it > 0 } ?: "?"}, " +
+                    "bottom=$reachedBottom closed=$dialogClosed",
+            )
+        }
+        return ChargingPileCollectionResult(
+            detail = StationDetail(
+                stationName = stationName,
+                pileDetailsRequired = true,
+                pileDetailsEntered = true,
+                pileDetailsComplete = complete,
+                pileDetailsExpectedTotal = expectedTotal,
+                chargingPileTotal = expectedTotal,
+                chargingPiles = piles,
+            ),
+            completed = complete,
+            dialogClosed = dialogClosed,
+        )
+    }
+
+    private fun buildPileSignature(snapshot: com.tigercode.evcollector.core.model.ChargingPileDialogSnapshot): String =
+        "${snapshot.expectedTotal}:" +
+            snapshot.piles.joinToString("|") {
+                "${it.deviceId}:${it.filledFieldCount}:${it.chargingType}:${it.ratedPower}:" +
+                    "${it.ratedCurrent}:${it.ratedVoltage}:${it.status}"
+            }
 
     private suspend fun closeChargingPileDialogAndReturn(
         service: ChargingAccessibilityService,

@@ -17,12 +17,20 @@ data class DeviceRegisterRequest(
     @SerializedName("capabilities") val capabilities: Map<String, Any>,
 )
 
+data class NonformalBatchDto(
+    val status: String = "NOT_STARTED",
+    val stationCount: Int = 0,
+    val primaryRemaining: Int = 0,
+    val crossRemaining: Int = 0,
+)
+
 data class DeviceRegisterResponse(
     @SerializedName("deviceCode") val deviceCode: String,
     @SerializedName("status") val status: String,
     @SerializedName("deviceToken") val deviceToken: String = "",
     @SerializedName("heartbeatIntervalSeconds") val heartbeatIntervalSeconds: Int = 15,
     @SerializedName("taskPollIntervalSeconds") val taskPollIntervalSeconds: Int = 5,
+    @SerializedName("features") val features: Map<String, Int>? = null,
     @SerializedName("priorityStationScopes") val priorityStationScopes: Map<String, Int>? = null,
 )
 
@@ -63,6 +71,7 @@ data class RemoteTaskDto(
     @SerializedName("stationLongitude") val stationLongitude: Double? = null,
     @SerializedName("stationSequence") val stationSequence: Int = 0,
     @SerializedName("dailyTariff") val dailyTariff: com.tigercode.evcollector.core.engine.DailyTariffCache? = null,
+    @SerializedName("requirePileDetails") val requirePileDetails: Boolean = false,
     @SerializedName("sourcePayload") val sourcePayload: Map<String, Any> = emptyMap(),
 )
 
@@ -177,6 +186,12 @@ data class FleetStopResponse(
 )
 
 interface ServerApi {
+    @POST("api/v1/nonformal-collection/start")
+    suspend fun prepareNonformal(): NonformalBatchDto
+
+    @GET("api/v1/nonformal-collection/status")
+    suspend fun nonformalStatus(): NonformalBatchDto
+
     @POST("api/v1/devices/me/command-result")
     suspend fun acknowledgeDeviceCommand(@Body body: DeviceCommandAckRequest): Map<String, Any>
 

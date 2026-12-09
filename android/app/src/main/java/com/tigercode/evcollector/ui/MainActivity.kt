@@ -97,6 +97,7 @@ class MainActivity : AppCompatActivity() {
             this, binding.shizukuStatusText, binding.shizukuAuthorizeButton,
             binding.shizukuStopMapButton,
         ) { AppPreferences.isScanning(this) || engine.isRunning() || fleetStartInProgress || collectionJob?.isActive == true }
+        binding.startNonformalCollectButton.setOnClickListener { startWithFleetPermission { startNonformalCollect() } }
         binding.startCollectButton.setOnClickListener { startWithFleetPermission { startCollector() } }
         binding.stopCollectButton.setOnClickListener { stopCollector() }
         binding.syncNowButton.setOnClickListener { startWithFleetPermission { syncNow() } }
@@ -159,7 +160,7 @@ class MainActivity : AppCompatActivity() {
 
     private var fleetStartInProgress = false
 
-    private fun startWithFleetPermission(action: () -> Unit) {
+    private fun startWithFleetPermission(action: suspend () -> Unit) {
         if (ShizukuMapController.isBusy) {
             Toast.makeText(this, "正在关闭地图，请稍候再操作", Toast.LENGTH_SHORT).show()
             return
@@ -190,6 +191,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startCollector() {
+        AppPreferences.setNonformalMode(this, false)
         if (!saveConfig()) return
         requestNotificationPermissionIfNeeded()
         AppPreferences.setMonitorMode(this, false)
@@ -286,8 +288,9 @@ class MainActivity : AppCompatActivity() {
                     currentMessage = "收到全部停止指令，需手动开始"
                 }
                 is SyncOutcome.NoTask -> {
-                    AppPreferences.setRemoteStatus(this@MainActivity, "暂无待领取任务")
-                    AppPreferences.appendLog(this@MainActivity, "同步完成，暂无任务")
+                    if (outcome.finished) AppPreferences.setScanning(this@MainActivity, false)
+                    AppPreferences.setRemoteStatus(this@MainActivity, outcome.message)
+                    AppPreferences.appendLog(this@MainActivity, outcome.message)
                 }
             }
             refreshUi()
@@ -352,7 +355,32 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private suspend fun startNonformalCollect() {
+        if (!ChargingAccessibilityService.isConnected()) {
+            Toast.makeText(this, "请先开启无障碍服务", Toast.LENGTH_SHORT).show()
+            openAccessibilitySettings()
+            return
+        }
+        AppPreferences.setNonformalMode(this, true)
+        try {
+            val batch = com.tigercode.evcollector.network.NonformalCollectionClient.prepare(this, false)
+            requestNotificationPermissionIfNeeded()
+            AppPreferences.setPriorityStationMode(this, false)
+            AppPreferences.setMonitorMode(this, true)
+            val message = "名单外补采已启动：仅领取百度转入任务（本批${batch.stationCount}站）"
+            AppPreferences.setRemoteStatus(this, message)
+            AppPreferences.appendLog(this, message)
+            AppPreferences.setScanning(this, true)
+            CollectorKeepAliveService.start(this)
+            refreshUi()
+        } catch (error: Exception) {
+            AppPreferences.setNonformalMode(this, false)
+            throw error
+        }
+    }
+
     private fun startHenanCollect() {
+        AppPreferences.setNonformalMode(this, false)
         if (!ChargingAccessibilityService.isConnected()) {
             Toast.makeText(this, "请先开启无障碍服务", Toast.LENGTH_SHORT).show()
             openAccessibilitySettings()
@@ -369,6 +397,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startMonitorCollect() {
+        AppPreferences.setNonformalMode(this, false)
         if (!saveConfig()) return
         if (!ChargingAccessibilityService.isConnected()) {
             Toast.makeText(this, "请先开启无障碍服务", Toast.LENGTH_SHORT).show()
@@ -386,6 +415,7 @@ class MainActivity : AppCompatActivity() {
         refreshUi()
     }
     private fun startPriorityDetailCollect() {
+        AppPreferences.setNonformalMode(this, false)
         if (!saveConfig()) return
         if (!ChargingAccessibilityService.isConnected()) {
             Toast.makeText(this, "请先开启无障碍服务", Toast.LENGTH_SHORT).show()
@@ -566,6 +596,7 @@ class MainActivity : AppCompatActivity() {
         val accessibilityConnected = ChargingAccessibilityService.isConnected()
         val accessibilityEnabled = ChargingAccessibilityService.isEnabled(this)
         val scanning = AppPreferences.isScanning(this)
+        binding.startNonformalCollectButton.isEnabled = !scanning
         binding.startHenanCollectButton.isEnabled = !scanning
         binding.startMonitorCollectButton.isEnabled = !scanning
         binding.startMonitorDetailButton.isEnabled = !scanning
@@ -581,7 +612,11 @@ class MainActivity : AppCompatActivity() {
             append("\n设备调度: ")
             append(if (scanning) "运行中" else "已停止")
             append("\n采集模式: ")
-            append(if (AppPreferences.isMonitorMode(this@MainActivity)) "重点站点小时监控" else "普通任务调度")
+            append(when {
+                AppPreferences.isNonformalMode(this@MainActivity) -> "名单外补采（仅接百度转入）"
+                AppPreferences.isMonitorMode(this@MainActivity) -> "重点站点小时监控"
+                else -> "普通任务调度"
+            })
             append("\n远程状态: ")
             append(AppPreferences.remoteStatus(this@MainActivity).ifBlank { "未同步" })
             if (AppPreferences.remoteError(this@MainActivity).isNotBlank()) {

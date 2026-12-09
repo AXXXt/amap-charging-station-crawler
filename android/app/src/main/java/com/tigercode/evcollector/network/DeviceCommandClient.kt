@@ -50,6 +50,7 @@ object DeviceCommandClient {
             stop = { stopLocal(app) },
             start = {
                 check(ChargingAccessibilityService.isConnected()) { "无障碍未连接，请在手机上开启采集助手" }
+                AppPreferences.setNonformalMode(app, false)
                 AppPreferences.setMonitorMode(app, true)
                 AppPreferences.setPriorityStationMode(app, true)
                 AppPreferences.setScanning(app, true)

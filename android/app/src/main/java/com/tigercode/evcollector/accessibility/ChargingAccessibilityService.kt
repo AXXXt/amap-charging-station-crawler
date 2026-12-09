@@ -19,6 +19,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import java.util.regex.Pattern
 import kotlin.random.Random
+import com.tigercode.evcollector.core.engine.AmapAdPopupPolicy
 import com.tigercode.evcollector.core.engine.SearchEntryPolicy
 import com.tigercode.evcollector.core.engine.AmapNavigationPolicy
 import com.tigercode.evcollector.core.model.NodeSnapshot
@@ -49,6 +50,13 @@ class ChargingAccessibilityService : AccessibilityService() {
         refreshSnapshot()
     }
 
+    private var amapAdAutoClosePending = false
+    private var amapAdAutoCloseAttempts = 0
+    private val amapAdAutoCloseRunnable = Runnable {
+        amapAdAutoClosePending = false
+        autoCloseAmapAdIfPresent()
+    }
+
     @Volatile
     var foregroundPackage: String? = null
         private set
@@ -61,6 +69,9 @@ class ChargingAccessibilityService : AccessibilityService() {
         private const val PAGE_LOG_ITEM_LIMIT = 18
         private const val PAGE_LOG_ITEM_MAX_LENGTH = 80
         private const val NON_AMAP_WARN_INTERVAL_MS = 5_000L
+        private const val AMAP_AD_AUTO_CLOSE_DELAY_MS = 700L
+        private const val AMAP_AD_AUTO_CLOSE_RETRY_MS = 1_100L
+        private const val AMAP_AD_AUTO_CLOSE_MAX_ATTEMPTS = 2
 
         @Volatile
         private var instance: ChargingAccessibilityService? = null
@@ -92,12 +103,22 @@ class ChargingAccessibilityService : AccessibilityService() {
         commandJob = com.tigercode.evcollector.network.DeviceCommandClient.watch(this, commandScope)
         Log.i("EvCollector", "采集助手无障碍服务已连接")
         refreshSnapshot()
+        scheduleAmapAdAutoClose(350L)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
-        event.packageName?.let { foregroundPackage = it.toString() }
+        val packageName = event.packageName?.toString()
+        packageName?.let { foregroundPackage = it }
         scheduleSnapshotRefresh()
+        val isWindowEvent = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
+            event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
+        if (isWindowEvent && (packageName == AMAP_PACKAGE ||
+                event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED)
+        ) {
+            scheduleAmapAdAutoClose()
+        }
     }
 
     override fun onInterrupt() {
@@ -107,7 +128,10 @@ class ChargingAccessibilityService : AccessibilityService() {
     override fun onUnbind(intent: Intent?): Boolean {
         commandJob?.cancel()
         mainHandler.removeCallbacks(snapshotRefreshRunnable)
+        mainHandler.removeCallbacks(amapAdAutoCloseRunnable)
         snapshotRefreshPending = false
+        amapAdAutoClosePending = false
+        amapAdAutoCloseAttempts = 0
         instance = null
         latestRoot = null
         Log.w("EvCollector", "采集助手无障碍服务已解绑")
@@ -118,7 +142,10 @@ class ChargingAccessibilityService : AccessibilityService() {
         commandJob?.cancel()
         commandScope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
         mainHandler.removeCallbacks(snapshotRefreshRunnable)
+        mainHandler.removeCallbacks(amapAdAutoCloseRunnable)
         snapshotRefreshPending = false
+        amapAdAutoClosePending = false
+        amapAdAutoCloseAttempts = 0
         instance = null
         latestRoot = null
         Log.w("EvCollector", "采集助手无障碍服务已销毁")
@@ -444,7 +471,6 @@ class ChargingAccessibilityService : AccessibilityService() {
     fun hasAmapAdCloseButton(): Boolean {
         val root = amapRoot() ?: return false
         return try {
-            if (containsNodeText(root, "电桩详情")) return false
             val node = findAmapAdCloseNode(root)
             node?.recycle()
             node != null
@@ -463,7 +489,6 @@ class ChargingAccessibilityService : AccessibilityService() {
     fun closeAmapAdIfPresent(): Boolean {
         val root = amapRoot() ?: return false
         try {
-            if (containsNodeText(root, "电桩详情")) return false
             val node = findAmapAdCloseNode(root) ?: return false
             val bounds = android.graphics.Rect()
             node.getBoundsInScreen(bounds)
@@ -818,63 +843,38 @@ class ChargingAccessibilityService : AccessibilityService() {
         return null
     }
 
-    private fun containsNodeText(node: AccessibilityNodeInfo, expected: String): Boolean {
-        if (node.text?.toString()?.trim() == expected ||
-            node.contentDescription?.toString()?.trim() == expected
-        ) return true
-        for (index in 0 until node.childCount) {
-            val child = node.getChild(index) ?: continue
-            try {
-                if (containsNodeText(child, expected)) return true
-            } finally {
-                child.recycle()
-            }
-        }
-        return false
+    private fun findAmapAdCloseNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val snapshot = NodeSnapshotReader.toSnapshot(root)
+        val target = AmapAdPopupPolicy.findCloseTarget(snapshot) ?: return null
+        return findNodeMatchingCloseTarget(root, target)
     }
 
-    private fun findAmapAdCloseNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-        val screenWidth = resources.displayMetrics.widthPixels
-        val screenHeight = resources.displayMetrics.heightPixels
-
-        fun isSearchChromeClose(bounds: android.graphics.Rect): Boolean =
-            bounds.top <= (screenHeight * 0.18f).toInt() &&
-                bounds.right >= (screenWidth * 0.80f).toInt()
-
-        fun hasPopupAncestor(ancestors: List<android.graphics.Rect>): Boolean =
-            ancestors.any { bounds ->
-                bounds.isEmpty.not() &&
-                    bounds.top >= (screenHeight * 0.20f).toInt() &&
-                    bounds.width() >= (screenWidth * 0.55f).toInt() &&
-                    bounds.height() >= (screenHeight * 0.30f).toInt()
-            }
-
-        fun visit(
-            node: AccessibilityNodeInfo,
-            ancestors: List<android.graphics.Rect>,
-        ): AccessibilityNodeInfo? {
-            val description = node.contentDescription?.toString()?.trim().orEmpty()
-            val text = node.text?.toString()?.trim().orEmpty()
+    private fun findNodeMatchingCloseTarget(
+        root: AccessibilityNodeInfo,
+        target: AmapAdPopupPolicy.CloseTarget,
+    ): AccessibilityNodeInfo? {
+        fun visit(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
             val bounds = android.graphics.Rect()
             node.getBoundsInScreen(bounds)
-            val isCloseLabel = description == "关闭" || text == "关闭"
-            val isAdClose = isCloseLabel && node.isClickable && node.isEnabled &&
-                !bounds.isEmpty && !isSearchChromeClose(bounds) &&
-                (hasPopupAncestor(ancestors) ||
-                    bounds.top >= (screenHeight * 0.35f).toInt())
-            if (isAdClose) return node
-
-            val nextAncestors = ancestors + bounds
+            val matchesViewId = target.viewId.isBlank() ||
+                node.viewIdResourceName.orEmpty() == target.viewId
+            val matchesBounds =
+                bounds.left == target.bounds.left &&
+                    bounds.top == target.bounds.top &&
+                    bounds.right == target.bounds.right &&
+                    bounds.bottom == target.bounds.bottom
+            if (matchesViewId && matchesBounds && node.isClickable && node.isEnabled) {
+                return node
+            }
             for (index in 0 until node.childCount) {
                 val child = node.getChild(index) ?: continue
-                val result = visit(child, nextAncestors)
+                val result = visit(child)
                 if (result != null) return result
                 child.recycle()
             }
             return null
         }
-
-        return visit(root, emptyList())
+        return visit(root)
     }
 
     private fun findNodeByTextOrDescription(
@@ -1320,6 +1320,41 @@ class ChargingAccessibilityService : AccessibilityService() {
             return bestAmapWindow.root
         } finally {
             windows.forEach { it.recycle() }
+        }
+    }
+
+    private fun scheduleAmapAdAutoClose(delayMs: Long = AMAP_AD_AUTO_CLOSE_DELAY_MS) {
+        if (amapAdAutoClosePending) return
+        amapAdAutoClosePending = true
+        mainHandler.postDelayed(amapAdAutoCloseRunnable, delayMs)
+    }
+
+    private fun autoCloseAmapAdIfPresent() {
+        if (!isAmapWindowActive()) {
+            amapAdAutoCloseAttempts = 0
+            return
+        }
+        if (!hasAmapAdCloseButton()) {
+            amapAdAutoCloseAttempts = 0
+            return
+        }
+        if (amapAdAutoCloseAttempts >= AMAP_AD_AUTO_CLOSE_MAX_ATTEMPTS) return
+
+        amapAdAutoCloseAttempts += 1
+        val clicked = closeAmapAdIfPresent()
+        Log.i(
+            "EvCollector",
+            "自动关闭高德导航Live推广弹窗 attempt=$amapAdAutoCloseAttempts clicked=$clicked",
+        )
+        if (clicked) {
+            com.tigercode.evcollector.AppPreferences.appendLog(
+                this,
+                "自动关闭高德导航Live更新弹窗($amapAdAutoCloseAttempts/$AMAP_AD_AUTO_CLOSE_MAX_ATTEMPTS)",
+            )
+            scheduleSnapshotRefresh()
+        }
+        if (amapAdAutoCloseAttempts < AMAP_AD_AUTO_CLOSE_MAX_ATTEMPTS) {
+            scheduleAmapAdAutoClose(AMAP_AD_AUTO_CLOSE_RETRY_MS)
         }
     }
 

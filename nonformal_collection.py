@@ -14,10 +14,11 @@ BAIDU_SCOPE = "BAIDU_NONFORMAL"
 AMAP_SCOPE = "AMAP_NONFORMAL"
 MODES = {"MONITOR_BAIDU_NONFORMAL": BAIDU_SCOPE, "MONITOR_AMAP_NONFORMAL": AMAP_SCOPE}
 CAPABILITY = "nonformalPileDetails"
+UNIFORM = re.compile(r"(?:全时段|全天|各时段|所有时段|任意时段|不分时段)?(?:(?:价格|电价)(?:均|都|完全)?(?:一致|统一|相同)|统一(?:电价|价格|价))")
 
 
 def capable(device):
-    raw = device.get("capabilities") or {}
+    raw = dict(device).get("capabilities") or {}
     try:
         value = json.loads(raw) if isinstance(raw, str) else raw
         return isinstance(value, dict) and value.get(CAPABILITY) == 1
@@ -113,6 +114,20 @@ def has_timed_tariff(price):
     return False
 
 
+def has_explicit_uniform_tariff(price):
+    # Keep the monitor's strict confirmation vocabulary without importing its
+    # diagnostics module, which depends on the bridge and would form a cycle.
+    if price.get("uniformPriceConfirmed") is not True and not UNIFORM.fullmatch(str(price.get("priceTrendTitle") or "").strip()):
+        return False
+    text = str(price.get("currentPrice") if price.get("currentPrice") is not None else "").strip().lstrip("¥￥").strip()
+    text = re.sub(r"\s*(?:元\s*)?[/／]\s*(?:度|kwh)$", "", text, flags=re.I).removesuffix("元").strip()
+    try:
+        value = float(text)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return math.isfinite(value) and value >= 0
+
+
 def valid_snapshot(snapshot):
     def obj(value, default):
         try:
@@ -123,7 +138,7 @@ def valid_snapshot(snapshot):
     piles = obj(snapshot.get("pile_json"), [])
     if not isinstance(price, dict) or not isinstance(piles, list):
         return False
-    if price.get("priceScheduleMode") == "REUSED" or not has_timed_tariff(price):
+    if price.get("priceScheduleMode") == "REUSED" or not (has_timed_tariff(price) or has_explicit_uniform_tariff(price)):
         return False
     return complete_piles(price, piles)
 

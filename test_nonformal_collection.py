@@ -1,13 +1,19 @@
 """Offline coverage of the independent, one-pass nonformal collection workflow."""
 import copy
 import json
+import sqlite3
 import unittest
 from unittest.mock import patch, MagicMock
 
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+import api_server as api
 import nonformal_collection as nf
 import monitor_scheduler as scheduler
 import cross_platform_monitor as extra
 import test_cross_platform_monitor as harness
+import test_mobile_dispatch as dispatch_harness
 from site_exploration_bridge import SiteExplorationBridge
 
 _REAL_ENSURE_ACTIVE_BATCH = scheduler._ensure_active_batch
@@ -27,7 +33,7 @@ def piles():
 
 
 class SnapshotTests(unittest.TestCase):
-    def test_fresh_complete_list_and_explicit_uniform_tariff_are_valid(self):
+    def test_fresh_complete_timed_tariff_is_valid(self):
         self.assertTrue(nf.valid_snapshot(dict(price_json=json.dumps(proof()), pile_json=json.dumps(piles()))))
 
     def test_summary_partial_unknown_cached_and_wrong_count_never_complete(self):
@@ -69,6 +75,159 @@ class SnapshotTests(unittest.TestCase):
                 result = api_server._mobile_claim_allowed(api_server.MobileClaimRequest(mode=mode, deviceCode="test"), dict(id="device"))
             self.assertIs(result["task"], payload)
             cache.assert_not_called()
+
+
+class CapabilityTests(unittest.TestCase):
+    def test_real_sqlite_row_capability(self):
+        with sqlite3.connect(':memory:') as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute('SELECT ? AS capabilities', (json.dumps({nf.CAPABILITY: 1}),)).fetchone()
+            self.assertIsInstance(row, sqlite3.Row)
+            self.assertTrue(nf.capable(row))
+            self.assertFalse(nf.capable(conn.execute("SELECT '{}' AS capabilities").fetchone()))
+
+    def test_dictionary_and_json_capabilities_preserved(self):
+        for capabilities in ({nf.CAPABILITY: 1}, json.dumps({nf.CAPABILITY: 1})):
+            self.assertTrue(nf.capable({'capabilities': capabilities}))
+        for capabilities in (None, '{}', 'invalid-json', '[]', {nf.CAPABILITY: 0}, {nf.CAPABILITY: '1'}):
+            with self.subTest(capabilities=capabilities):
+                self.assertFalse(nf.capable({'capabilities': capabilities}))
+        self.assertFalse(nf.capable({}))
+
+
+class UniformSnapshotTests(unittest.TestCase):
+    def snapshot(self, **updates):
+        # Real uniform-price uploads have a title/current price, without timed rows.
+        price = proof(fastPrices=[], priceTrendTitle='全时段统一电价', currentPrice='0.80')
+        price.update(updates)
+        return dict(price_json=price, pile_json=piles())
+
+    def test_actual_uniform_title_and_fresh_complete_piles(self):
+        for title in ('全时段统一电价', '全天统一价', '统一电价', '电价一致'):
+            with self.subTest(title=title):
+                self.assertTrue(nf.valid_snapshot(self.snapshot(priceTrendTitle=title)))
+
+    def test_explicit_confirmation_and_valid_current_price(self):
+        for value in ('0', 0, '0.8', '￥0.80/度', '¥ 0.80元/kWh'):
+            with self.subTest(value=value):
+                self.assertTrue(nf.valid_snapshot(self.snapshot(priceTrendTitle='', uniformPriceConfirmed=True,
+                                                                currentPrice=value)))
+
+    def test_arbitrary_current_price_without_confirmation_is_rejected(self):
+        for title in ('非统一电价', '当前时段', '分时电价', '统一电价待确认', ''):
+            for flag in (None, False, 1, 'true'):
+                with self.subTest(title=title, flag=flag):
+                    self.assertFalse(nf.valid_snapshot(self.snapshot(priceTrendTitle=title,
+                                                                     uniformPriceConfirmed=flag)))
+
+    def test_missing_negative_and_nonfinite_prices_are_rejected(self):
+        for value in (None, '', '-0.1', -1, 'NaN', float('nan'), 'Infinity', float('inf'),
+                      '-Infinity', 'unknown', True):
+            with self.subTest(value=value):
+                self.assertFalse(nf.valid_snapshot(self.snapshot(currentPrice=value)))
+
+    def test_reused_tariff_cannot_become_current_success(self):
+        for periods in ([], [dict(time='00:00-24:00', totalPrice='0.8')]):
+            data = self.snapshot(priceScheduleMode='REUSED')
+            data['price_json']['fastPrices'] = periods
+            self.assertFalse(nf.valid_snapshot(data))
+
+    def test_uniform_tariff_still_requires_full_pile_evidence(self):
+        for changes in (dict(pileDetailsEntered=False), dict(pileDetailsComplete=False),
+                        dict(pileDetailsExpectedTotal=0), dict(pileDetailsExpectedTotal=3)):
+            with self.subTest(changes=changes):
+                self.assertFalse(nf.valid_snapshot(self.snapshot(**changes)))
+        for mutation in ('partial', 'duplicate', 'empty_id', 'unknown'):
+            data = self.snapshot()
+            if mutation == 'partial':
+                data['pile_json'].pop()
+            elif mutation == 'duplicate':
+                data['pile_json'][1] = dict(data['pile_json'][0])
+            elif mutation == 'empty_id':
+                data['pile_json'][1]['deviceId'] = ''
+            else:
+                data['pile_json'][1]['status'] = '未知'
+            with self.subTest(mutation=mutation):
+                self.assertFalse(nf.valid_snapshot(data))
+
+    def test_existing_timed_tariff_acceptance_preserved(self):
+        data = self.snapshot(priceTrendTitle='', currentPrice='')
+        data['price_json']['fastPrices'] = [dict(time='00:00-24:00', totalPrice='0.8')]
+        self.assertTrue(nf.valid_snapshot(data))
+        data['price_json']['fastPrices'][0]['time'] = '当前时段'
+        self.assertFalse(nf.valid_snapshot(data))
+
+    def test_raw_snapshot_json_decoding_preserved(self):
+        data = self.snapshot()
+        self.assertTrue(nf.valid_snapshot({key: json.dumps(value, ensure_ascii=False) for key, value in data.items()}))
+        self.assertFalse(nf.valid_snapshot(dict(price_json='bad-json', pile_json='[]')))
+
+
+class NonformalHttpTests(unittest.TestCase):
+    setUp = dispatch_harness.MobileDispatchTests.setUp
+    tearDown = dispatch_harness.MobileDispatchTests.tearDown
+
+    def client(self):
+        app = FastAPI()
+        app.router.routes.extend(route for route in api.app.routes if
+                                getattr(route, 'path', '').startswith('/api/v1/nonformal-collection/') or
+                                getattr(route, 'path', '') == '/api/v1/device-tasks/claim')
+        return TestClient(app)
+
+    def headers(self, capable=True):
+        response = api.mobile_register(api.MobileRegisterRequest(
+            activationCode='activate', deviceCode='new-device' if capable else 'old-device',
+            capabilities={nf.CAPABILITY: 1} if capable else {}))
+        headers = {'Authorization': 'Bearer ' + response['deviceToken']}
+        device = api._require_mobile_device(headers['Authorization'])
+        self.assertIsInstance(device, sqlite3.Row)
+        return headers
+
+    def test_start_authenticates_sqlite_device_and_rejects_old_app(self):
+        expected = dict(batchId=20, status='ACTIVE', stationCount=2)
+        with self.client() as client, patch.object(scheduler, 'prepare_nonformal_batch', return_value=expected) as prepare:
+            endpoint = '/api/v1/nonformal-collection/start'
+            self.assertEqual(401, client.post(endpoint).status_code)
+            prepare.assert_not_called()
+            old = client.post(endpoint, headers=self.headers(capable=False))
+            self.assertEqual((409, 'NONFORMAL_APP_UPDATE_REQUIRED'), (old.status_code, old.json()['detail']))
+            prepare.assert_not_called()
+            response = client.post(endpoint, headers=self.headers())
+            self.assertEqual(200, response.status_code)
+            self.assertEqual(expected, response.json())
+            prepare.assert_called_once_with(api.DB_CONFIG)
+
+    def test_status_authenticates_sqlite_device_and_rejects_old_app(self):
+        expected = dict(status='NOT_STARTED', stationCount=0)
+        with self.client() as client, patch.object(scheduler, 'init_tables') as init, \
+             patch.object(scheduler, 'nonformal_status', return_value=expected) as status:
+            endpoint = '/api/v1/nonformal-collection/status'
+            self.assertEqual(401, client.get(endpoint).status_code)
+            old = client.get(endpoint, headers=self.headers(capable=False))
+            self.assertEqual((409, 'NONFORMAL_APP_UPDATE_REQUIRED'), (old.status_code, old.json()['detail']))
+            init.assert_not_called()
+            status.assert_not_called()
+            response = client.get(endpoint, headers=self.headers())
+            self.assertEqual(200, response.status_code)
+            self.assertEqual(expected, response.json())
+            init.assert_called_once_with(api.DB_CONFIG)
+            status.assert_called_once_with(api.DB_CONFIG)
+
+    def test_both_claim_modes_pass_sqlite_row_through_scheduler_capability_check(self):
+        headers = self.headers()
+        with self.client() as client, patch.object(scheduler, 'init_tables'), \
+             patch.object(scheduler, '_reap_expired'), patch.object(scheduler, '_conn'), \
+             patch.object(extra, 'claim', return_value=None), \
+             patch.object(scheduler, '_ensure_active_batch', return_value=20), \
+             patch.object(scheduler, '_start_next_round', return_value=None), \
+             patch.object(scheduler, 'nonformal_status', return_value={'status': 'NOT_STARTED'}):
+            for mode, reason in [('MONITOR_BAIDU_NONFORMAL', 'NONFORMAL_BAIDU_COMPLETED'),
+                                 ('MONITOR_AMAP_NONFORMAL', 'NONFORMAL_WAITING_FOR_BAIDU')]:
+                with self.subTest(mode=mode):
+                    response = client.post('/api/v1/device-tasks/claim', headers=headers,
+                                           json={'deviceCode': 'new-device', 'mode': mode})
+                    self.assertEqual(200, response.status_code)
+                    self.assertEqual({'task': None, 'reason': reason}, response.json())
 
 
 class PileReplacementTests(unittest.TestCase):

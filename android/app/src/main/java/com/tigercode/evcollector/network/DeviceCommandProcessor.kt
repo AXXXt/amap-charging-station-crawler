@@ -15,6 +15,7 @@ internal class DeviceCommandProcessor(
     private val start: suspend (Boolean) -> Unit,
     private val acknowledge: suspend (DeviceCommandDto, String, String) -> Unit,
     private val prepareRestart: suspend (suspend () -> Boolean) -> Unit = { error("请升级 App 以支持重新启动") },
+    private val autoReady: () -> Boolean = { false },
 ) {
     private fun current(command: DeviceCommandDto, control: FleetControlDto): Boolean =
         control.supported && command.stopGeneration == control.stopGeneration &&
@@ -38,6 +39,12 @@ internal class DeviceCommandProcessor(
                 save(failed)
                 acknowledge(command, failed.status, failed.error)
             } else acknowledge(command, saved.status, saved.error)
+            return
+        }
+        if (command.automatic && !autoReady()) {
+            val failed = DeviceCommandReceipt(key, "FAILED", "设备已停采、休息或地图不在前台，取消自动重启")
+            save(failed)
+            acknowledge(command, failed.status, failed.error)
             return
         }
         // Quiesce the previous engine and join its release work before changing collection mode.

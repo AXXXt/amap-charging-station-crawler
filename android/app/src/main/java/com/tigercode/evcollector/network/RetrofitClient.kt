@@ -11,6 +11,7 @@ object RetrofitClient {
     fun serverApi(baseUrl: String, context: Context, controlPlane: Boolean = false): ServerApi {
         val normalized = if (baseUrl.endsWith("/")) baseUrl else "$baseUrl/"
         val client = OkHttpClient.Builder()
+            .followSslRedirects(false)
             .connectTimeout(if (controlPlane) 3 else 10, TimeUnit.SECONDS)
             .readTimeout(if (controlPlane) 3 else 120, TimeUnit.SECONDS)
             .writeTimeout(if (controlPlane) 3 else 30, TimeUnit.SECONDS)

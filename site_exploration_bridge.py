@@ -610,8 +610,8 @@ class SiteExplorationBridge:
         payload: Dict[str, Any],
         captured_at: Any,
         received_at: Any,
-    ) -> None:
-        """Append one dynamic snapshot without affecting the latest-result upsert."""
+    ) -> bool:
+        """Report a new dynamic snapshot separately from the latest-result upsert."""
         # A list-snapshot round can return no price and no pile information at
         # all (for example when the AMap card does not render those fields).
         # Do not turn an empty observation into an all-zero snapshot. Explicitly
@@ -621,7 +621,7 @@ class SiteExplorationBridge:
             payload.get(field) for field in ("chargingPileTotal", "chargingPileCount")
         )
         if not has_price and not has_piles:
-            return
+            return False
         captured_ts = unix_timestamp(captured_at or payload.get("collectedAt")) or int(
             datetime.now(timezone.utc).timestamp()
         )
@@ -716,6 +716,8 @@ class SiteExplorationBridge:
                 f"ON DUPLICATE KEY UPDATE {updates}",
                 tuple(values[column] for column in columns),
             )
+
+            return cursor.rowcount == 1
 
     def _merge_latest_result_payload(self, conn, source_key: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Merge fresh station observations and retain absent historical fields.
@@ -837,9 +839,9 @@ class SiteExplorationBridge:
         payload: Dict[str, Any],
         captured_at: Any,
         received_at: Any,
-    ) -> None:
+    ) -> bool:
         if not self.enabled or task is None or task["type"] not in RESULT_TASK_TYPES:
-            return
+            return False
         source_payload = _json_value(task["source_payload"]) or {}
         is_henan_poi = task["type"] in {HENAN_POI_TASK_TYPE, HENAN_POI_LIST_TASK_TYPE}
         collection_source = "HENAN_POI" if is_henan_poi else "SITE_EXPLORATION"
@@ -955,8 +957,9 @@ class SiteExplorationBridge:
                     f"ON DUPLICATE KEY UPDATE {', '.join(updates)}",
                     tuple(values[column] for column in columns),
                 )
+            inserted = False
             try:
-                self._append_dynamic_snapshot(
+                inserted = self._append_dynamic_snapshot(
                     conn=conn,
                     source_key=source_key,
                     source_station_id=source_station_id,
@@ -974,6 +977,7 @@ class SiteExplorationBridge:
                 # upsert path. The next successful upload can retry the snapshot.
                 print(f"  Dynamic history snapshot skipped: {error}", file=sys.stderr)
             conn.commit()
+            return inserted
         finally:
             conn.close()
 

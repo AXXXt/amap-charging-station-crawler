@@ -23,6 +23,7 @@ import time
 from pathlib import Path
 from threading import Lock
 from datetime import datetime, timezone, timedelta
+from contextlib import closing
 import urllib.parse
 import urllib.request
 import monitor_scheduler
@@ -30,12 +31,14 @@ import nonformal_collection
 import priority_station_scopes
 import fleet_control
 import collector_monitor
+import collector_health
 import collector_name_review
 import device_control
 from site_exploration_bridge import (
     SiteExplorationBridge,
     parse_mysql_database_url,
     station_source_key,
+    unix_timestamp,
 )
 
 app = FastAPI(
@@ -243,6 +246,7 @@ async def startup():
     else:
         seed_default_mobile_tasks()
     threading.Thread(target=_lease_reaper_loop, daemon=True).start()
+    threading.Thread(target=_health_loop, daemon=True).start()
     try:
         init_db()
         print("  MySQL connected")
@@ -1291,6 +1295,7 @@ def init_mobile_db():
     conn.commit()
     fleet_control.init_schema(conn)
     collector_monitor.init_schema(conn)
+    collector_health.init_schema(conn)
     conn.commit()
     conn.close()
 
@@ -2124,7 +2129,16 @@ def _fleet_snapshot(device):
 @app.get("/api/v1/devices/me/config")
 def mobile_config(authorization: Optional[str] = Header(None)):
     device = _require_mobile_device(authorization)
-    control = _fleet_snapshot(device)
+    with closing(mobile_conn()) as conn:
+        control = fleet_control.snapshot(conn, device)
+        now = int(time.time())
+        command = control.get('deviceCommand') or {}
+        if (command.get('automatic') and command['status'] == 'QUEUED' and command['releaseComplete']
+                and now - collector_health.timestamp(command['requestedAt']) > 90):
+            with fleet_control.dispatch_guard(MOBILE_DB_PATH), conn:
+                collector_health.expire_restarts(conn, now)
+                control = fleet_control.snapshot(conn, device)
+        control['captureId'] = collector_health.pending_capture(conn, device['id'], now)
     return {
         "scanEnabled": not control["stopRequired"] and control["releaseComplete"] and not control["restartPending"],
         "ruleVersion": "1.0.0",
@@ -2207,7 +2221,7 @@ def _require_collector_monitor_key(key):
 @app.get("/collector-monitor", include_in_schema=False)
 def collector_monitor_page():
     return FileResponse(_MONITOR_ASSETS / "index.html", headers={
-        "Content-Security-Policy": "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+        "Content-Security-Policy": "default-src 'self'; img-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
         "Cache-Control": "no-cache",
     })
 
@@ -2328,6 +2342,136 @@ def collector_monitor_stop_all(request: FleetStopRequest, x_collector_monitor_ke
         raise HTTPException(503, detail="STOP_RESULT_UNKNOWN_RETRY_SAME_REQUEST")
 
 
+def _confirm_restart(conn, device_id, task_id, ingestion):
+    # Under dispatch_guard: a manual stop, new claim or changed policy always wins.
+    if not ingestion or not _mysql_configured():
+        return False
+    task = monitor_scheduler.get_task(DB_CONFIG, task_id)
+    if not task or not task.get('lease_token') or not _task_lease_is_active(task, device_id, task['lease_token']):
+        return False
+    operations = collector_monitor.read_operations(conn, devices_only=True)
+    device = next(d for d in operations['devices'] if d['id'] == device_id)
+    now = int(time.time())
+    device['diagnostic'] = collector_monitor.device_diagnostic(device, ingestion, now)
+    return device['currentTaskId'] == task_id and collector_health.may_restart(conn, device, now)
+
+
+def _health_tick():
+    now = int(time.time())
+    with closing(mobile_conn()) as conn:
+        with conn:
+            if not conn.execute('UPDATE monitor_tick SET due=? WHERE id=1 AND due<=?', (now+15, now)).rowcount:
+                return
+        with fleet_control.dispatch_guard(MOBILE_DB_PATH):
+            # A crash after queueing must not lift the dispatch barrier without releasing the lease.
+            if _mysql_configured():
+                unfinished = conn.execute("""SELECT * FROM collector_device_command WHERE automatic=1
+                    AND status='QUEUED' AND release_complete=0""").fetchall()
+                for command in unfinished:
+                    try:
+                        _release_device_tasks(conn, command)
+                    except pymysql.MySQLError:
+                        print('Automatic release pending:', command['id'], file=sys.stderr)
+            with conn:
+                collector_health.maintain(conn, int(time.time()))
+        try:
+            ingestion = _monitor_ingestion()
+        except (RuntimeError, pymysql.MySQLError):
+            ingestion = None
+        candidates = []
+        with conn:
+            conn.execute('BEGIN IMMEDIATE')
+            ops = collector_monitor.read_operations(conn, devices_only=True)
+            now = ops['checkedAt']
+            for d in ops['devices']:
+                d['diagnostic'] = collector_monitor.device_diagnostic(d, ingestion, now)
+                collector_health.reconcile(conn, d, now, bool(ingestion))
+                if collector_health.may_restart(conn, d, now):
+                    candidates.append((d['id'], d['currentTaskId']))
+        for device_id, task_id in candidates:
+            request = MonitorDeviceCommandRequest(action='RESTART', requestId='auto-' + uuid.uuid4().hex)
+            try:
+                _issue_command(device_id, request, request.requestId, task_id, ingestion)
+            except (HTTPException, pymysql.MySQLError):
+                print('Automatic restart unavailable for', device_id, file=sys.stderr)
+        collector_health.notify(conn, now)
+
+
+def _health_loop():
+    while True:
+        try:
+            _health_tick()
+        except Exception as error:
+            print('Collector health check failed:', type(error).__name__, file=sys.stderr)
+        time.sleep(5)
+
+
+class MonitorPolicy(BaseModel):
+    autoRestart: bool = Field(strict=True)
+    autoCapture: bool = Field(strict=True)
+
+
+class CaptureUpload(BaseModel):
+    id: str = Field(pattern=r'^[a-f0-9]{32}$')
+    jpeg: Optional[str] = Field(default=None, max_length=640000)
+
+
+@app.post('/api/v1/collector-monitor/devices/{device_id}/policy')
+def set_monitor_policy(device_id: str, policy: MonitorPolicy, x_collector_monitor_key: Optional[str] = Header(None)):
+    _require_collector_monitor_key(x_collector_monitor_key)
+    with fleet_control.dispatch_guard(MOBILE_DB_PATH), closing(mobile_conn()) as conn, conn:
+        if not conn.execute('SELECT 1 FROM collector_device WHERE id=?', (device_id,)).fetchone():
+            raise HTTPException(404, 'DEVICE_NOT_FOUND')
+        conn.execute('INSERT OR REPLACE INTO monitor_policy VALUES(?,?,?)',
+                     (device_id, policy.autoRestart, policy.autoCapture))
+    return policy
+
+
+@app.post('/api/v1/collector-monitor/devices/{device_id}/map-capture')
+def request_map_capture(device_id: str, x_collector_monitor_key: Optional[str] = Header(None)):
+    _require_collector_monitor_key(x_collector_monitor_key)
+    with closing(mobile_conn()) as conn, conn:
+        conn.execute('BEGIN IMMEDIATE')
+        device = next((d for d in collector_monitor.read_operations(conn, devices_only=True)['devices'] if d['id'] == device_id), None)
+        if not device or not collector_health.can_capture(device):
+            raise HTTPException(409, 'CAPTURE_NOT_READY')
+        return {'id': collector_health.request_capture(conn, device_id, 'MANUAL', int(time.time()))}
+
+
+@app.post('/api/v1/devices/me/map-capture', status_code=204)
+def submit_map_capture(body: CaptureUpload, authorization: Optional[str] = Header(None)):
+    device = _require_mobile_device(authorization)
+    with closing(mobile_conn()) as conn, conn:
+        if collector_health.pending_capture(conn, device['id'], int(time.time())) != body.id:
+            raise HTTPException(409, 'CAPTURE_EXPIRED')
+        try:
+            image = collector_health.decode_jpeg(body.jpeg)
+        except Exception:
+            raise HTTPException(422, 'INVALID_MAP_JPEG')
+        if not conn.execute("""UPDATE monitor_capture SET status=?,jpeg=? WHERE id=? AND device_id=?
+            AND status='PENDING' AND requested>?""", ('READY' if image else 'FAILED', image, body.id,
+                                                     device['id'], int(time.time())-30)).rowcount:
+            raise HTTPException(409, 'CAPTURE_EXPIRED')
+    return Response(status_code=204)
+
+
+@app.get('/api/v1/collector-monitor/map-captures/{capture_id}')
+def read_map_capture(capture_id: str, x_collector_monitor_key: Optional[str] = Header(None)):
+    _require_collector_monitor_key(x_collector_monitor_key)
+    now = int(time.time())
+    with closing(mobile_conn()) as conn:
+        row = conn.execute('SELECT requested,status,jpeg FROM monitor_capture WHERE id=? AND requested>?',
+                           (capture_id, now-86400)).fetchone()
+    headers = {'Cache-Control':'private, no-store', 'X-Content-Type-Options':'nosniff'}
+    if not row:
+        raise HTTPException(404, 'CAPTURE_NOT_FOUND')
+    if row['status'] == 'READY':
+        return Response(row['jpeg'], media_type='image/jpeg', headers=headers)
+    if row['status'] == 'PENDING' and row['requested'] > now-30:
+        return Response(status_code=202, headers=headers)
+    raise HTTPException(409, 'CAPTURE_FAILED_OR_EXPIRED')
+
+
 @app.post("/api/v1/collector-monitor/devices/{device_id}/command")
 def collector_monitor_device_command(device_id: str, request: MonitorDeviceCommandRequest,
                                      x_collector_monitor_key: Optional[str] = Header(None)):
@@ -2335,6 +2479,19 @@ def collector_monitor_device_command(device_id: str, request: MonitorDeviceComma
     request_id = request.requestId.strip()
     if not request_id or len(request_id) > 100:
         raise HTTPException(400, detail="INVALID_REQUEST_ID")
+    return _issue_command(device_id, request, request_id)
+
+
+def _release_device_tasks(conn, command):
+    if _mysql_configured():
+        with closing(_henan_mysql_conn()) as mysql:
+            counts = device_control.release_mysql_leases(
+                mysql, command['device_id'], _henan_mysql_utcnow(), refund_supplements=command['action'] == 'RESTART')
+        device_control.record_mysql_release(conn, command['id'], counts)
+    return device_control.finish_stop(conn, command['id'], _mobile_utc())
+
+
+def _issue_command(device_id, request, request_id, automatic_task=None, ingestion=None):
     try:
         with fleet_control.dispatch_guard(MOBILE_DB_PATH):
             conn = mobile_conn()
@@ -2342,6 +2499,8 @@ def collector_monitor_device_command(device_id: str, request: MonitorDeviceComma
                 device = conn.execute("SELECT * FROM collector_device WHERE id=?", (device_id,)).fetchone()
                 if device is None:
                     raise HTTPException(404, detail="DEVICE_NOT_FOUND")
+                if automatic_task and not _confirm_restart(conn, device_id, automatic_task, ingestion):
+                    return None
                 try:
                     capabilities = json.loads(device["capabilities"]) or {}
                 except (ValueError, TypeError):
@@ -2354,7 +2513,7 @@ def collector_monitor_device_command(device_id: str, request: MonitorDeviceComma
                 if not state["release_complete"]:
                     raise HTTPException(409, detail="STOP_RELEASE_IN_PROGRESS")
                 command = device_control.begin(conn, device, collector_monitor.device_platform(device),
-                                               request.action, request_id, state["generation"], _mobile_utc())
+                                               request.action, request_id, state["generation"], _mobile_utc(), bool(automatic_task))
                 if command["status"] != "QUEUED" or command["release_complete"] and request.action == "STOP":
                     return {"command": device_control.payload(command)}
                 if request.action == "START":
@@ -2364,16 +2523,8 @@ def collector_monitor_device_command(device_id: str, request: MonitorDeviceComma
                                      "ON CONFLICT(device_id) DO UPDATE SET allowed_generation=excluded.allowed_generation",
                                      (device_id, state["generation"]))
                     return {"command": device_control.payload(command)}
-                if _mysql_configured():
-                    mysql = _henan_mysql_conn()
-                    try:
-                        counts = device_control.release_mysql_leases(
-                            mysql, device_id, _henan_mysql_utcnow(), refund_supplements=request.action == "RESTART")
-                    finally:
-                        mysql.close()
-                    device_control.record_mysql_release(conn, command["id"], counts)
-                result = device_control.finish_stop(conn, command["id"], _mobile_utc())
-                if request.action == "RESTART":
+                result = _release_device_tasks(conn, command)
+                if request.action == "RESTART" and not command['automatic']:
                     with conn:
                         conn.execute("INSERT INTO fleet_device_control(device_id,allowed_generation) VALUES(?,?) "
                                      "ON CONFLICT(device_id) DO UPDATE SET allowed_generation=excluded.allowed_generation",
@@ -2466,6 +2617,15 @@ def mobile_nonformal_status(authorization: Optional[str] = Header(None)):
     return monitor_scheduler.nonformal_status(DB_CONFIG)
 
 
+def _record_health_event(record, *args):
+    # Telemetry must never change the outcome of an already committed operation.
+    try:
+        with closing(mobile_conn()) as conn, conn:
+            record(conn, *args, int(time.time()))
+    except sqlite3.Error as error:
+        print('Collector telemetry unavailable:', type(error).__name__, file=sys.stderr)
+
+
 @app.post("/api/v1/device-tasks/claim")
 def mobile_claim_task(
     request: MobileClaimRequest,
@@ -2480,7 +2640,10 @@ def mobile_claim_task(
             return {"task": None, "reason": "FLEET_STOPPED", "fleetControl": control}
         if control["restartPending"]:
             return {"task": None, "reason": "DEVICE_RESTARTING", "fleetControl": control}
-        return _mobile_claim_allowed(request, device)
+        result = _mobile_claim_allowed(request, device)
+        if result.get('task') and (control.get('deviceCommand') or {}).get('action') == 'RESTART':
+            _record_health_event(device_control.track_claim, device['id'], result['task']['id'])
+        return result
 
 
 def _mobile_claim_allowed(request, device):
@@ -2900,6 +3063,7 @@ def mobile_complete_task(
         except monitor_scheduler.MonitorTaskError as error:
             raise HTTPException(409, detail=str(error))
         _update_monitor_device_task(device["id"], "", "IDLE", "REPORTED")
+        _record_health_event(collector_health.task_result, device['id'], True)
         return {"task": task}
     henan_task = _henan_mysql_get_task(task_id) if HENAN_MYSQL_AUTHORITATIVE else None
     if HENAN_MYSQL_AUTHORITATIVE and henan_task is not None:
@@ -3028,6 +3192,7 @@ def mobile_fail_task(
         except monitor_scheduler.MonitorTaskError as error:
             raise HTTPException(409, detail=str(error))
         _update_monitor_device_task(device["id"], "", "IDLE", "REPORTED")
+        _record_health_event(collector_health.task_result, device['id'], False)
         return {"task": task}
     henan_task = _henan_mysql_get_task(task_id) if HENAN_MYSQL_AUTHORITATIVE else None
     if HENAN_MYSQL_AUTHORITATIVE and henan_task is not None:
@@ -3487,7 +3652,7 @@ def mobile_upload_observations(
                 )
         if site_exploration_bridge.enabled and observation[5] is not None:
             try:
-                site_exploration_bridge.upsert_result(
+                inserted = site_exploration_bridge.upsert_result(
                     task=observation[5],
                     observation_id=observation[0],
                     station_id=observation[1],
@@ -3496,6 +3661,9 @@ def mobile_upload_observations(
                     captured_at=observation[4],
                     received_at=now,
                 )
+                if inserted is True and observation[0] in accepted_ids and observation[6] == device['id']:
+                    _record_health_event(device_control.track_snapshot, device['id'], observation[2],
+                                         unix_timestamp(observation[4]))
             except Exception as error:
                 raise HTTPException(
                     503,

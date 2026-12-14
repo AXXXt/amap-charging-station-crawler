@@ -97,6 +97,13 @@
             android:layout_marginTop="8dp"
             android:text="打开高德地图" />
 
+        <CheckBox
+            android:id="@+id/allow_window_capture"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:saveEnabled="false"
+            android:text="允许管理员查看地图窗口及异常留图（Android 14+，仅 HTTPS，最长保留 24 小时）" />
+
         <TextView
             android:id="@+id/shizuku_status_text"
             android:layout_width="match_parent"

@@ -27,6 +27,7 @@ internal fun collectorCapabilities(context: Context): Map<String, Any> = mapOf(
     "fleetStopSupported" to true,
     "remoteDeviceControl" to 1,
     "remoteMapRestart" to 1,
+    "health" to runCatching { DeviceHealth.sample(context) }.getOrDefault(emptyMap()),
     "nonformalPileDetails" to 1,
     "nonformalMode" to AppPreferences.isNonformalMode(context),
     "collectionRunning" to AppPreferences.isScanning(context),

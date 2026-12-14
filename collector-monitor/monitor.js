@@ -705,7 +705,145 @@ function updateHeartbeatAges() {
   }
 }
 
+let healthId = null, imageUrl = null, imageRequest = 0, showResolved = false;
+const deviceById = id => snapshot?.operations?.devices?.find(d => d.id === id);
+const healthReadOnly = () => !connected || previewMode || snapshot?.preview || snapshot?.stopDisabled;
+const temperature = h => h.tempTenths == null ? '—' : `${(h.tempTenths / 10).toFixed(1)} °C`;
+const battery = h => h.battery == null ? '—' : `${h.battery}%${h.charging ? ' 充电中' : h.plugged ? ' 已接电' : ''}`;
+const healthName = d => `${d.name} · ${platformNames[d.platform] || d.deviceCode || ''}`;
+const captureLabels = { FAILED: '截图失败', PENDING: '等待手机', TIMEOUT: '已超时', READY: '查看截图' };
+
+function renderAlerts(ops) {
+  const alerts = ops?.alerts || [];
+  const active = alerts.filter(a => !a.closed).length;
+  const resolved = alerts.length - active;
+  message('alert-count', active ? String(active) : '');
+  setText('alert-summary', !ops?.alerts ? '暂无巡检数据' : `${active ? `${active} 项待处理` : '暂无待处理异常'} · 24 小时内解除 ${resolved} 项 · ${ops.wechat ? '已配置企业微信' : '仅站内通知'}`);
+  $('alert-toggle').hidden = !resolved;
+  $('alert-toggle').setAttribute('aria-expanded', String(showResolved));
+  setText('alert-toggle', showResolved ? '隐藏已解除' : '显示已解除');
+  $('alert-log').replaceChildren();
+  for (const a of alerts) {
+    if (a.closed && !showResolved) continue;
+    const d = deviceById(a.deviceId);
+    const row = element('div', null, 'alert-entry');
+    row.append(element('span', a.closed ? '已解除' : '待处理', a.closed ? 'state neutral' : 'state warn'),
+      element('strong', a.title), element('span', d ? healthName(d) : a.deviceId),
+      element('time', at(a.closed || a.opened, roundTime), 'digits'));
+    if (a.notify) row.append(element('span', { PENDING: '待推送', SENT: '已推送', FAILED: '推送失败' }[a.notify], 'quiet'));
+    if (a.captureId) row.append(captureButton(a.captureId, a.captureStatus, ''));
+    $('alert-log').append(row);
+  }
+}
+
+function captureButton(id, status, prefix) {
+  const button = element('button', prefix + (captureLabels[status] || '暂无图片'));
+  button.type = 'button'; button.disabled = status !== 'READY' || Boolean(healthReadOnly());
+  button.addEventListener('click', () => showCapture(id));
+  return button;
+}
+
+function restartText(r) {
+  if (r.recoveredAt) return `已恢复入库 · 用时 ${r.recoveredAt - r.startedAt} 秒`;
+  if (r.status === 'FAILED') return `失败 · ${r.error || '请检查手机'}`;
+  if (r.status === 'CANCELLED') return '已取消';
+  if (r.status !== 'APPLIED') return r.releaseComplete ? '等待手机执行' : '正在释放任务';
+  return r.claimedAt ? `已领任务 ${at(r.claimedAt)} · 等待首次入库` : '手机已执行 · 等待领任务';
+}
+
+function renderHealth(d, initial = false) {
+  if (!d) return;
+  const h = d.health || {};
+  setText('health-title', healthName(d));
+  setText('health-time', `${isOnline(d) ? '最近心跳' : '已离线，最后心跳'} ${at(heartbeatSeconds(d.heartbeatAt), roundTime)} · ${d.deviceCode || d.id}`);
+  $('health-metrics').replaceChildren();
+  const metrics = [ ['电量', battery(h)], ['电池温度', temperature(h)], ['电压', h.voltageMv == null ? '—' : `${h.voltageMv} mV`],
+    ['剩余存储', h.freeMb == null ? '—' : `${(h.freeMb / 1024).toFixed(1)} GB`],
+    ['网络', { WIFI: 'Wi-Fi', MOBILE: '移动网络', ETHERNET: '有线网络', NONE: '无网络', OTHER: '其他' }[h.network]],
+    ['屏幕', h.screenOn == null ? '—' : !h.screenOn ? '息屏' : h.locked ? '已锁定' : '已解锁'],
+    ['无障碍', d.accessibilityConnected == null ? '—' : d.accessibilityConnected ? '已连接' : '未连接'],
+    ['Shizuku', { READY: '已授权', MISSING: '未安装', STOPPED: '未启动', NEEDS_PERMISSION: '未授权', OUTDATED: '版本过低' }[h.shizuku]],
+    ['地图版本', h.mapVersion] ];
+  for (const [name, value] of metrics) {
+    const field = element('div'); field.append(element('dt', name), element('dd', value || '—')); $('health-metrics').append(field);
+  }
+  const blocked = !isOnline(d) ? '手机离线' : !h.version ? '请升级手机采集端' : h.capture !== 'READY'
+    ? ({ DISABLED: '手机未授权地图截图', HTTPS_REQUIRED: '手机需使用 HTTPS 服务地址', UNSUPPORTED: '需要 Android 14 或更高版本' }[h.capture] || '截图不可用')
+    : !d.accessibilityConnected ? '无障碍未连接' : h.locked || !h.screenOn ? '请先解锁手机' : !h.mapForeground ? '地图不在前台' : '';
+  setText('capture-note', blocked || '地图在前台，已获手机授权');
+  $('capture-now').disabled = Boolean(blocked || healthReadOnly());
+  $('capture-history').replaceChildren();
+  for (const c of d.captures || []) $('capture-history').append(captureButton(c.id, c.status, `${at(c.requested)} ${c.reason === 'MANUAL' ? '手动' : '异常'} · `));
+  $('restart-history').replaceChildren();
+  if (!d.restarts?.length) $('restart-history').append(element('p', '暂无重启记录'));
+  for (const r of d.restarts || []) $('restart-history').append(element('p', `${at(r.startedAt, roundTime)} ${r.automatic ? '自动' : '手动'} · 释放 ${r.releasedTaskCount} 项 · ${restartText(r)}`));
+  if (initial) {
+    $('auto-restart').checked = Boolean(d.policy?.autoRestart);
+    $('auto-capture').checked = Boolean(d.policy?.autoCapture);
+    setText('policy-note', '');
+    for (const id of ['auto-restart', 'auto-capture', 'policy-save']) $(id).disabled = Boolean(healthReadOnly() || !h.version);
+  }
+}
+
+function clearCapture() {
+  ++imageRequest;
+  $('capture-image').hidden = true; $('capture-image').removeAttribute('src');
+  if (imageUrl) URL.revokeObjectURL(imageUrl);
+  imageUrl = null;
+}
+
+async function showCapture(id = null) {
+  if (healthReadOnly()) return;
+  clearCapture();
+  const token = imageRequest;
+  $('capture-dialog').showModal();
+  setText('capture-status', id ? '正在读取截图…' : '等待手机截取地图窗口…');
+  try {
+    if (!id) id = (await request(`/devices/${encodeURIComponent(healthId)}/map-capture`, { method: 'POST' })).id;
+    const deadline = Date.now() + 32000;
+    while (token === imageRequest && connected && Date.now() < deadline) {
+      const response = await fetch(`${endpoint}/map-captures/${encodeURIComponent(id)}`, {
+        headers: { 'X-Collector-Monitor-Key': key }, cache: 'no-store', signal: AbortSignal.timeout(8000),
+      });
+      if (response.status === 202) { await new Promise(resolve => setTimeout(resolve, 1500)); continue; }
+      if (!response.ok || response.headers.get('content-type') !== 'image/jpeg') break;
+      const blob = await response.blob();
+      if (token !== imageRequest || !connected) return;
+      imageUrl = URL.createObjectURL(blob);
+      $('capture-image').src = imageUrl; $('capture-image').hidden = false;
+      setText('capture-status', ''); return;
+    }
+  } catch { /* Keep errors inside the image dialog. */ }
+  if (token === imageRequest) setText('capture-status', '截图未取得或已过期。请检查手机授权、网络和地图前台状态。');
+}
+
+$('capture-now').addEventListener('click', () => showCapture());
+$('capture-close').addEventListener('click', () => $('capture-dialog').close());
+$('capture-dialog').addEventListener('close', clearCapture);
+$('health-close').addEventListener('click', () => $('health-dialog').close());
+$('health-dialog').addEventListener('close', () => { healthId = null; });
+$('alert-toggle').addEventListener('click', () => { showResolved = !showResolved; renderAlerts(snapshot?.operations); });
+$('policy-save').addEventListener('click', async () => {
+  if (!healthId || healthReadOnly()) return;
+  const id = healthId;
+  $('policy-save').disabled = true;
+  try {
+    await request(`/devices/${encodeURIComponent(id)}/policy`, { method: 'POST', body: {
+      autoRestart: $('auto-restart').checked, autoCapture: $('auto-capture').checked,
+    } });
+    if (id === healthId) setText('policy-note', '设置已保存');
+    await refresh({ force: true });
+  } catch { if (id === healthId) setText('policy-note', '保存失败，请重试'); }
+  finally { if (id === healthId) $('policy-save').disabled = false; }
+});
+
 function renderDevices(view, ingestion, operations) {
+  if (!connected) {
+    if ($('capture-dialog').open) $('capture-dialog').close();
+    if ($('health-dialog').open) $('health-dialog').close();
+  }
+  renderAlerts(operations);
+  if (healthId) renderHealth(deviceById(healthId));
   const table = $('device-table');
   const lanes = [...(view?.phones ?? []).flatMap(phone => Object.values(phone.apps)), ...(view?.unassigned ?? [])];
   const visibleIds = new Set(lanes.flatMap(lane => lane.registrationIds));
@@ -779,6 +917,7 @@ function renderDevices(view, ingestion, operations) {
       heartbeat.append(age, element('span', at(stamp), 'cell-note'));
       heartbeat.title = `${at(stamp, date)} ${at(stamp)}（北京时间）`;
     } else heartbeat.append(element('span', device ? '尚无心跳' : '无登记心跳', 'state neutral'));
+    if (device?.health?.version) heartbeat.append(element('span', `${battery(device.health)} · ${temperature(device.health)}`, 'cell-note'));
     const last = reading?.latestByPlatform?.[platform];
     const latest = row.insertCell(); latest.className = 'digits';
     latest.append(element('span', last ? at(last) : ingestion ? '未查到' : '—'));
@@ -806,8 +945,16 @@ function renderDevices(view, ingestion, operations) {
       actions.append(button);
     }
     controls.append(actions);
+    if (device?.health?.version || device?.restarts?.length) {
+      const detail = element('button', '健康与截图', 'health-link');
+      detail.type = 'button'; detail.dataset.action = 'HEALTH';
+      detail.addEventListener('click', () => { healthId = id; renderHealth(device, true); $('health-dialog').showModal(); });
+      controls.append(detail);
+      if (device.policy?.autoRestart) controls.append(element('span', ' · 智能重启已开', 'quiet'));
+      if (device.command?.action === 'RESTART' && device.restarts?.length) controls.append(element('span', restartText(device.restarts[0]), 'cell-note command-note'));
+    }
     const feedback = current?.sending ? '正在提交指令…' : current?.unknown ? '提交结果待确认，请重试同一指令'
-      : deviceFeedback.get(id) || commandDescription(device?.command) || (unsupported ? (device ? '升级 App 后可远程启停' : '无可控制的客户端') : !isOnline(device) ? '设备离线，指令会等待接收' : '');
+      : deviceFeedback.get(id) || (device?.command?.action === 'RESTART' && device.restarts?.length ? '' : commandDescription(device?.command)) || (unsupported ? (device ? '升级 App 后可远程启停' : '无可控制的客户端') : !isOnline(device) ? '设备离线，指令会等待接收' : '');
     for (const [index, cell] of [...row.cells].entries()) cell.dataset.label = ['设备 / 客户端', '采集模式', '运行状态', `近 ${intervalMinutes} 分钟速度`, '设备心跳', '最近入库', '设备操作'][index];
     if (feedback) controls.append(element('span', feedback, `command-note cell-note ${device?.command?.status === 'FAILED' || current?.unknown ? 'state warn' : ''}`));
   }

@@ -428,6 +428,33 @@ dialog .form-error { color: var(--danger); }
 .device-table .state { font-size: 13px; }
 .device-table tbody tr:hover { background: #fafbfd; }
 .device-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+#alert-count { color: var(--danger); margin-left: 5px; }
+#alert-panel { margin-bottom: var(--gap); }
+#alert-log { max-height: 215px; overflow: auto; }
+.alert-entry, .health-head { display: flex; gap: 10px; align-items: center; justify-content: space-between; }
+.alert-entry { flex-wrap: wrap; border-top: 1px solid var(--border); padding: 8px 18px; font-size: 13px; }
+.alert-entry strong { flex: 1 1 150px; overflow-wrap: anywhere; }
+.alert-entry time { font-size: 12px; color: var(--muted); }
+.health-link, #capture-history button { border: 0; color: var(--accent); padding: 4px 0; background: none; font-size: 13px; }
+.health-link:hover, #capture-history button:hover { text-decoration: underline; }
+#health-dialog { width: min(570px, calc(100% - 24px)); max-height: 90dvh; overflow-wrap: anywhere; }
+#health-dialog section { padding-top: 14px; margin-top: 16px; border-top: 1px solid var(--border); }
+#health-dialog h3 { font-size: 15px; }
+#health-dialog input { width: 16px; height: 16px; margin: 0 8px 0 0; vertical-align: -3px; accent-color: var(--accent); }
+#health-metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 18px 0; }
+#health-metrics dt { color: var(--muted); font-size: 12px; }
+#health-metrics dd { margin: 2px 0 0; font-weight: 600; }
+#capture-history { display: flex; flex-wrap: wrap; gap: 0 16px; max-height: 108px; overflow: auto; }
+#capture-dialog { width: min(610px, calc(100% - 18px)); }
+#capture-image { max-width: 100%; max-height: 72dvh; margin: 10px auto 0; }
+#capture-image:not([hidden]) { display: block; }
+#policy-note { margin-right: auto; color: var(--muted); align-self: center; }
+#restart-history p { font-size: 13px; }
+@media (max-width: 520px) {
+  #health-metrics { grid-template-columns: repeat(2, 1fr); }
+  .alert-entry { gap: 4px 10px; }
+  #alert-toggle { flex-shrink: 0; }
+}
 .device-restart { color: var(--ink); border-color: var(--control); white-space: nowrap; }
 .device-actions button { min-width: 58px; min-height: 32px; font-size: 13px; padding-inline: 10px; }
 .device-start { color: var(--accent); border-color: var(--control); }

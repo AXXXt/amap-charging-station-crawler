@@ -82,8 +82,16 @@ object DeviceCommandClient {
                 }
             },
             prepareRestart = { allowed -> RemoteMapRestart.prepare(app, allowed) },
+            autoReady = {
+                val caps = collectorCapabilities(app)
+                val health = caps["health"] as? Map<*, *>
+                caps["collectionRunning"] == true && caps["plannedRestKind"] == null &&
+                    health?.get("mapForeground") == true && health["locked"] == false &&
+                    health["screenOn"] == true && health["shizuku"] == "READY"
+            },
         )
         var lastGlobalStop = -1L
+        var lastCapture: String? = null
         var lastHeartbeat = 0L
         var lastErrorAt = 0L
         while (isActive) {
@@ -107,6 +115,13 @@ object DeviceCommandClient {
                     }
                 }
                 processor.apply(control)
+                val capture = control.captureId
+                if (capture != null && capture != lastCapture && control.deviceCommand?.status != "QUEUED") {
+                    lastCapture = capture
+                    val server = apiServer
+                    val client = api
+                    launch { DeviceHealth.respond(app, client, server, capture) }
+                }
                 val now = SystemClock.elapsedRealtime()
                 if (now - lastHeartbeat >= 15_000L) {
                     api.heartbeat(HeartbeatRequest(

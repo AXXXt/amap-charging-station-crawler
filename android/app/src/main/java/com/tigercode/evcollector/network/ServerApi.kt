@@ -150,6 +150,7 @@ data class DeviceCommandDto(
     @SerializedName("status") val status: String,
     @SerializedName("stopGeneration") val stopGeneration: Long,
     @SerializedName("releaseComplete") val releaseComplete: Boolean = false,
+    @SerializedName("automatic") val automatic: Boolean = false,
 )
 
 data class DeviceCommandAckRequest(
@@ -166,6 +167,7 @@ data class FleetControlDto(
     @SerializedName("canStopAll") val canStopAll: Boolean = false,
     @SerializedName("fleetStopRequired") val fleetStopRequired: Boolean = false,
     @SerializedName("deviceCommand") val deviceCommand: DeviceCommandDto? = null,
+    @SerializedName("captureId") val captureId: String? = null,
 )
 
 data class DeviceConfigResponse(
@@ -185,7 +187,15 @@ data class FleetStopResponse(
     @SerializedName("deviceCount") val deviceCount: Int = 0,
 )
 
+data class MapCaptureResult(
+    @SerializedName("id") val id: String,
+    @SerializedName("jpeg") val jpeg: String?,
+)
+
 interface ServerApi {
+    @POST("api/v1/devices/me/map-capture")
+    suspend fun submitMapCapture(@Body body: MapCaptureResult)
+
     @POST("api/v1/nonformal-collection/start")
     suspend fun prepareNonformal(): NonformalBatchDto
 

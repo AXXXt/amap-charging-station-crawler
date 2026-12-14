@@ -22,6 +22,14 @@ class DeviceCommandProcessorTest {
             prepareRestart = { allowed -> preparations++; assertTrue(allowed()); onPrepare() })
     }
 
+    @Test fun automaticRestartRequiresFreshLocalReadinessBeforeStopping() = runBlocking {
+        val device = Device()
+        device.control = device.control.copy(deviceCommand = device.command.copy(action = "RESTART", automatic = true))
+        device.processor().apply(device.control)
+        assertEquals(listOf("11:FAILED"), device.receipts)
+        assertEquals(0, device.preparations + device.starts + device.stops)
+    }
+
     @Test fun bothPlatformModesStartAndAcknowledgeExactlyOnce() = runBlocking {
         for (mode in listOf("DEVICE_DISPATCH", "PRIORITY_DETAIL")) {
             val device = Device(mode)

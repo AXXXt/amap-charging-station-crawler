@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 import time
 import collector_diagnostics as diagnostics
+import collector_health
 import fleet_control
 from typing import Literal, Optional
 
@@ -764,7 +765,8 @@ def heartbeat_recent(value, now):
         heartbeat = datetime.fromisoformat(value.replace("Z", "+00:00"))
         if heartbeat.tzinfo is None:
             heartbeat = heartbeat.replace(tzinfo=timezone.utc)
-        return 0 <= now - heartbeat.timestamp() <= 90
+        # The poll clock is integer seconds; a heartbeat in that same second is not in the future.
+        return 0 <= now - int(heartbeat.timestamp()) <= 90
     except (AttributeError, ValueError):
         return False
 
@@ -820,7 +822,7 @@ def summarize_recovery(conn, now):
     return daily, counts_today, attention
 
 
-def read_operations(conn, now=None, outcome=None, device_id=None, before=None, log_days=1):
+def read_operations(conn, now=None, outcome=None, device_id=None, before=None, log_days=1, *, devices_only=False):
     """Read only metadata and bounded, structured recovery events from the mobile database."""
     if now is None:
         now = int(time.time())
@@ -854,6 +856,7 @@ def read_operations(conn, now=None, outcome=None, device_id=None, before=None, l
                         "stopSupported": capabilities.get("fleetStopSupported") is True,
                         "remoteControlSupported": capabilities.get("remoteDeviceControl") == 1,
                         "restartSupported": capabilities.get("remoteMapRestart") == 1,
+                        "health": collector_health.sanitize(capabilities.get('health')),
                         "collectionMode": capabilities.get("collectionMode"),
                         "runRequested": capabilities.get("collectionRunning"),
                         "accessibilityConnected": capabilities.get("accessibilityConnected"),
@@ -862,6 +865,9 @@ def read_operations(conn, now=None, outcome=None, device_id=None, before=None, l
                         "stopRequired": control["stopRequired"],
                         "stopAcknowledged": (control["deviceCommand"]["status"] == "APPLIED" if control.get("deviceStopRequired")
                             else generation > 0 and row["stopped_gen"] >= generation)})
+    if devices_only:
+        collector_health.enrich(conn, devices, now, devices_only=True)
+        return {"checkedAt": now, "devices": devices}
     pending = sum(d["stopRequired"] and not d["stopAcknowledged"] for d in devices)
     daily, counts_today, attention = summarize_recovery(conn, now)
     first = conn.execute("SELECT MIN(received_at) FROM collector_recovery_event").fetchone()[0]
@@ -885,7 +891,7 @@ def read_operations(conn, now=None, outcome=None, device_id=None, before=None, l
     stop_result = conn.execute("SELECT response FROM fleet_stop_request WHERE request_id = ?", (state["request_id"],)).fetchone()
     released_tasks = (json.loads(stop_result["response"])["releasedTaskCount"] if stop_result and stop_result["response"]
                       else sum(json.loads(state["released_tasks"]).values()))
-    return {"checkedAt": now, "devices": devices,
+    return {"checkedAt": now, "devices": devices, **collector_health.enrich(conn, devices, now),
             "fleet": {"generation": generation, "requestedAt": state["requested_at"], "requestId": state["request_id"],
                       "allowedDevices": sum(not d["stopRequired"] for d in devices),
                       "releaseComplete": bool(state["release_complete"]), "pending": pending,

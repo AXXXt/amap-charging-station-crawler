@@ -27,6 +27,13 @@ def init_schema(conn):
         );
         CREATE INDEX IF NOT EXISTS idx_device_command_latest ON collector_device_command(device_id, id DESC);
     """)
+    with conn:
+        conn.execute('BEGIN IMMEDIATE')
+        columns = {r[1] for r in conn.execute('PRAGMA table_info(collector_device_command)')}
+        for name, spec in [('automatic', 'INTEGER NOT NULL DEFAULT 0'), ('claimed_at', 'INTEGER'),
+                           ('claimed_task', 'TEXT'), ('recovered_at', 'INTEGER'), ('prior_status', 'TEXT')]:
+            if name not in columns:
+                conn.execute(f'ALTER TABLE collector_device_command ADD COLUMN {name} {spec}')
 
 
 def latest(conn, device_id):
@@ -41,6 +48,7 @@ def payload(row):
     return {'commandId': row['id'], 'requestId': row['request_id'], 'deviceId': row['device_id'],
             'action': row['action'], 'mode': row['mode'], 'stopGeneration': row['fleet_generation'],
             'status': row['status'], 'releaseComplete': bool(row['release_complete']),
+            'automatic': bool(row['automatic']) if 'automatic' in row.keys() else False,
             'releasedTasks': counts, 'releasedTaskCount': sum(counts.values()),
             'requestedAt': row['requested_at'], 'acknowledgedAt': row['acknowledged_at'], 'error': row['error']}
 
@@ -52,10 +60,11 @@ def active(conn, device_id, generation):
     return row
 
 
-def begin(conn, device, platform, action, request_id, generation, now):
+def begin(conn, device, platform, action, request_id, generation, now, automatic=False):
     existing = conn.execute('SELECT * FROM collector_device_command WHERE request_id=?', (request_id,)).fetchone()
     if existing:
-        if existing['device_id'] != device['id'] or existing['action'] != action:
+        if (existing['device_id'] != device['id'] or existing['action'] != action
+                or bool(existing['automatic']) != automatic):
             raise DeviceControlError('REQUEST_ID_CONFLICT')
         return existing
     previous = latest(conn, device['id'])
@@ -67,20 +76,20 @@ def begin(conn, device, platform, action, request_id, generation, now):
         conn.execute("UPDATE collector_device_command SET status='CANCELLED' WHERE device_id=? AND status='QUEUED'",
                      (device['id'],))
         cursor = conn.execute("""INSERT INTO collector_device_command
-            (device_id, request_id, action, mode, fleet_generation, release_complete, requested_at)
-            VALUES(?,?,?,?,?,?,?)""", (device['id'], request_id, action, MODES[platform], generation,
-                                      int(action not in {'STOP', 'RESTART'}), now))
+            (device_id, request_id, action, mode, fleet_generation, release_complete, requested_at, automatic)
+            VALUES(?,?,?,?,?,?,?,?)""", (device['id'], request_id, action, MODES[platform], generation,
+                                        int(action not in {'STOP', 'RESTART'}), now, automatic))
     return conn.execute('SELECT * FROM collector_device_command WHERE id=?', (cursor.lastrowid,)).fetchone()
 
 
 def cancel_for_manual_resume(conn, device_id):
-    conn.execute("UPDATE collector_device_command SET status='CANCELLED' WHERE device_id=? AND status <> 'CANCELLED'",
+    conn.execute("UPDATE collector_device_command SET prior_status=status,status='CANCELLED' WHERE device_id=? AND status <> 'CANCELLED'",
                  (device_id,))
 
 
 def cancel_for_fleet_stop(conn):
     with conn:
-        conn.execute("UPDATE collector_device_command SET status='CANCELLED', release_complete=1 WHERE status <> 'CANCELLED'")
+        conn.execute("UPDATE collector_device_command SET prior_status=status,status='CANCELLED', release_complete=1 WHERE status <> 'CANCELLED'")
 
 
 def release_mysql_leases(conn, device_id, now, *, refund_supplements=False):
@@ -137,3 +146,18 @@ def acknowledge(conn, device, command_id, status, error, now, fleet):
             conn.execute("UPDATE collector_device SET status='STOPPED',current_task_id=NULL,updated_at=? WHERE id=?",
                          (now, device['id']))
     return payload(latest(conn, device['id']))
+
+
+def track_claim(conn, device_id, task_id, now):
+    with conn:
+        conn.execute('''UPDATE collector_device_command SET claimed_at=COALESCE(claimed_at,?), claimed_task=?
+            WHERE id=(SELECT MAX(id) FROM collector_device_command WHERE device_id=?)
+            AND action='RESTART' AND status='APPLIED' AND recovered_at IS NULL''', (now, task_id, device_id))
+
+
+def track_snapshot(conn, device_id, task_id, captured, now):
+    with conn:
+        conn.execute('''UPDATE collector_device_command SET recovered_at=?
+            WHERE id=(SELECT MAX(id) FROM collector_device_command WHERE device_id=?)
+            AND action='RESTART' AND status='APPLIED' AND recovered_at IS NULL
+            AND claimed_task=? AND claimed_at<=?''', (now, device_id, task_id, captured))

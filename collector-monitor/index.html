@@ -15,7 +15,7 @@
       <a class="brand" href="#overview"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>充电站采集</a>
       <nav class="main-nav" aria-label="监控台导航">
         <a id="nav-overview" href="#overview" aria-current="page">采集总览</a>
-        <a id="nav-devices" href="#devices">采集设备</a>
+        <a id="nav-devices" href="#devices">采集设备<span id="alert-count" hidden></span></a>
       </nav>
       <div class="toolbar">
         <button class="operator-button" id="operator" type="button">监控登录</button>
@@ -182,6 +182,11 @@
       </section>
     </div>
     <section id="devices-view" hidden aria-labelledby="page-title">
+      <div class="panel" id="alert-panel">
+        <div class="panel-head"><div><h2>异常中心</h2><p id="alert-summary" role="status"></p></div>
+          <button id="alert-toggle" type="button" aria-expanded="false" aria-controls="alert-log">显示已解除</button></div>
+        <div id="alert-log"></div>
+      </div>
       <div class="panel" id="device-panel">
         <div class="panel-head"><div><h2>设备运行列表</h2><p id="device-summary">等待设备数据</p></div>
           <button class="stop-button" id="stop" type="button" disabled><span class="stop-mark" aria-hidden="true"></span><span id="stop-label">停止全部采集</span></button></div>
@@ -246,6 +251,24 @@
     <footer id="data-note">入库速度按快照折算，同站重复入库计入站次。</footer>
   </main>
 
+  <dialog id="health-dialog" aria-labelledby="health-title">
+    <div class="health-head"><h2 id="health-title">设备健康</h2><button type="button" id="health-close" autofocus>关闭</button></div>
+    <p id="health-time" class="quiet"></p><dl id="health-metrics" class="digits"></dl>
+    <section><div class="health-head"><h3>地图窗口</h3><button type="button" id="capture-now">获取截图</button></div>
+      <p class="quiet" id="capture-note"></p><div id="capture-history"></div></section>
+    <section><h3>重启追踪</h3><div id="restart-history"></div></section>
+    <section><h3>自动处理</h3>
+      <label><input type="checkbox" id="auto-restart">智能重启</label>
+      <p class="quiet">持有任务且 5 分钟无进展时检查。间隔至少 10 分钟，半小时最多 2 次。</p>
+      <label><input type="checkbox" id="auto-capture">采集异常自动留图</label>
+      <p class="quiet">仅限手机已授权的地图窗口，最多保留 12 张，24 小时后删除。</p>
+      <div class="dialog-actions"><span role="status" id="policy-note"></span><button type="button" class="primary-button" id="policy-save">保存设置</button></div>
+    </section>
+  </dialog>
+  <dialog id="capture-dialog" aria-labelledby="capture-title">
+    <div class="health-head"><h2 id="capture-title">地图窗口截图</h2><button type="button" id="capture-close" autofocus>关闭</button></div>
+    <p id="capture-status" role="status"></p><img id="capture-image" alt="采集地图窗口" hidden>
+  </dialog>
   <dialog id="auth-dialog" aria-labelledby="auth-title">
     <form id="auth-form">
       <h2 id="auth-title">连接采集监控台</h2>

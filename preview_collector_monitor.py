@@ -13,6 +13,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 import api_server
 import collector_monitor as monitor
+import collector_health
 import fleet_control
 
 
@@ -139,8 +140,16 @@ def demo_operations(devices, now, **filters):
             device_code TEXT, adb_serial TEXT, last_error TEXT, updated_at TEXT)""")
         fleet_control.init_schema(conn)
         monitor.init_schema(conn)
+        collector_health.init_schema(conn)
+        conn.execute("INSERT INTO monitor_alert(device_id,kind,opened) VALUES('demo-b2','LOW',?)", (now-125,))
+        conn.execute("INSERT INTO monitor_alert(device_id,kind,opened,closed) VALUES('demo-a1','LOCKED',?,?)", (now-450,now-400))
         for index, (device_id, name, package) in enumerate(devices):
             capabilities = {"targetPackage": package, "fleetStopSupported": True, "remoteDeviceControl": 1,
+                            "remoteMapRestart": 1,
+                            "health": {"version":1, "battery": [93,12,78,60][index], "plugged": index != 1,
+                                       "tempTenths": 346, "network": "WIFI", "voltageMv": 4200, "freeMb": 23810,
+                                       "screenOn": True, "locked": False, "shizuku":"READY", "capture":"DISABLED",
+                                       "mapVersion": "21.5.0" if index < 2 else "17.05.0"},
                             "collectionRunning": index < 3, "accessibilityConnected": True,
                             "collectionMode": "DEVICE_DISPATCH" if index < 2 else "PRIORITY_DETAIL"}
             if index < 2:

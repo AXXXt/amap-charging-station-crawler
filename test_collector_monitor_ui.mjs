@@ -16,7 +16,7 @@ const testMonitorKey = 'offline-test-monitor-key';
 
 // Execute the complete shipped script with DOM events and a strictly offline API.
 // Do not replace render(), request(), or any command/state management function.
-function createHarness({ firstStop = 'success', restartSupported = true, platform = 'BAIDU', unclassifiedSnapshots = null, hash = '', extraRoute } = {}) {
+function createHarness({ firstStop = 'success', restartSupported = true, platform = 'BAIDU', unclassifiedSnapshots = null, hash = '', extraRoute, health, alerts } = {}) {
   let document;
   class Element {
     constructor(tag = 'div') {
@@ -79,7 +79,7 @@ function createHarness({ firstStop = 'success', restartSupported = true, platfor
   }, deviceView: null, operations: {
     checkedAt: Math.floor(Date.now() / 1000), recovery: null,
     fleet: { generation: 0, releaseComplete: true, allowedDevices: 1, pending: 0, acknowledged: 0 },
-    devices: [{ id: deviceId, name: 'Offline phone', platform, appVersion: '0.1.75',
+    alerts, devices: [{ id: deviceId, name: 'Offline phone', platform, appVersion: '0.1.75', health,
       heartbeatAt: new Date().toISOString(), status: 'IDLE', remoteControlSupported: true, restartSupported,
       stopRequired: command?.action === 'STOP', stopAcknowledged: command?.status === 'APPLIED',
       command: command ? { ...command } : null }],
@@ -126,6 +126,28 @@ function createHarness({ firstStop = 'success', restartSupported = true, platfor
     acknowledge() { command.status = 'APPLIED'; command.acknowledgedAt = new Date().toISOString(); },
   };
 }
+
+test('health, alert lifecycle and policy editing survive a refresh without issuing a command', async () => {
+  const sent = [];
+  const app = createHarness({ health: { version: 1, capture: 'DISABLED', tempTenths: 357, battery: 60 },
+    alerts: [{ title: '电量不足', deviceId }, { title: '采集端离线', deviceId, closed: 500 }],
+    extraRoute(target, options, response) {
+      assert.equal(target.pathname, `/api/v1/collector-monitor/devices/${deviceId}/policy`);
+      sent.push(JSON.parse(options.body)); return response(200, {});
+    } });
+  await app.login();
+  assert.equal(app.ids.get('alert-count').textContent, '1');
+  assert.doesNotMatch(app.ids.get('alert-log').textContent, /离线/);
+  await app.ids.get('alert-toggle').dispatch('click');
+  assert.match(app.ids.get('alert-log').textContent, /离线/);
+  await app.click('HEALTH');
+  assert.match(app.ids.get('health-metrics').textContent, /35.7 °C/);
+  assert.equal(app.ids.get('capture-now').disabled, true);
+  app.ids.get('auto-restart').checked = true;
+  await app.refresh(); await app.ids.get('policy-save').dispatch('click');
+  assert.deepEqual(sent, [{ autoRestart: true, autoCapture: false }]);
+  assert.equal(app.posts.length, 0);
+});
 
 test('partial STOP: 503, GET of unfinished release, same-ID retry, real ACK, then fresh operation', async () => {
   const app = createHarness({ firstStop: 'partial' });

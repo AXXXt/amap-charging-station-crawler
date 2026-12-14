@@ -1,5 +1,7 @@
 package com.tigercode.evcollector.ui
 
+import com.tigercode.evcollector.network.DeviceHealth
+
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -70,6 +72,17 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        binding.allowWindowCapture.apply {
+            isChecked = DeviceHealth.allowed(this@MainActivity)
+            isEnabled = android.os.Build.VERSION.SDK_INT >= 34
+            setOnCheckedChangeListener { _, checked ->
+                if (checked && (!DeviceHealth.secure(AppPreferences.serverUrl(this@MainActivity)) ||
+                        binding.serverUrlInput.text.toString().trimEnd('/') != AppPreferences.serverUrl(this@MainActivity).trimEnd('/'))) {
+                    isChecked = false
+                    Toast.makeText(this@MainActivity, "请先保存 HTTPS 服务端地址", Toast.LENGTH_LONG).show()
+                } else DeviceHealth.approve(this@MainActivity, checked)
+            }
+        }
         repository = CollectorRepository(this)
         engine = CollectionEngine(this, repository) {
             SyncManager(this, repository, engine).uploadLocalResultsOnly()
@@ -141,6 +154,7 @@ class MainActivity : AppCompatActivity() {
             refreshUi()
             return false
         }
+        if (normalizedServerUrl != AppPreferences.serverUrl(this)) binding.allowWindowCapture.isChecked = false
         AppPreferences.saveServerUrl(
             this,
             normalizedServerUrl,

@@ -27,7 +27,7 @@ class DeviceControlTests(unittest.TestCase):
         for code, package in [('BD-one', 'com.baidu.BaiduMap'), ('AM-two', 'com.autonavi.minimap')]:
             result = api_server.mobile_register(api_server.MobileRegisterRequest(
                 activationCode='activate', deviceCode=code, name=code, appVersion='test',
-                capabilities={'targetPackage': package, 'remoteDeviceControl': 1, 'fleetStopSupported': True}))
+                capabilities={'targetPackage': package, 'remoteDeviceControl': 1, 'remoteMapRestart': 1, 'fleetStopSupported': True}))
             self.devices[code] = result['deviceToken']
             self.ids[code] = result['device']['id']
 
@@ -183,6 +183,73 @@ class DeviceControlTests(unittest.TestCase):
         self.assertTrue(self.control('BD-one')['stopRequired'])
         self.ack('BD-one', stop, 'FAILED')
         self.assertTrue(self.control('BD-one')['stopRequired'])
+
+    def test_restart_releases_only_selected_device_and_fences_claim_until_receipt(self):
+        self.add_tasks(4)
+        target = self.claim('BD-one')
+        other = self.claim('AM-two')
+        command = self.command('BD-one', 'RESTART')
+        self.assertEqual(1, command['releasedTaskCount'])
+        self.assertTrue(command['releaseComplete'])
+        self.assertTrue(self.control('BD-one')['restartPending'])
+        self.assertIsNone(self.claim('BD-one'))
+        self.complete('AM-two', other)
+        with self.assertRaises(HTTPException): self.complete('BD-one', target)
+        self.assertEqual(command, self.command('BD-one', 'RESTART'))
+        self.ack('BD-one', command)
+        self.assertFalse(self.control('BD-one')['restartPending'])
+        self.assertIsNotNone(self.claim('BD-one'))
+
+    def test_failed_restart_stays_stopped_until_explicit_new_command(self):
+        self.add_tasks(2)
+        command = self.command('BD-one', 'RESTART')
+        failed = self.ack('BD-one', command, 'FAILED')
+        self.assertTrue(self.control('BD-one')['stopRequired'])
+        self.assertIsNone(self.claim('BD-one'))
+        self.assertEqual(failed, self.ack('BD-one', command, 'FAILED'))
+        self.command('BD-one', 'START', 'after-failure')
+        self.assertIsNotNone(self.claim('BD-one'))
+
+    def test_restart_can_resume_one_device_after_fleet_stop_and_is_superseded_by_stop(self):
+        self.add_tasks(1)
+        api_server.collector_monitor_stop_all(api_server.FleetStopRequest(requestId='all'), '123456')
+        command = self.command('BD-one', 'RESTART')
+        self.assertFalse(self.control('BD-one')['fleetStopRequired'])
+        self.assertTrue(self.control('AM-two')['fleetStopRequired'])
+        self.assertIsNone(self.claim('BD-one'))
+        self.command('BD-one', 'STOP', 'stop-during-restart')
+        with self.assertRaises(HTTPException): self.ack('BD-one', command)
+        self.assertTrue(self.control('BD-one')['stopRequired'])
+
+    def test_restart_release_barrier_is_durable_and_retryable(self):
+        self.add_tasks(1)
+        self.claim('BD-one')
+        conn = api_server.mobile_conn()
+        device = conn.execute('SELECT * FROM collector_device WHERE id=?', (self.ids['BD-one'],)).fetchone()
+        row = device_control.begin(conn, device, 'BAIDU', 'RESTART', 'partial-restart', 0, api_server._mobile_utc())
+        command_id = row['id']
+        conn.close()
+        api_server.init_mobile_db()
+        self.assertFalse(self.control('BD-one')['releaseComplete'])
+        self.assertIsNone(self.claim('BD-one'))
+        with self.assertRaises(HTTPException): self.ack('BD-one', {'commandId': command_id})
+        done = self.command('BD-one', 'RESTART', 'partial-restart')
+        self.assertTrue(done['releaseComplete'])
+        self.assertEqual(command_id, done['commandId'])
+        self.assertEqual(1, done['releasedTaskCount'])
+        self.assertIsNone(self.claim('BD-one'))
+        self.ack('BD-one', done)
+        self.assertIsNotNone(self.claim('BD-one'))
+
+    def test_restart_rejects_client_without_explicit_restart_capability(self):
+        conn = api_server.mobile_conn()
+        with conn:
+            conn.execute('UPDATE collector_device SET capabilities=? WHERE id=?',
+                (json.dumps({'targetPackage': 'com.baidu.BaiduMap', 'remoteDeviceControl': 1}), self.ids['BD-one']))
+        conn.close()
+        with self.assertRaises(HTTPException) as error: self.command('BD-one', 'RESTART')
+        self.assertEqual('DEVICE_RESTART_UPGRADE_REQUIRED', error.exception.detail)
+        self.assertIsNone(self.control('BD-one')['deviceCommand'])
 
     def test_mysql_release_filters_every_task_table(self):
         conn = MagicMock()

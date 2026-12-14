@@ -12,8 +12,9 @@ internal class DeviceCommandProcessor(
     private val save: (DeviceCommandReceipt) -> Unit,
     private val readControl: suspend () -> FleetControlDto,
     private val stop: suspend () -> Unit,
-    private val start: suspend () -> Unit,
+    private val start: suspend (Boolean) -> Unit,
     private val acknowledge: suspend (DeviceCommandDto, String, String) -> Unit,
+    private val prepareRestart: suspend (suspend () -> Boolean) -> Unit = { error("请升级 App 以支持重新启动") },
 ) {
     private fun current(command: DeviceCommandDto, control: FleetControlDto): Boolean =
         control.supported && command.stopGeneration == control.stopGeneration &&
@@ -27,13 +28,13 @@ internal class DeviceCommandProcessor(
             if (control.releaseComplete && command.releaseComplete) acknowledge(command, "APPLIED", "")
             return
         }
-        if (command.action != "START" || control.stopRequired || !control.releaseComplete) return
+        if (command.action !in setOf("START", "RESTART") || control.stopRequired || !control.releaseComplete || !command.releaseComplete) return
         val key = "${identity()}|${command.stopGeneration}|${command.commandId}"
         val saved = load()?.takeIf { it.key == key }
         if (saved != null) {
             if (saved.status == "EXECUTING") {
                 stop()
-                val failed = DeviceCommandReceipt(key, "FAILED", "上次启动执行中断，请重新发送开始指令")
+                val failed = DeviceCommandReceipt(key, "FAILED", "上次启动或重启执行中断，请重新发送指令")
                 save(failed)
                 acknowledge(command, failed.status, failed.error)
             } else acknowledge(command, saved.status, saved.error)
@@ -46,7 +47,19 @@ internal class DeviceCommandProcessor(
         save(DeviceCommandReceipt(key, "EXECUTING"))
         val receipt = try {
             check(command.mode == mode) { "采集模式不匹配，请更新 App 和采集服务器" }
-            start()
+            val restarting = command.action == "RESTART"
+            if (restarting) {
+                prepareRestart {
+                    val latest = readControl()
+                    current(command, latest) && !latest.stopRequired && latest.releaseComplete
+                }
+                val ready = readControl()
+                if (!current(command, ready) || ready.stopRequired || !ready.releaseComplete) {
+                    stop()
+                    return
+                }
+            }
+            start(restarting)
             DeviceCommandReceipt(key, "APPLIED")
         } catch (error: CancellationException) {
             throw error

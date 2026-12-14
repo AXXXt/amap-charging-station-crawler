@@ -427,7 +427,8 @@ dialog .form-error { color: var(--danger); }
 .device-table .number strong { font-size: 18px; font-weight: 600; }
 .device-table .state { font-size: 13px; }
 .device-table tbody tr:hover { background: #fafbfd; }
-.device-actions { display: flex; gap: 6px; }
+.device-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.device-restart { color: var(--ink); border-color: var(--control); white-space: nowrap; }
 .device-actions button { min-width: 58px; min-height: 32px; font-size: 13px; padding-inline: 10px; }
 .device-start { color: var(--accent); border-color: var(--control); }
 .device-stop { color: var(--danger); border-color: var(--danger-border); }

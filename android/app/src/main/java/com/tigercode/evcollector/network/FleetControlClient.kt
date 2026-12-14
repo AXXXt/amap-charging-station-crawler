@@ -26,6 +26,7 @@ internal fun collectorCapabilities(context: Context): Map<String, Any> = mapOf(
     "model" to Build.MODEL,
     "fleetStopSupported" to true,
     "remoteDeviceControl" to 1,
+    "remoteMapRestart" to 1,
     "nonformalPileDetails" to 1,
     "nonformalMode" to AppPreferences.isNonformalMode(context),
     "collectionRunning" to AppPreferences.isScanning(context),

@@ -10,12 +10,16 @@ class DeviceCommandProcessorTest {
         var control = FleetControlDto(supported = true, stopGeneration = 2, releaseComplete = true, deviceCommand = command)
         var receipt: DeviceCommandReceipt? = null
         var starts = 0
+        var preparations = 0
+        var preservingMode = false
+        var onPrepare: () -> Unit = {}
         var stops = 0
         val receipts = mutableListOf<String>()
         var onStop: () -> Unit = {}
         var onStart: () -> Unit = {}
         fun processor() = DeviceCommandProcessor(mode, { "server|device" }, { receipt }, { receipt = it },
-            { control }, { stops++; onStop() }, { starts++; onStart() }, { c, status, _ -> receipts.add("${c.commandId}:$status") })
+            { control }, { stops++; onStop() }, { preserve -> preservingMode = preserve; starts++; onStart() }, { c, status, _ -> receipts.add("${c.commandId}:$status") },
+            prepareRestart = { allowed -> preparations++; assertTrue(allowed()); onPrepare() })
     }
 
     @Test fun bothPlatformModesStartAndAcknowledgeExactlyOnce() = runBlocking {
@@ -107,5 +111,61 @@ class DeviceCommandProcessorTest {
         device.processor().apply(device.control.copy(deviceCommand = device.command.copy(status = "APPLIED")))
         assertEquals(0, device.starts)
         assertEquals(0, device.stops)
+    }
+
+    @Test fun restartPreparesMapOncePreservesModeAndOnlyResendsLostReceipt() = runBlocking {
+        for (mode in listOf("DEVICE_DISPATCH", "PRIORITY_DETAIL")) {
+            val device = Device(mode)
+            device.control = device.control.copy(deviceCommand = device.command.copy(action = "RESTART"))
+            val processor = device.processor()
+            processor.apply(device.control)
+            processor.apply(device.control)
+            assertEquals(1, device.preparations)
+            assertEquals(1, device.starts)
+            assertTrue(device.preservingMode)
+            assertEquals(listOf("11:APPLIED", "11:APPLIED"), device.receipts)
+        }
+    }
+
+    @Test fun restartWaitsForBothReleaseBarriers() = runBlocking {
+        val device = Device()
+        device.control = device.control.copy(deviceCommand = device.command.copy(action = "RESTART", releaseComplete = false))
+        device.processor().apply(device.control)
+        assertEquals(0, device.starts)
+        assertEquals(0, device.preparations)
+        assertTrue(device.receipts.isEmpty())
+    }
+
+    @Test fun stopArrivingWhileMapClosesPreventsReopenAndServiceStart() = runBlocking {
+        val device = Device()
+        device.control = device.control.copy(deviceCommand = device.command.copy(action = "RESTART"))
+        device.onPrepare = { device.control = device.control.copy(stopRequired = true,
+            deviceCommand = device.command.copy(commandId = 12, action = "STOP")) }
+        device.processor().apply(device.control)
+        assertEquals(1, device.preparations)
+        assertEquals(0, device.starts)
+        assertTrue(device.receipts.isEmpty())
+    }
+
+    @Test fun shizukuFailureDoesNotStartAndIsNotAutomaticallyRetried() = runBlocking {
+        val device = Device()
+        device.control = device.control.copy(deviceCommand = device.command.copy(action = "RESTART"))
+        device.onPrepare = { error("Shizuku 未授权") }
+        val processor = device.processor()
+        processor.apply(device.control)
+        processor.apply(device.control)
+        assertEquals(0, device.starts)
+        assertEquals(1, device.preparations)
+        assertEquals(listOf("11:FAILED", "11:FAILED"), device.receipts)
+    }
+
+    @Test fun interruptedRestartDoesNotRepeatMapControl() = runBlocking {
+        val device = Device()
+        device.control = device.control.copy(deviceCommand = device.command.copy(action = "RESTART"))
+        device.receipt = DeviceCommandReceipt("server|device|2|11", "EXECUTING")
+        device.processor().apply(device.control)
+        assertEquals(0, device.preparations)
+        assertEquals(0, device.starts)
+        assertEquals(listOf("11:FAILED"), device.receipts)
     }
 }

@@ -70,13 +70,16 @@ def snapshot(conn, device):
     allowed = row['allowed_generation'] if row else 0
     stopped = row['stopped_generation'] if row else 0
     command = device_control.active(conn, device['id'], state['generation'])
-    individual_stop = bool(command and command['action'] == 'STOP')
+    individual_stop = bool(command and (command['action'] == 'STOP' or
+        command['action'] == 'RESTART' and command['status'] == 'FAILED'))
+    restart_pending = bool(command and command['action'] == 'RESTART' and command['status'] == 'QUEUED')
     return {
         'supported': True,
         'stopGeneration': state['generation'],
         'stopRequired': allowed < state['generation'] or individual_stop,
         'fleetStopRequired': allowed < state['generation'],
         'deviceStopRequired': individual_stop,
+        'restartPending': restart_pending,
         'deviceCommand': device_control.payload(command),
         'stoppedGeneration': stopped,
         'releaseComplete': bool(state['release_complete']) and (command is None or bool(command['release_complete'])),

@@ -1082,7 +1082,7 @@ class MonitorNameReviewRequest(BaseModel):
 
 class MonitorDeviceCommandRequest(BaseModel):
     requestId: str
-    action: Literal["START", "STOP"]
+    action: Literal["START", "STOP", "RESTART"]
 
 
 class DeviceCommandAckRequest(BaseModel):
@@ -2126,7 +2126,7 @@ def mobile_config(authorization: Optional[str] = Header(None)):
     device = _require_mobile_device(authorization)
     control = _fleet_snapshot(device)
     return {
-        "scanEnabled": not control["stopRequired"] and control["releaseComplete"],
+        "scanEnabled": not control["stopRequired"] and control["releaseComplete"] and not control["restartPending"],
         "ruleVersion": "1.0.0",
         "pollIntervalSeconds": 5,
         "leaseSeconds": MOBILE_LEASE_SECONDS,
@@ -2348,6 +2348,8 @@ def collector_monitor_device_command(device_id: str, request: MonitorDeviceComma
                     capabilities = {}
                 if not isinstance(capabilities, dict) or capabilities.get("remoteDeviceControl") != 1:
                     raise HTTPException(409, detail="DEVICE_APP_UPGRADE_REQUIRED")
+                if request.action == "RESTART" and capabilities.get("remoteMapRestart") != 1:
+                    raise HTTPException(409, detail="DEVICE_RESTART_UPGRADE_REQUIRED")
                 state = conn.execute("SELECT * FROM fleet_control WHERE id=1").fetchone()
                 if not state["release_complete"]:
                     raise HTTPException(409, detail="STOP_RELEASE_IN_PROGRESS")
@@ -2369,7 +2371,13 @@ def collector_monitor_device_command(device_id: str, request: MonitorDeviceComma
                     finally:
                         mysql.close()
                     device_control.record_mysql_release(conn, command["id"], counts)
-                return {"command": device_control.finish_stop(conn, command["id"], _mobile_utc())}
+                result = device_control.finish_stop(conn, command["id"], _mobile_utc())
+                if request.action == "RESTART":
+                    with conn:
+                        conn.execute("INSERT INTO fleet_device_control(device_id,allowed_generation) VALUES(?,?) "
+                                     "ON CONFLICT(device_id) DO UPDATE SET allowed_generation=excluded.allowed_generation",
+                                     (device_id, state["generation"]))
+                return {"command": result}
             finally:
                 conn.close()
     except device_control.DeviceControlError as error:
@@ -2469,6 +2477,8 @@ def mobile_claim_task(
         control = _fleet_snapshot(device)
         if control["stopRequired"] or not control["releaseComplete"]:
             return {"task": None, "reason": "FLEET_STOPPED", "fleetControl": control}
+        if control["restartPending"]:
+            return {"task": None, "reason": "DEVICE_RESTARTING", "fleetControl": control}
         return _mobile_claim_allowed(request, device)
 
 

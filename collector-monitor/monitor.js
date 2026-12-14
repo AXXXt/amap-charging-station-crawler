@@ -692,7 +692,7 @@ function shortDeviceId(id = '') {
 
 function commandDescription(command) {
   if (!command || command.status === 'CANCELLED') return '';
-  const action = command.action === 'START' ? '启动' : '停止';
+  const action = { START: '启动', STOP: '停止', RESTART: '重新启动' }[command.action] || command.action;
   return ({ QUEUED: `${action}指令已发送，等待设备执行`, APPLIED: `${action}已执行 · ${at(heartbeatSeconds(command.acknowledgedAt))}`,
     FAILED: `${action}失败：${command.error || '请查看手机端日志'}` })[command.status] || '';
 }
@@ -791,14 +791,17 @@ function renderDevices(view, ingestion, operations) {
     const current = deviceRequests.get(id);
     const actions = element('div', null, 'device-actions');
     const unsupported = !device?.remoteControlSupported || !modes[platform];
-    for (const action of ['START', 'STOP']) {
+    for (const action of ['START', 'STOP', 'RESTART']) {
       const retry = current?.unknown && current.action === action;
-      const button = element('button', retry ? `重试${action === 'START' ? '开始' : '停止'}` : action === 'START' ? '开始' : '停止', action === 'STOP' ? 'device-stop' : 'device-start');
+      const label = { START: '开始', STOP: '停止', RESTART: '重新启动' }[action];
+      const button = element('button', retry ? `重试${label}` : label, action === 'STOP' ? 'device-stop' : action === 'RESTART' ? 'device-restart' : 'device-start');
       button.type = 'button'; button.dataset.action = action;
       button.disabled = !connected || previewMode || snapshot?.stopDisabled || unsupported || sendingStop || Boolean(current?.sending)
-        || Boolean(current?.unknown && current.action !== action) || snapshot?.operations?.fleet?.releaseComplete === false;
-      button.setAttribute('aria-label', `${action === 'START' ? '开始' : '停止'}${phone?.name || device?.name || ''}的${platformNames[platform] || ''}采集`);
+        || Boolean(current?.unknown && current.action !== action) || snapshot?.operations?.fleet?.releaseComplete === false
+        || action === 'RESTART' && !device?.restartSupported;
+      button.setAttribute('aria-label', `${label}${phone?.name || device?.name || ''}的${platformNames[platform] || ''}采集`);
       button.title = previewMode ? '预览模式，不能控制设备' : unsupported ? '请先升级手机端 App' : action === 'START' ? `开始${modes[platform]}${isOnline(device) ? '' : '，等待设备联网后执行'}` : '仅停止此采集客户端并释放它的在途任务';
+      if (action === 'RESTART') button.title = !device?.restartSupported ? '请先升级手机端 App 以支持重新启动' : '释放当前任务，通过 Shizuku 关闭并重新打开地图，保留当前采集模式继续采集';
       button.addEventListener('click', () => sendDeviceCommand(id, action));
       actions.append(button);
     }
@@ -843,8 +846,8 @@ async function sendDeviceCommand(id, action) {
     if (!error.status || error.status >= 500) pending.unknown = true;
     else {
       deviceRequests.delete(id);
-      const errors = { DEVICE_APP_UPGRADE_REQUIRED: '请先升级手机端 App', STOP_RELEASE_IN_PROGRESS: '正在释放全停任务，请稍后重试',
-        DEVICE_RELEASE_IN_PROGRESS_RETRY_PREVIOUS_REQUEST: '上一条停采指令仍在释放任务，请重试停止', REQUEST_ID_CONFLICT: '指令编号冲突，请刷新',
+      const errors = { DEVICE_APP_UPGRADE_REQUIRED: '请先升级手机端 App', DEVICE_RESTART_UPGRADE_REQUIRED: '请先升级手机端 App 以支持重新启动', STOP_RELEASE_IN_PROGRESS: '正在释放全停任务，请稍后重试',
+        DEVICE_RELEASE_IN_PROGRESS_RETRY_PREVIOUS_REQUEST: '上一条指令仍在释放任务，请重试原指令', REQUEST_ID_CONFLICT: '指令编号冲突，请刷新',
         UNKNOWN_DEVICE_PLATFORM: '设备平台尚未识别，暂不能启停' };
       deviceFeedback.set(id, error.status === 401 ? '登录已失效，请重新登录' : errors[error.message] || '指令提交失败，请刷新后重试');
     }

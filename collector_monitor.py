@@ -853,6 +853,7 @@ def read_operations(conn, now=None, outcome=None, device_id=None, before=None, l
                         "recoveryEnabled": capabilities.get("deepSeekRecoveryEnabled"),
                         "stopSupported": capabilities.get("fleetStopSupported") is True,
                         "remoteControlSupported": capabilities.get("remoteDeviceControl") == 1,
+                        "restartSupported": capabilities.get("remoteMapRestart") == 1,
                         "collectionMode": capabilities.get("collectionMode"),
                         "runRequested": capabilities.get("collectionRunning"),
                         "accessibilityConnected": capabilities.get("accessibilityConnected"),

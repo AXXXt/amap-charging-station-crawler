@@ -16,7 +16,7 @@ const testMonitorKey = 'offline-test-monitor-key';
 
 // Execute the complete shipped script with DOM events and a strictly offline API.
 // Do not replace render(), request(), or any command/state management function.
-function createHarness({ firstStop = 'success', platform = 'BAIDU', unclassifiedSnapshots = null, hash = '', extraRoute } = {}) {
+function createHarness({ firstStop = 'success', restartSupported = true, platform = 'BAIDU', unclassifiedSnapshots = null, hash = '', extraRoute } = {}) {
   let document;
   class Element {
     constructor(tag = 'div') {
@@ -80,7 +80,7 @@ function createHarness({ firstStop = 'success', platform = 'BAIDU', unclassified
     checkedAt: Math.floor(Date.now() / 1000), recovery: null,
     fleet: { generation: 0, releaseComplete: true, allowedDevices: 1, pending: 0, acknowledged: 0 },
     devices: [{ id: deviceId, name: 'Offline phone', platform, appVersion: '0.1.75',
-      heartbeatAt: new Date().toISOString(), status: 'IDLE', remoteControlSupported: true,
+      heartbeatAt: new Date().toISOString(), status: 'IDLE', remoteControlSupported: true, restartSupported,
       stopRequired: command?.action === 'STOP', stopAcknowledged: command?.status === 'APPLIED',
       command: command ? { ...command } : null }],
   } });
@@ -229,4 +229,25 @@ test('completion dialog follows the submitted job even when another review is la
   await app.refresh(); await flush();
   assert.equal(app.ids.get('station-list-dialog').open, false);
   assert.equal(checked.length, callsAtClose);
+});
+
+
+test('RESTART sends a dedicated command and waits for a real device receipt', async () => {
+  const app = createHarness();
+  await app.login();
+  assert.equal(app.button('RESTART').textContent, '重新启动');
+  await app.click('RESTART');
+  assert.equal(app.posts[0].action, 'RESTART');
+  assert.match(app.row().textContent, /重新启动指令已发送，等待设备执行/);
+  app.acknowledge(); await app.refresh();
+  assert.match(app.row().textContent, /重新启动已执行/);
+});
+
+test('RESTART stays disabled on an old client while START and STOP remain available', async () => {
+  const app = createHarness({ restartSupported: false });
+  await app.login();
+  assert.equal(app.button('RESTART').disabled, true);
+  assert.equal(app.button('START').disabled, false);
+  assert.equal(app.button('STOP').disabled, false);
+  assert.equal(app.posts.length, 0);
 });

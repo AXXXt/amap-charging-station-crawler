@@ -69,7 +69,7 @@ def begin(conn, device, platform, action, request_id, generation, now):
         cursor = conn.execute("""INSERT INTO collector_device_command
             (device_id, request_id, action, mode, fleet_generation, release_complete, requested_at)
             VALUES(?,?,?,?,?,?,?)""", (device['id'], request_id, action, MODES[platform], generation,
-                                      int(action != 'STOP'), now))
+                                      int(action not in {'STOP', 'RESTART'}), now))
     return conn.execute('SELECT * FROM collector_device_command WHERE id=?', (cursor.lastrowid,)).fetchone()
 
 
@@ -125,7 +125,7 @@ def acknowledge(conn, device, command_id, status, error, now, fleet):
         raise DeviceControlError('COMMAND_SUPERSEDED')
     if not row['release_complete'] or not fleet['releaseComplete']:
         raise DeviceControlError('COMMAND_RELEASE_IN_PROGRESS')
-    if row['action'] == 'START' and fleet['stopRequired']:
+    if row['action'] in {'START', 'RESTART'} and fleet['stopRequired'] and row['status'] == 'QUEUED':
         raise DeviceControlError('FLEET_STOPPED')
     if row['status'] in {'APPLIED', 'FAILED'}:
         return payload(row)

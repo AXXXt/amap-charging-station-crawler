@@ -1,14 +1,18 @@
 """Offline tests: stop/release barrier, stale leases, and manual device resume."""
 import os
+from pathlib import Path
+import tempfile
 import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from fastapi import HTTPException
 import api_server
 import fleet_control
+import cross_platform_monitor as supplements
+import test_cross_platform_monitor as cross_tests
 from test_mobile_dispatch import MobileDispatchTests
 
 
@@ -136,6 +140,150 @@ class FleetStopTests(unittest.TestCase):
                 self.assertFalse(entered.wait(0.15))
             pending.result(timeout=3)
         self.assertTrue(entered.is_set())
+
+
+class _ReleaseCursor(cross_tests.Cursor):
+    """Translate table discovery; state transitions execute as real SQL."""
+    def execute(self, sql, args=()):
+        if sql.startswith('SELECT 1 FROM information_schema.tables '):
+            sql = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=%s"
+        return super().execute(sql, args)
+
+
+class _ReleaseConnection(cross_tests.Connection):
+    def cursor(self):
+        return _ReleaseCursor(self.raw)
+
+
+class SupplementRestartReleaseTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.conn = _ReleaseConnection(str(Path(temporary.name) / 'supplement.sqlite'))
+        self.addCleanup(self.conn.close)
+        self.conn.raw.create_function('GREATEST', 2, max)
+        self.conn.raw.executescript(cross_tests.SCHEMA)
+        self.now = '2026-12-14 04:00:00'
+        self.stamp = supplements.unix_time(self.now)
+        self.owner = 'restart-device'
+        for batch, scope in ((10, 'BAIDU_MIN240_499'), (11, 'AMAP_MIN240_647')):
+            self.conn.raw.execute("INSERT INTO station_monitor_batch(id,status,scope_key,current_round) VALUES(?,'ACTIVE',?,2)",
+                                  (batch, scope))
+            # Supplement reclaim must also work after the original round completed.
+            self.conn.raw.execute("INSERT INTO station_monitor_round(id,batch_id,round_no,status) VALUES(?,?,1,'COMPLETED')",
+                                  (batch * 10, batch))
+        self.conn.raw.execute("INSERT INTO station_monitor_dispatch_turn VALUES('AMAP_MIN240_647','PRIMARY',?)", (self.now,))
+        self.conn.commit()
+
+    def seed(self, name, status=2, owner=None, attempt=1, target='AMAP_MIN240_647'):
+        batch = 10 if target == 'AMAP_MIN240_647' else 11
+        origin = 'origin-' + name
+        self.conn.raw.execute(
+            "INSERT INTO station_monitor_task(local_task_id,batch_id,round_id,round_no,source_key,amap_poi_id,"
+            "station_name,status,attempt,result_summary) VALUES(?,?,?,1,?,?,?,'COMPLETED',1,'saved-original')",
+            (origin, batch, batch * 10, 'source-' + name, 'poi-' + name, 'Station ' + name))
+        self.conn.raw.execute(
+            "INSERT INTO site_exploration_charging_station_dynamic_history(task_id,source_key,current_price) VALUES(?,?,?)",
+            (origin, 'source-' + name, '0.80'))
+        values = {
+            'local_task_id': 'XPL-' + name, 'origin_task_id': origin,
+            'origin_batch_id': batch, 'origin_round_id': batch * 10, 'target_scope_key': target,
+            'reason': 'NO_VALID_RESULT', 'status': status, 'attempt': attempt, 'max_attempts': 1,
+            'lease_device_id': self.owner if owner is None else owner, 'lease_token': 'old-' + name,
+            'lease_expires_at': self.stamp + 600, 'available_at': self.stamp - 100,
+            'started_at': self.stamp - 30, 'finished_at': self.stamp - 10,
+            'deadline_at': self.stamp + 3600, 'last_error': 'old-error',
+            'progress': '{"diagnostic":"preserve"}', 'result_summary': '{"old":true}',
+            'created_at': self.stamp - 200, 'updated_at': self.stamp - 30,
+        }
+        self.conn.raw.execute(
+            'INSERT INTO station_monitor_supplement_task (' + ','.join(values) + ') VALUES (' +
+            ','.join('?' for _ in values) + ')', tuple(values.values()))
+        self.conn.commit()
+        return values['local_task_id']
+
+    def rows(self):
+        return {row['local_task_id']: dict(row) for row in self.conn.raw.execute(
+            'SELECT * FROM station_monitor_supplement_task ORDER BY id')}
+
+    def protected_rows(self):
+        return {table: [dict(row) for row in self.conn.raw.execute('SELECT * FROM ' + table)] for table in (
+            'station_monitor_batch', 'station_monitor_round', 'station_monitor_task',
+            'station_monitor_dispatch_turn', 'site_exploration_charging_station_dynamic_history')}
+
+    def test_restart_refunds_only_selected_active_leases_and_preserves_identity_history(self):
+        selected = [self.seed('leased', status=1), self.seed('running', status=2)]
+        for name, status, owner in (('other', 2, 'other-device'), ('pending', 0, self.owner),
+                                    ('completed', 3, self.owner), ('failed', 4, self.owner)):
+            self.seed(name, status=status, owner=owner)
+        before, protected = self.rows(), self.protected_rows()
+        counts = fleet_control.release_mysql_leases(self.conn, self.now, self.owner, refund_supplements=True)
+        self.assertEqual({'station_monitor_task': 0, 'henan_heavy_truck_charging_station_task': 0,
+                          'station_monitor_supplement_task': 2}, counts)
+        for task_id, row in self.rows().items():
+            if task_id not in selected:
+                self.assertEqual(before[task_id], row)
+                continue
+            for field, value in {'status': 0, 'attempt': 0, 'lease_device_id': '', 'lease_token': '',
+                                 'lease_expires_at': 0, 'started_at': 0, 'finished_at': 0,
+                                 'available_at': self.stamp, 'result_summary': '{}', 'updated_at': self.stamp,
+                                 'last_error': 'DEVICE_RESTART_RELEASED'}.items():
+                self.assertEqual(value, row[field], (task_id, field))
+            for field in ('id', 'local_task_id', 'origin_task_id', 'origin_batch_id', 'origin_round_id',
+                          'target_scope_key', 'reason', 'max_attempts', 'deadline_at', 'progress', 'created_at'):
+                self.assertEqual(before[task_id][field], row[field], (task_id, field))
+        self.assertEqual(protected, self.protected_rows())
+
+    def test_repeat_restart_release_is_idempotent_and_attempt_never_negative(self):
+        self.seed('normal')
+        self.seed('zero-attempt', status=1, attempt=0)
+        first = fleet_control.release_mysql_leases(self.conn, self.now, self.owner, refund_supplements=True)
+        self.assertEqual(2, first['station_monitor_supplement_task'])
+        before = self.rows()
+        repeated = fleet_control.release_mysql_leases(self.conn, '2026-12-14 04:01:00', self.owner, refund_supplements=True)
+        self.assertEqual(0, repeated['station_monitor_supplement_task'])
+        self.assertEqual(before, self.rows())
+        self.assertTrue(all(row['attempt'] == 0 for row in before.values()))
+
+    def test_released_supplement_can_be_claimed_again_once_in_both_directions(self):
+        expected = {scope: self.seed(scope, target=scope) for scope in ('AMAP_MIN240_647', 'BAIDU_MIN240_499')}
+        protected = self.protected_rows()
+        fleet_control.release_mysql_leases(self.conn, self.now, self.owner, refund_supplements=True)
+        for scope, task_id in expected.items():
+            with self.subTest(scope=scope), self.conn.cursor() as cursor:
+                claimed = supplements.claim(cursor, {'id': self.owner}, scope, self.now, 'new-' + scope)
+                self.assertEqual(task_id, claimed['local_task_id'])
+                self.assertEqual(('LEASED', 1, 1), tuple(claimed[key] for key in ('status', 'attempt', 'max_attempts')))
+                self.assertEqual('new-' + scope, claimed['lease_token'])
+                self.assertIsNone(supplements.claim(cursor, {'id': 'other-device'}, scope, self.now, 'must-not-claim'))
+        self.conn.commit()
+        self.assertEqual(protected, self.protected_rows())
+
+    def test_stop_keeps_single_attempt_supplements_terminal_and_device_filtered(self):
+        selected = self.seed('selected')
+        other = self.seed('other', owner='other-device')
+        terminal = self.seed('terminal', status=3)
+        before = self.rows()
+        counts = fleet_control.release_mysql_leases(self.conn, self.now, self.owner)
+        self.assertEqual(1, counts['station_monitor_supplement_task'])
+        after = self.rows()
+        self.assertEqual((4, 1, 'FLEET_STOP_RELEASED'), tuple(after[selected][key] for key in ('status', 'attempt', 'last_error')))
+        for task_id in (other, terminal):
+            self.assertEqual(before[task_id], after[task_id])
+
+    def test_global_stop_still_terminates_both_devices_without_refund(self):
+        self.seed('selected', status=1)
+        self.seed('other', owner='other-device')
+        counts = fleet_control.release_mysql_leases(self.conn, self.now)
+        self.assertEqual(2, counts['station_monitor_supplement_task'])
+        self.assertTrue(all((row['status'], row['attempt']) == (4, 1) for row in self.rows().values()))
+
+    def test_supplement_refund_cannot_be_requested_without_a_selected_device(self):
+        conn = MagicMock()
+        with self.assertRaisesRegex(ValueError, 'SUPPLEMENT_REFUND_REQUIRES_DEVICE'):
+            fleet_control.release_mysql_leases(conn, self.now, refund_supplements=True)
+        conn.cursor.assert_not_called()
+        conn.commit.assert_not_called()
 
 
 if __name__ == '__main__':

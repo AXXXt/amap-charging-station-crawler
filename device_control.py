@@ -83,10 +83,10 @@ def cancel_for_fleet_stop(conn):
         conn.execute("UPDATE collector_device_command SET status='CANCELLED', release_complete=1 WHERE status <> 'CANCELLED'")
 
 
-def release_mysql_leases(conn, device_id, now):
+def release_mysql_leases(conn, device_id, now, *, refund_supplements=False):
     # Reuse the established release semantics, with an explicit device filter on every update.
     import fleet_control
-    return fleet_control.release_mysql_leases(conn, now, device_id=device_id)
+    return fleet_control.release_mysql_leases(conn, now, device_id=device_id, refund_supplements=refund_supplements)
 
 
 def record_mysql_release(conn, command_id, counts):

@@ -111,12 +111,14 @@ def begin_stop(conn, request_id, device_id, now):
     return None
 
 
-def release_mysql_leases(conn, now, device_id=None):
-    """Return active tasks to their queue without consuming a retry.
+def release_mysql_leases(conn, now, device_id=None, *, refund_supplements=False):
+    """Release active tasks, refunding single-attempt supplements only for restart.
 
     Table existence is checked for installations using only one queue type.
     Existing observations/results and terminal tasks are untouched.
     """
+    if refund_supplements and not device_id:
+        raise ValueError('SUPPLEMENT_REFUND_REQUIRES_DEVICE')
     counts = {}
     tables = ('station_monitor_task', 'henan_heavy_truck_charging_station_task', 'station_monitor_supplement_task')
     try:
@@ -127,15 +129,24 @@ def release_mysql_leases(conn, now, device_id=None):
                     counts[table] = 0
                     continue
                 if table == 'station_monitor_supplement_task':
-                    # A supplemental lease is a single attempt even when stopped.
-                    # Never refund/requeue it or turn it into a reverse transfer.
                     from cross_platform_monitor import unix_time
                     stamp = unix_time(now)
-                    cursor.execute(
-                        "UPDATE " + table + " SET status=4,lease_device_id='',lease_token='',lease_expires_at=0, "
-                        "finished_at=%s,updated_at=%s,last_error='FLEET_STOP_RELEASED' "
-                        "WHERE status IN (1,2)" + (" AND lease_device_id=%s" if device_id else ""),
-                        (stamp,stamp,device_id) if device_id else (stamp,stamp))
+                    if refund_supplements:
+                        # Restart returns only this device's interrupted one-shot lease.
+                        # CASE avoids unsigned subtraction underflow for attempt=0.
+                        cursor.execute(
+                            "UPDATE " + table + " SET status=0,attempt=CASE WHEN attempt>0 THEN attempt-1 ELSE 0 END, "
+                            "lease_device_id='',lease_token='',lease_expires_at=0,started_at=0,finished_at=0, "
+                            "available_at=%s,result_summary='{}',updated_at=%s,last_error='DEVICE_RESTART_RELEASED' "
+                            "WHERE status IN (1,2) AND lease_device_id=%s",
+                            (stamp,stamp,device_id))
+                    else:
+                        # STOP/global stop still consumes the single supplemental attempt.
+                        cursor.execute(
+                            "UPDATE " + table + " SET status=4,lease_device_id='',lease_token='',lease_expires_at=0, "
+                            "finished_at=%s,updated_at=%s,last_error='FLEET_STOP_RELEASED' "
+                            "WHERE status IN (1,2)" + (" AND lease_device_id=%s" if device_id else ""),
+                            (stamp,stamp,device_id) if device_id else (stamp,stamp))
                 # Recovery tasks must remain on their FAILED recovery queue.
                 elif table == 'henan_heavy_truck_charging_station_task':
                     cursor.execute(

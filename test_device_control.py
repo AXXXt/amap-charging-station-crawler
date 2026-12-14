@@ -263,7 +263,61 @@ class DeviceControlTests(unittest.TestCase):
         for sql, params in updates:
             self.assertIn('AND lease_device_id=%s', sql)
             self.assertEqual(self.ids['BD-one'], params[-1])
+        supplement_sql = next(sql for sql, _ in updates if sql.startswith('UPDATE station_monitor_supplement_task '))
+        self.assertIn('SET status=4,', supplement_sql)
+        self.assertNotIn('attempt=', supplement_sql)
         conn.commit.assert_called_once()
+
+    def test_api_refunds_mysql_supplements_only_for_restart(self):
+        now = '2026-12-14 04:00:00'
+        with patch.object(api_server, '_mysql_configured', return_value=True), \
+             patch.object(api_server, '_henan_mysql_conn') as connect, \
+             patch.object(api_server, '_henan_mysql_utcnow', return_value=now), \
+             patch.object(device_control, 'release_mysql_leases', return_value={}) as release:
+            for action in ('START', 'STOP', 'RESTART'):
+                with self.subTest(action=action):
+                    connect.reset_mock()
+                    release.reset_mock()
+                    self.command('BD-one', action, 'mysql-' + action)
+                    if action == 'START':
+                        connect.assert_not_called()
+                        release.assert_not_called()
+                    else:
+                        release.assert_called_once_with(connect.return_value, self.ids['BD-one'], now,
+                                                        refund_supplements=action == 'RESTART')
+                        connect.return_value.close.assert_called_once()
+
+    def test_restart_mysql_release_propagates_device_filter_and_unsigned_safe_refund(self):
+        conn = MagicMock()
+        cursor = conn.cursor.return_value.__enter__.return_value
+        cursor.fetchone.return_value = {'exists': 1}
+        cursor.rowcount = 1
+        device_control.release_mysql_leases(conn, self.ids['BD-one'], '2026-12-14 04:00:00',
+                                           refund_supplements=True)
+        updates = [(args[0], args[1]) for args, _ in cursor.execute.call_args_list if args[0].startswith('UPDATE ')]
+        for sql, params in updates:
+            self.assertIn('AND lease_device_id=%s', sql)
+            self.assertEqual(self.ids['BD-one'], params[-1])
+        sql = next(sql for sql, _ in updates if sql.startswith('UPDATE station_monitor_supplement_task '))
+        self.assertIn('SET status=0,attempt=CASE WHEN attempt>0 THEN attempt-1 ELSE 0 END', sql)
+        self.assertNotIn('GREATEST(', sql)
+        self.assertIn("result_summary='{}'", sql)
+        conn.commit.assert_called_once()
+
+    def test_retry_restart_keeps_one_mysql_refund_receipt(self):
+        with patch.object(api_server, '_mysql_configured', return_value=True), \
+             patch.object(api_server, '_henan_mysql_conn'), \
+             patch.object(device_control, 'release_mysql_leases', side_effect=[
+                 {'station_monitor_supplement_task': 1}, {'station_monitor_supplement_task': 0}]) as release:
+            first = self.command('BD-one', 'RESTART', 'mysql-retry')
+            repeated = self.command('BD-one', 'RESTART', 'mysql-retry')
+            self.assertEqual(first, repeated)
+            self.assertEqual(1, repeated['releasedTasks']['station_monitor_supplement_task'])
+            self.assertEqual(2, release.call_count)
+            self.assertTrue(all(call.kwargs['refund_supplements'] for call in release.call_args_list))
+            applied = self.ack('BD-one', first)
+            self.assertEqual(applied, self.command('BD-one', 'RESTART', 'mysql-retry'))
+            self.assertEqual(2, release.call_count)
 
 
 if __name__ == '__main__': unittest.main()

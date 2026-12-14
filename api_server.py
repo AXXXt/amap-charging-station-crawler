@@ -2367,7 +2367,8 @@ def collector_monitor_device_command(device_id: str, request: MonitorDeviceComma
                 if _mysql_configured():
                     mysql = _henan_mysql_conn()
                     try:
-                        counts = device_control.release_mysql_leases(mysql, device_id, _henan_mysql_utcnow())
+                        counts = device_control.release_mysql_leases(
+                            mysql, device_id, _henan_mysql_utcnow(), refund_supplements=request.action == "RESTART")
                     finally:
                         mysql.close()
                     device_control.record_mysql_release(conn, command["id"], counts)

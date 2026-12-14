@@ -75,6 +75,7 @@ class MonitorClaimTariffTests(unittest.TestCase):
         mocks.enter_context(patch.object(api_server, "_fleet_snapshot", return_value={
             "stopRequired": False,
             "releaseComplete": True,
+            "restartPending": False,
         }))
         self.claim_task = mocks.enter_context(patch.object(
             api_server.monitor_scheduler, "claim", return_value=(self.task, "MONITOR_CLAIMED"),

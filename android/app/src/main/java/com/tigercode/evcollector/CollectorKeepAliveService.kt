@@ -209,8 +209,8 @@ class CollectorKeepAliveService : Service() {
                         8_000L
                     }
                     is SyncOutcome.SliderRestart -> {
-                        AppPreferences.setRemoteStatus(this@CollectorKeepAliveService, "滑块验证恢复", outcome.message)
-                        updateNotification("滑块验证，暂停并重启高德")
+                        AppPreferences.setRemoteStatus(this@CollectorKeepAliveService, "高德地图恢复", outcome.message)
+                        updateNotification(outcome.message)
                         waitingToastShown = false
                         0L
                     }

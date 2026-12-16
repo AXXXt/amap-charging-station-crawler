@@ -273,7 +273,7 @@ class MainActivity : AppCompatActivity() {
                 is SyncOutcome.SliderRestart -> {
                     val recovery = com.tigercode.evcollector.engine.AmapSliderRecoveryController(this@MainActivity) { }
                     recovery.releasePendingLease()
-                    AppPreferences.setRemoteStatus(this@MainActivity, "滑块验证恢复", outcome.message)
+                    AppPreferences.setRemoteStatus(this@MainActivity, "高德地图恢复", outcome.message)
                     if (AppPreferences.isScanning(this@MainActivity)) {
                         CollectorKeepAliveService.resumeAfterCooldown(this@MainActivity)
                     }
@@ -573,7 +573,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun openAmap() {
         if (com.tigercode.evcollector.engine.AmapSliderRecoveryStore.blocksNewTask(this)) {
-            Toast.makeText(this, "滑块恢复中，请等待恢复结束，或先停止运行", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "高德地图恢复中，请等待恢复结束，或先停止运行", Toast.LENGTH_SHORT).show()
             return
         }
         if (ShizukuMapController.isBusy) {

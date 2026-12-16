@@ -130,9 +130,6 @@ class CollectionEngine(
     @Volatile
     private var collectedCount = 0
 
-    @Volatile
-    private var riskCooldownMs = 10 * 60 * 1000L
-
     private val batchTargetMin = 25
     private val batchTargetMax = 30
     private val batchCooldownMinMs = 5 * 60 * 1000L
@@ -148,14 +145,6 @@ class CollectionEngine(
 
     private val MAX_PRICE_CLICK_ATTEMPTS = 2
     private val MAX_TARGET_RESULT_SCROLLS = 1
-
-    private val riskPhrases = listOf(
-        "操作过于频繁",
-        "操作太频繁",
-        "请求过于频繁",
-        "访问过于频繁",
-        "您操作太快了",
-    )
 
     private val whitespaceRegex = Regex("\\s+")
 
@@ -333,7 +322,7 @@ class CollectionEngine(
                         continue
                     }
 
-                    checkPageRisk(service, snapshot)
+                    checkPageRisk(snapshot)
                     if (stopRequested) break
 
                     val cards = StationMatcher.visibleStationCards(snapshot)
@@ -497,7 +486,7 @@ class CollectionEngine(
                     } ?: break
                     continue
                 }
-                checkPageRisk(service, snapshot)
+                checkPageRisk(snapshot)
                 if (stopRequested) break
 
                 val match = StationMatcher.bestMatch(snapshot, requestedName, address)
@@ -657,7 +646,7 @@ class CollectionEngine(
                     } ?: break
                     continue
                 }
-                checkPageRisk(service, snapshot)
+                checkPageRisk(snapshot)
                 if (stopRequested) break
 
                 val match = StationMatcher.bestMatch(snapshot, requestedName, address)
@@ -1047,7 +1036,7 @@ class CollectionEngine(
             // Cached roots may describe the previous search or a moved card.
             val root = service.freshSnapshot()
             if (root != null) {
-                checkPageRisk(service, root)
+                checkPageRisk(root)
                 if (stopRequested) return null
                 val current = matchStationDetailEntry(root, stationName, address, listQuery, allowSuggestions)
                 val keyboardStillClosing = keyboardDismissRequested && service.inputMethodBounds().isNotEmpty()
@@ -1103,7 +1092,7 @@ class CollectionEngine(
         while (!stopRequested && SystemClock.elapsedRealtime() < deadline) {
             val root = service.freshSnapshot()
             if (root != null) {
-                checkPageRisk(service, root)
+                checkPageRisk(root)
                 if (stopRequested) return null
                 if (isNetworkErrorPage(root)) return root
                 if (isConfirmedStationDetail(root, stationName) &&
@@ -1135,7 +1124,7 @@ class CollectionEngine(
                 stationPageVisible = false
                 val root = service.freshSnapshot()
                 if (root != null) {
-                    checkPageRisk(service, root)
+                    checkPageRisk(root)
                     if (stopRequested || isNetworkErrorPage(root)) return
                     val observed = StationCardCapturePolicy.read(root, stationName)
                     if (observed != null) {
@@ -1206,7 +1195,7 @@ class CollectionEngine(
             if (stopRequested) return null
 
             val latest = service.freshSnapshot()
-            if (latest != null) checkPageRisk(service, latest)
+            if (latest != null) checkPageRisk(latest)
             if (stopRequested) return null
             val stillOnList = latest != null &&
                 matchStationDetailEntry(latest, stationName, address, listQuery, allowSuggestions) != null
@@ -1606,11 +1595,8 @@ class CollectionEngine(
             if (stopRequested) return false
             val root = service.freshSnapshot()
             if (root != null) {
-                // Preserve a human-verification page for the existing verification flow.
-                if (HumanVerificationDetector.find(collectPageText(root)) != null) {
-                    checkPageRisk(service, root)
-                    return false
-                }
+                // Check before navigating back or claiming a new task.
+                checkPageRisk(root)
                 if (AmapNavigationPolicy.isSearchSurface(root)) {
                     if (attempt > 0) AppPreferences.appendLog(context, "已确认恢复到搜索页面")
                     return true
@@ -1886,6 +1872,8 @@ class CollectionEngine(
             }
         } catch (error: CancellationException) {
             throw error
+        } catch (error: AmapSliderRestartException) {
+            throw error
         } catch (error: Throwable) {
             AppPreferences.appendLog(
                 context,
@@ -2102,14 +2090,14 @@ class CollectionEngine(
             if (service != null) {
                 val snapshot = service.snapshot()
                 if (snapshot != null) {
-                    val checked = checkPageRisk(service, snapshot)
+                    val checked = checkPageRisk(snapshot)
                     if (stopRequested) return null
                     if (checked !== snapshot) deadline = System.currentTimeMillis() + timeoutMs
                     if (predicate(checked)) return checked
                 }
                 val fresh = service.freshSnapshot()
                 if (fresh != null) {
-                    val checked = checkPageRisk(service, fresh)
+                    val checked = checkPageRisk(fresh)
                     if (stopRequested) return null
                     if (checked !== fresh) deadline = System.currentTimeMillis() + timeoutMs
                     if (predicate(checked)) return checked
@@ -2376,17 +2364,6 @@ class CollectionEngine(
     private fun isListEnd(root: NodeSnapshot): Boolean =
         listEndKeywords.any { it in collectPageText(root) }
 
-    private fun collectPageText(root: NodeSnapshot): String {
-        val values = mutableListOf<String>()
-        fun walk(node: NodeSnapshot) {
-            if (node.text.isNotBlank()) values.add(node.text)
-            if (node.contentDescription.isNotBlank()) values.add(node.contentDescription)
-            node.children.forEach { walk(it) }
-        }
-        walk(root)
-        return values.joinToString("\n")
-    }
-
     private fun mergePricePeriods(
         existing: List<PricePeriod>,
         incoming: List<PricePeriod>,
@@ -2562,26 +2539,21 @@ class CollectionEngine(
         delay(baseMs + Random.nextLong(0, span + 1))
     }
 
-    private fun hasRiskPhrase(root: NodeSnapshot): Boolean {
-        val pageText = collectPageText(root)
-        return riskPhrases.any { it in pageText }
-    }
-
-    private suspend fun checkPageRisk(service: ChargingAccessibilityService, root: NodeSnapshot): NodeSnapshot {
+    private fun checkPageRisk(root: NodeSnapshot): NodeSnapshot {
         if (stopRequested) throw CancellationException("采集已停止")
         val pageText = collectPageText(root)
-        if (AmapSliderRestartPolicy.isSliderChallenge(pageText)) {
+        val rateLimit = AmapSliderRestartPolicy.rateLimitPhrase(pageText)
+        if (rateLimit != null || AmapSliderRestartPolicy.isSliderChallenge(pageText)) {
             stopRequested = true
-            AmapSliderRecoveryStore.request(context)
-            val message = "检测到滑块验证，暂停并关闭高德，休息2分钟，打开后等待1分钟再采集"
-            AppPreferences.setRemoteStatus(context, "滑块验证恢复", message)
+            val error = AmapSliderRestartException(rateLimit ?: "滑块验证", rateLimited = rateLimit != null)
+            val message = error.message.orEmpty()
+            AppPreferences.setRemoteStatus(context, "高德地图恢复", message)
             AppPreferences.appendLog(context, message)
             emit(CollectionState.STOPPED, message, collectedCount, verificationStation)
-            throw AmapSliderRestartException(HumanVerificationDetector.find(pageText) ?: "滑块验证")
+            throw error
         }
         val verificationPhrase = HumanVerificationDetector.find(pageText)
         if (verificationPhrase != null) stopForHumanVerification(verificationPhrase, pageText)
-        if (hasRiskPhrase(root)) handleRiskPause(root)
         return root
     }
 
@@ -2669,7 +2641,7 @@ class CollectionEngine(
                 humanDelay(800L, 1500L)
                 return@repeat
             }
-            val checked = checkPageRisk(service, current)
+            val checked = checkPageRisk(current)
             if (!isNetworkErrorPage(checked)) return checked
 
             val clicked = service.clickNodeByText("刷新重试")
@@ -2685,36 +2657,6 @@ class CollectionEngine(
         }
         return null
     }
-
-    private suspend fun handleRiskPause(root: NodeSnapshot) {
-        val pageText = collectPageText(root)
-        val phrase = riskPhrases.firstOrNull { it in pageText } ?: "操作过于频繁"
-        emit(
-            CollectionState.ERROR,
-            "检测到风控提示($phrase)，暂停采集 ${riskCooldownMs / 1000} 秒",
-            collectedCount,
-            "",
-        )
-        AppPreferences.appendLog(context, "风控暂停: $phrase")
-        var elapsed = 0L
-        while (elapsed < riskCooldownMs) {
-            if (stopRequested) break
-            val step = 30_000L
-            delay(step)
-            elapsed += step
-            emit(
-                CollectionState.ERROR,
-                "风控冷却中，剩余 ${(riskCooldownMs - elapsed).coerceAtLeast(0L) / 1000} 秒",
-                collectedCount,
-                "",
-            )
-        }
-        if (!stopRequested) {
-            stopRequested = true
-            emit(CollectionState.STOPPED, "风控冷却结束，停止本次采集", collectedCount, "")
-        }
-    }
-
 
     private fun emit(
         state: CollectionState,

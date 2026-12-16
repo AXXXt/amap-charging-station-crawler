@@ -5,6 +5,56 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AmapSliderRestartPolicyTest {
+    @Test fun rateLimitTakesPrecedenceOverFeedbackLinkOnMi8Lite() {
+        val page = "访问被拒绝\n你的操作过于频繁，请稍后再试\n点我反馈 >"
+        assertEquals("点我反馈", HumanVerificationDetector.find(page))
+        assertEquals("操作过于频繁", Policy.rateLimitPhrase(page))
+        assertEquals(Policy.Decision.RESTART, Policy.afterRateLimitWait(page, 1))
+        assertEquals("操作过于频繁", Policy.rateLimitPhrase("你的操 作过于\n频繁，请稍后再试"))
+        assertEquals("请求过于频繁", Policy.rateLimitPhrase("请求过于频繁"))
+    }
+
+    @Test fun doNotMistakeVerificationOrFeedbackAloneForRateLimit() {
+        for (text in listOf("点我反馈 >", "访问被拒绝", "网络失败，请稍后再试", "账号已被封禁 操作过于频繁 点我反馈",
+            "操作过于频繁 安全验证", "操作过于频繁 请选择符合描述的图片 点我反馈", "操作过于频繁 滑块验证")) {
+            assertNull(text, Policy.rateLimitPhrase(text))
+        }
+        for (page in listOf("访问被拒绝", "安全验证", "操作过于频繁 账号异常", "操作过于频繁 滑块验证")) {
+            assertEquals(Policy.Decision.MANUAL, Policy.afterRateLimitWait(page, 1))
+        }
+    }
+
+    @Test fun rateLimitReopensImmediatelyAndWaitsTwoMinutesFromConfirmedLaunch() {
+        val requested = Policy.requested(7, rateLimited = true)
+        val opening = Policy.afterStop(100L, 7, requested.rateLimited)
+        assertEquals(Policy.Phase.REOPENING, opening.phase)
+        assertEquals(0L, Policy.remainingMs(opening, 100L))
+        assertEquals(opening, Policy.advance(opening, 999_999L))
+        val warming = Policy.afterOpen(2_000L, 7, opening.rateLimited)
+        assertTrue(warming.rateLimited)
+        assertEquals(120_000L, Policy.remainingMs(warming, 2_000L))
+        assertEquals(warming, Policy.restore(warming, 7))
+        assertEquals(Policy.requested(8, true), Policy.restore(warming, 8))
+        assertNotNull(Policy.advance(warming, 121_999L))
+        assertNull(Policy.advance(warming, 122_000L))
+    }
+
+    @Test fun rateLimitSwitchesOnlyIfStillBlockedAfterTwoRestarts() {
+        val page = "访问被拒绝 你的操作过于频繁，请稍后再试 点我反馈 >"
+        assertEquals(Policy.Decision.RESTART, Policy.onRateLimit(0))
+        assertEquals(Policy.Decision.RESTART, Policy.afterRateLimitWait(page, 1))
+        assertEquals(Policy.Decision.MANUAL, Policy.afterRateLimitWait("操作过于频繁 账号异常", 2))
+        assertEquals(Policy.Decision.SWITCH_TO_BAIDU, Policy.afterRateLimitWait(page, 2))
+        assertEquals(Policy.Decision.SWITCH_TO_BAIDU, Policy.onRateLimit(4))
+    }
+
+    @Test fun healthyHomeAfterSecondLaunchDoesNotResetBudget() {
+        for (count in 1..2) {
+            assertEquals(Policy.Decision.RESUME, Policy.afterRateLimitWait("高德地图 搜索地点 充电站", count))
+        }
+        assertEquals(Policy.Decision.SWITCH_TO_BAIDU, Policy.onRateLimit(2))
+    }
+
     @Test fun sliderAndRetryPageRequestRestartWithoutGesture() {
         listOf("请滑动下方滑块完成验证", "向右 拖动验证", "拖动滑块填充拼图", "请点我重试", "点击框体重试").forEach {
             assertTrue(it, Policy.isSliderChallenge(it))

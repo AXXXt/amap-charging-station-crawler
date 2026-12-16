@@ -1,5 +1,7 @@
 """Durable, per-client start/stop commands; all callers serialize with dispatch_guard."""
 import json
+import time
+import uuid
 
 
 class DeviceControlError(Exception):
@@ -31,7 +33,8 @@ def init_schema(conn):
         conn.execute('BEGIN IMMEDIATE')
         columns = {r[1] for r in conn.execute('PRAGMA table_info(collector_device_command)')}
         for name, spec in [('automatic', 'INTEGER NOT NULL DEFAULT 0'), ('claimed_at', 'INTEGER'),
-                           ('claimed_task', 'TEXT'), ('recovered_at', 'INTEGER'), ('prior_status', 'TEXT')]:
+                           ('claimed_task', 'TEXT'), ('recovered_at', 'INTEGER'), ('prior_status', 'TEXT'),
+                           ('switch_peer', 'TEXT'), ('switch_until', 'INTEGER')]:
             if name not in columns:
                 conn.execute(f'ALTER TABLE collector_device_command ADD COLUMN {name} {spec}')
 
@@ -45,8 +48,11 @@ def payload(row):
     if row is None:
         return None
     counts = json.loads(row['released_tasks'])
+    switching = 'switch_peer' in row.keys() and bool(row['switch_peer'])
     return {'commandId': row['id'], 'requestId': row['request_id'], 'deviceId': row['device_id'],
-            'action': row['action'], 'mode': row['mode'], 'stopGeneration': row['fleet_generation'],
+            'action': row['action'], 'mode': row['mode'],
+            'switching': switching, 'stopGeneration': row['fleet_generation'],
+            'switchExpired': switching and row['status'] == 'QUEUED' and row['switch_until'] <= int(time.time()),
             'status': row['status'], 'releaseComplete': bool(row['release_complete']),
             'automatic': bool(row['automatic']) if 'automatic' in row.keys() else False,
             'releasedTasks': counts, 'releasedTaskCount': sum(counts.values()),
@@ -60,11 +66,11 @@ def active(conn, device_id, generation):
     return row
 
 
-def begin(conn, device, platform, action, request_id, generation, now, automatic=False):
+def begin(conn, device, platform, action, request_id, generation, now, automatic=False, switch_peer=None):
     existing = conn.execute('SELECT * FROM collector_device_command WHERE request_id=?', (request_id,)).fetchone()
     if existing:
         if (existing['device_id'] != device['id'] or existing['action'] != action
-                or bool(existing['automatic']) != automatic):
+                or bool(existing['automatic']) != automatic or existing['switch_peer'] != switch_peer):
             raise DeviceControlError('REQUEST_ID_CONFLICT')
         return existing
     previous = latest(conn, device['id'])
@@ -76,9 +82,10 @@ def begin(conn, device, platform, action, request_id, generation, now, automatic
         conn.execute("UPDATE collector_device_command SET status='CANCELLED' WHERE device_id=? AND status='QUEUED'",
                      (device['id'],))
         cursor = conn.execute("""INSERT INTO collector_device_command
-            (device_id, request_id, action, mode, fleet_generation, release_complete, requested_at, automatic)
-            VALUES(?,?,?,?,?,?,?,?)""", (device['id'], request_id, action, MODES[platform], generation,
-                                        int(action not in {'STOP', 'RESTART'}), now, automatic))
+            (device_id, request_id, action, mode, fleet_generation, release_complete, requested_at, automatic, switch_peer, switch_until)
+            VALUES(?,?,?,?,?,?,?,?,?,?)""", (device['id'], request_id, action, MODES[platform], generation,
+                                        int(action not in {'STOP', 'RESTART'}), now, automatic,
+                                        switch_peer, int(time.time()) + 90 if switch_peer else None))
     return conn.execute('SELECT * FROM collector_device_command WHERE id=?', (cursor.lastrowid,)).fetchone()
 
 
@@ -128,7 +135,7 @@ def finish_stop(conn, command_id, now):
     return payload(conn.execute('SELECT * FROM collector_device_command WHERE id=?', (command_id,)).fetchone())
 
 
-def acknowledge(conn, device, command_id, status, error, now, fleet):
+def acknowledge(conn, device, command_id, status, error, now, fleet, *, switch_target=None):
     row = active(conn, device['id'], fleet['stopGeneration'])
     if row is None or row['id'] != command_id:
         raise DeviceControlError('COMMAND_SUPERSEDED')
@@ -138,7 +145,23 @@ def acknowledge(conn, device, command_id, status, error, now, fleet):
         raise DeviceControlError('FLEET_STOPPED')
     if row['status'] in {'APPLIED', 'FAILED'}:
         return payload(row)
+    # A late receipt can arrive before the next health tick or config poll.
+    if row['switch_peer'] and row['switch_until'] <= int(time.time()):
+        status, error = 'FAILED', '切换已超时，请确认两端在线后重试'
     with conn:
+        if status == 'APPLIED' and row['action'] == 'STOP' and row['switch_peer']:
+            # Commit the receipt, dispatch permission and exactly one target START atomically.
+            if switch_target is None or switch_target['id'] != row['switch_peer']:
+                raise DeviceControlError('SWITCH_PAIR_UNAVAILABLE')
+            target = row['switch_peer']
+            mode = MODES['BAIDU'] if row['mode'] == MODES['AMAP'] else MODES['AMAP']
+            conn.execute("""INSERT INTO collector_device_command
+                (device_id,request_id,action,mode,fleet_generation,requested_at,switch_peer,switch_until)
+                VALUES(?,?,'START',?,?,?,?,?)""", (target, 'switch-start-' + uuid.uuid4().hex, mode,
+                row['fleet_generation'], now, device['id'], int(time.time()) + 90))
+            conn.execute('INSERT INTO fleet_device_control(device_id,allowed_generation) VALUES(?,?) '
+                         'ON CONFLICT(device_id) DO UPDATE SET allowed_generation=excluded.allowed_generation',
+                         (target, row['fleet_generation']))
         conn.execute('UPDATE collector_device_command SET status=?, acknowledged_at=?,error=? WHERE id=?',
                      (status, now, error[:500], row['id']))
         # A start receipt confirms service startup; normal heartbeat describes actual task progress.

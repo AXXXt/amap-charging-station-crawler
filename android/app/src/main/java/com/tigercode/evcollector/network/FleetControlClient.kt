@@ -36,7 +36,18 @@ internal fun collectorCapabilities(context: Context): Map<String, Any> = mapOf(
         AppPreferences.isMonitorMode(context) && AppPreferences.isPriorityStationMode(context) -> "PRIORITY_DETAIL"
         else -> "OTHER"
     },
-) + plannedRest(context)
+) + plannedRest(context) + switchCapabilities(context)
+
+// ANDROID_ID is scoped to the signing key, user and handset. Never pair by model or device-code suffix.
+private fun switchCapabilities(context: Context): Map<String, Any> = runCatching {
+    val pm = context.packageManager
+    val id = android.provider.Settings.Secure.getString(context.contentResolver, android.provider.Settings.Secure.ANDROID_ID)
+    if (id.isNullOrBlank() || id == "9774d56d682e549c" ||
+        pm.checkSignatures(context.packageName, "com.tigercode.bdcollector") != android.content.pm.PackageManager.SIGNATURE_MATCH ||
+        pm.getLaunchIntentForPackage(ChargingAccessibilityService.AMAP_PACKAGE) == null) return emptyMap()
+    val digest = java.security.MessageDigest.getInstance("SHA-256").digest("collector-switch-v1:$id".toByteArray())
+    mapOf<String, Any>("collectorSwitch" to 1, "phonePair" to digest.joinToString("") { "%02x".format(it) })
+}.getOrDefault(emptyMap())
 
 private fun plannedRest(context: Context): Map<String, Any> {
     val slider = runCatching {

@@ -692,6 +692,13 @@ function shortDeviceId(id = '') {
 
 function commandDescription(command) {
   if (!command || command.status === 'CANCELLED') return '';
+  if (command.switching) {
+    if (command.status === 'FAILED') return `切换失败：${command.error || '请检查手机权限'}`;
+    const source = command.action === 'STOP';
+    if (command.status === 'QUEUED') return command.switchExpired ? '切换已超时，请检查设备连接' : source
+      ? '切换中，等待原端归还任务并关闭地图' : '切换中，等待目标地图进入前台';
+    return source ? '原端已停止，已发出目标端启动指令' : `已切换并启动采集 · ${at(heartbeatSeconds(command.acknowledgedAt))}`;
+  }
   const action = { START: '启动', STOP: '停止', RESTART: '重新启动' }[command.action] || command.action;
   return ({ QUEUED: `${action}指令已发送，等待设备执行`, APPLIED: `${action}已执行 · ${at(heartbeatSeconds(command.acknowledgedAt))}`,
     FAILED: `${action}失败：${command.error || '请查看手机端日志'}` })[command.status] || '';
@@ -930,9 +937,11 @@ function renderDevices(view, ingestion, operations) {
     const current = deviceRequests.get(id);
     const actions = element('div', null, 'device-actions');
     const unsupported = !device?.remoteControlSupported || !modes[platform];
-    for (const action of ['START', 'STOP', 'RESTART']) {
+    const destination = platform === 'AMAP' ? '百度' : '高德';
+    const switchProblem = device?.switchProblem ?? '请先更新调度服务和两端采集程序';
+    for (const action of ['START', 'STOP', 'RESTART', 'SWITCH']) {
       const retry = current?.unknown && current.action === action;
-      const label = { START: '开始', STOP: '停止', RESTART: '重新启动' }[action];
+      const label = { START: '开始', STOP: '停止', RESTART: '重新启动', SWITCH: `切到${destination}` }[action];
       const button = element('button', retry ? `重试${label}` : label, action === 'STOP' ? 'device-stop' : action === 'RESTART' ? 'device-restart' : 'device-start');
       button.type = 'button'; button.dataset.action = action;
       button.disabled = !connected || previewMode || snapshot?.stopDisabled || unsupported || sendingStop || Boolean(current?.sending)
@@ -941,6 +950,12 @@ function renderDevices(view, ingestion, operations) {
       button.setAttribute('aria-label', `${label}${phone?.name || device?.name || ''}的${platformNames[platform] || ''}采集`);
       button.title = previewMode ? '预览模式，不能控制设备' : unsupported ? '请先升级手机端 App' : action === 'START' ? `开始${modes[platform]}${isOnline(device) ? '' : '，等待设备联网后执行'}` : '仅停止此采集客户端并释放它的在途任务';
       if (action === 'RESTART') button.title = !device?.restartSupported ? '请先升级手机端 App 以支持重新启动' : '释放当前任务，通过 Shizuku 关闭并重新打开地图，保留当前采集模式继续采集';
+      if (action === 'SWITCH') {
+        button.className = 'device-switch';
+        button.disabled ||= !retry && (Boolean(switchProblem) || !isOnline(device) || device?.command?.status === 'QUEUED');
+        button.title = retry ? '重试同一条切换请求' : switchProblem || `归还当前任务并关闭地图，再启动本机${destination}采集`;
+        button.setAttribute('aria-label', `${phone?.name || device?.name || ''}切换到${destination}采集`);
+      }
       button.addEventListener('click', () => sendDeviceCommand(id, action));
       actions.append(button);
     }
@@ -993,10 +1008,11 @@ async function sendDeviceCommand(id, action) {
     if (!error.status || error.status >= 500) pending.unknown = true;
     else {
       deviceRequests.delete(id);
-      const errors = { DEVICE_APP_UPGRADE_REQUIRED: '请先升级手机端 App', DEVICE_RESTART_UPGRADE_REQUIRED: '请先升级手机端 App 以支持重新启动', STOP_RELEASE_IN_PROGRESS: '正在释放全停任务，请稍后重试',
+      const errors = { SWITCH_PEER_BUSY: '同机另一端正在采集或执行指令，请从运行端切换', SWITCH_STOPPED: '设备已停采，请手动开始',
+        DEVICE_APP_UPGRADE_REQUIRED: '请先升级手机端 App', DEVICE_RESTART_UPGRADE_REQUIRED: '请先升级手机端 App 以支持重新启动', STOP_RELEASE_IN_PROGRESS: '正在释放全停任务，请稍后重试',
         DEVICE_RELEASE_IN_PROGRESS_RETRY_PREVIOUS_REQUEST: '上一条指令仍在释放任务，请重试原指令', REQUEST_ID_CONFLICT: '指令编号冲突，请刷新',
         UNKNOWN_DEVICE_PLATFORM: '设备平台尚未识别，暂不能启停' };
-      deviceFeedback.set(id, error.status === 401 ? '登录已失效，请重新登录' : errors[error.message] || '指令提交失败，请刷新后重试');
+      deviceFeedback.set(id, error.status === 401 ? '登录已失效，请重新登录' : errors[error.message] || (action === 'SWITCH' && error.status === 409 ? error.message : '指令提交失败，请刷新后重试'));
     }
   }
   await refresh({ force: true });

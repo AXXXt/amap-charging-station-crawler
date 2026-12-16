@@ -151,7 +151,11 @@ data class DeviceCommandDto(
     @SerializedName("stopGeneration") val stopGeneration: Long,
     @SerializedName("releaseComplete") val releaseComplete: Boolean = false,
     @SerializedName("automatic") val automatic: Boolean = false,
+    @SerializedName("switching") val switching: Boolean = false,
+    @SerializedName("switchExpired") val switchExpired: Boolean = false,
 )
+
+data class RateLimitSwitchRequest(val requestId: String, val stopGeneration: Long)
 
 data class DeviceCommandAckRequest(
     @SerializedName("commandId") val commandId: Long,
@@ -201,6 +205,9 @@ interface ServerApi {
 
     @GET("api/v1/nonformal-collection/status")
     suspend fun nonformalStatus(): NonformalBatchDto
+
+    @POST("api/v1/devices/me/rate-limit-switch")
+    suspend fun rateLimitSwitch(@Body body: RateLimitSwitchRequest): Map<String, Any>
 
     @POST("api/v1/devices/me/command-result")
     suspend fun acknowledgeDeviceCommand(@Body body: DeviceCommandAckRequest): Map<String, Any>

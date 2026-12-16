@@ -16,7 +16,7 @@ const testMonitorKey = 'offline-test-monitor-key';
 
 // Execute the complete shipped script with DOM events and a strictly offline API.
 // Do not replace render(), request(), or any command/state management function.
-function createHarness({ firstStop = 'success', restartSupported = true, platform = 'BAIDU', unclassifiedSnapshots = null, hash = '', extraRoute, health, alerts } = {}) {
+function createHarness({ firstStop = 'success', restartSupported = true, switchProblem = '', platform = 'BAIDU', unclassifiedSnapshots = null, hash = '', extraRoute, health, alerts } = {}) {
   let document;
   class Element {
     constructor(tag = 'div') {
@@ -80,7 +80,7 @@ function createHarness({ firstStop = 'success', restartSupported = true, platfor
     checkedAt: Math.floor(Date.now() / 1000), recovery: null,
     fleet: { generation: 0, releaseComplete: true, allowedDevices: 1, pending: 0, acknowledged: 0 },
     alerts, devices: [{ id: deviceId, name: 'Offline phone', platform, appVersion: '0.1.75', health,
-      heartbeatAt: new Date().toISOString(), status: 'IDLE', remoteControlSupported: true, restartSupported,
+      heartbeatAt: new Date().toISOString(), status: 'IDLE', remoteControlSupported: true, restartSupported, switchProblem,
       stopRequired: command?.action === 'STOP', stopAcknowledged: command?.status === 'APPLIED',
       command: command ? { ...command } : null }],
   } });
@@ -105,6 +105,7 @@ function createHarness({ firstStop = 'success', restartSupported = true, platfor
     }
     command = { commandId: posts.length, ...body, status: 'QUEUED', releaseComplete: true,
       mode: 'DEVICE_DISPATCH', acknowledgedAt: '', error: '' };
+    if (body.action === 'SWITCH') Object.assign(command, {action: 'STOP', switching: true});
     if (body.action === 'STOP' && posts.length === 1 && firstStop !== 'success') {
       command.releaseComplete = firstStop === 'completed-before-refresh';
       return response(503, { detail: 'COMMAND_RESULT_UNKNOWN_RETRY_SAME_REQUEST' });
@@ -253,6 +254,25 @@ test('completion dialog follows the submitted job even when another review is la
   assert.equal(checked.length, callsAtClose);
 });
 
+
+test('SWITCH labels both directions and waits for the source receipt', async () => {
+  for (const [platform, label] of [['AMAP', '切到百度'], ['BAIDU', '切到高德']]) {
+    const app = createHarness({ platform });
+    await app.login();
+    assert.equal(app.button('SWITCH').textContent, label);
+    assert.equal(app.button('SWITCH').disabled, false);
+    await app.click('SWITCH');
+    assert.equal(app.posts[0].action, 'SWITCH');
+    assert.match(app.row().textContent, /等待原端归还任务/);
+    assert.equal(app.button('SWITCH').disabled, true);
+    app.acknowledge(); await app.refresh();
+    assert.match(app.row().textContent, /已发出目标端启动指令/);
+  }
+  const app = createHarness({ switchProblem: '同机百度端离线' });
+  await app.login();
+  assert.equal(app.button('SWITCH').disabled, true);
+  assert.equal(app.button('SWITCH').title, '同机百度端离线');
+});
 
 test('RESTART sends a dedicated command and waits for a real device receipt', async () => {
   const app = createHarness();

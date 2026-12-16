@@ -10,6 +10,8 @@ class DeviceCommandProcessorTest {
         var control = FleetControlDto(supported = true, stopGeneration = 2, releaseComplete = true, deviceCommand = command)
         var receipt: DeviceCommandReceipt? = null
         var starts = 0
+        var switchReady = true
+        val mapActions = mutableListOf<Boolean>()
         var preparations = 0
         var preservingMode = false
         var onPrepare: () -> Unit = {}
@@ -18,8 +20,46 @@ class DeviceCommandProcessorTest {
         var onStop: () -> Unit = {}
         var onStart: () -> Unit = {}
         fun processor() = DeviceCommandProcessor(mode, { "server|device" }, { receipt }, { receipt = it },
-            { control }, { stops++; onStop() }, { preserve -> preservingMode = preserve; starts++; onStart() }, { c, status, _ -> receipts.add("${c.commandId}:$status") },
+            { control }, { stops++; onStop() }, { preserve, _ -> preservingMode = preserve; starts++; onStart() }, { c, status, _ -> receipts.add("${c.commandId}:$status") },
+            switchReady = { switchReady },
+            switchMap = { open, allowed ->
+                assertTrue(allowed()); assertTrue(stops > 0); mapActions.add(open); onPrepare()
+            },
             prepareRestart = { allowed -> preparations++; assertTrue(allowed()); onPrepare() })
+    }
+
+    @Test fun switchingStopsAndClosesOnlyAfterReleaseThenLaunchesTargetOnce() = runBlocking {
+        val source = Device("PRIORITY_DETAIL")
+        source.control = source.control.copy(stopRequired = true, deviceCommand = source.command.copy(
+            action = "STOP", switching = true, automatic = true))
+        source.processor().apply(source.control.copy(releaseComplete = false))
+        assertTrue(source.mapActions.isEmpty() && source.receipts.isEmpty())
+        source.processor().apply(source.control)
+        assertEquals(listOf(false), source.mapActions)
+        assertEquals(listOf("11:APPLIED"), source.receipts)
+        val target = Device()
+        target.control = target.control.copy(deviceCommand = target.command.copy(switching = true))
+        repeat(2) { target.processor().apply(target.control) }
+        assertEquals(listOf(true), target.mapActions)
+        assertEquals(1, target.starts)
+        assertFalse(target.preservingMode)
+    }
+
+    @Test fun switchingHonorsRestTimeoutAndStopWhileOpening() = runBlocking {
+        for (expired in listOf(false, true)) {
+            val target = Device()
+            target.switchReady = expired
+            target.control = target.control.copy(deviceCommand = target.command.copy(switching = true, switchExpired = expired))
+            target.processor().apply(target.control)
+            assertEquals(0, target.stops + target.starts)
+            assertEquals(listOf("11:FAILED"), target.receipts)
+        }
+        val target = Device()
+        target.control = target.control.copy(deviceCommand = target.command.copy(switching = true))
+        target.onPrepare = { target.control = target.control.copy(stopRequired = true, stopGeneration = 3) }
+        target.processor().apply(target.control)
+        assertEquals(0, target.starts)
+        assertTrue(target.receipts.isEmpty())
     }
 
     @Test fun automaticRestartRequiresFreshLocalReadinessBeforeStopping() = runBlocking {

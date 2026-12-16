@@ -427,7 +427,8 @@ dialog .form-error { color: var(--danger); }
 .device-table .number strong { font-size: 18px; font-weight: 600; }
 .device-table .state { font-size: 13px; }
 .device-table tbody tr:hover { background: #fafbfd; }
-.device-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.device-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; max-width: 224px; }
+.device-switch { color: var(--accent); border-color: var(--control); white-space: nowrap; }
 #alert-count { color: var(--danger); margin-left: 5px; }
 #alert-panel { margin-bottom: var(--gap); }
 #alert-log { max-height: 215px; overflow: auto; }
@@ -472,13 +473,15 @@ dialog .form-error { color: var(--danger); }
   .device-table tr[data-app-row] > td:nth-child(n+3)::before { display: block; content: attr(data-label); color: var(--muted); font-size: 12px; margin-bottom: 4px; }
   .device-table .number strong { font-size: 24px; }
   .device-table .device-controls { max-width: none; }
-  .device-table .device-actions button { min-height: 40px; min-width: 100px; }
+  .device-table .device-actions { max-width: 480px; grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); }
+  .device-table .device-actions button { min-height: 40px; }
   .device-table .device-name { min-width: 0; }
   .device-table .device-controls .command-note { max-width: none; }
   .device-table .cell-note { margin-top: 2px; }
 }
 
 @media (max-width: 620px) {
+  .device-table .device-actions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .device-window-tools { padding-inline: 12px; }
   .device-table tr[data-app-row] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .device-table tr[data-app-row] > td:nth-child(3) { grid-column: 1 / -1; }

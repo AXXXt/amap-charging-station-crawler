@@ -9,6 +9,8 @@ import time
 import collector_diagnostics as diagnostics
 import collector_health
 import fleet_control
+import device_control
+import re
 from typing import Literal, Optional
 
 import pymysql
@@ -760,6 +762,56 @@ def device_platform(device):
     return {"com.baidu.baidumap": "BAIDU", "com.autonavi.minimap": "AMAP"}.get(str(package).lower())
 
 
+def switch_caps(device):
+    try:
+        caps = json.loads(device['capabilities'])
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(caps, dict) or caps.get('remoteDeviceControl') != 1 or caps.get('collectorSwitch') != 1:
+        return {}
+    key = caps.get('phonePair')
+    return caps if isinstance(key, str) and re.fullmatch(r'[a-f0-9]{64}', key) else {}
+
+
+def switch_pairs(conn):
+    # Ignore names, roster aliases and short Android ID suffixes. Ambiguous registrations fail closed.
+    phones = defaultdict(list)
+    for row in conn.execute('SELECT * FROM collector_device'):
+        caps = switch_caps(row)
+        if caps:
+            phones[caps['phonePair']].append(row)
+    pairs = {}
+    for rows in phones.values():
+        if len(rows) == 2 and {device_platform(d) for d in rows} == {'AMAP', 'BAIDU'}:
+            a, b = rows
+            pairs[a['id']], pairs[b['id']] = b, a
+    return pairs
+
+
+def switch_problem(conn, source, target, now, *, stopping=None):
+    if not target:
+        return '未找到同机采集端，请安装并升级两个采集程序'
+    for row in (source, target):
+        caps = switch_caps(row)
+        health = caps.get('health')
+        if not heartbeat_recent(row['last_heartbeat_at'], now) or caps.get('accessibilityConnected') is not True:
+            return '请确认同机两端在线并已开启无障碍'
+        if not isinstance(health, dict) or health.get('shizuku') != 'READY' or health.get('screenOn') is not True or health.get('locked') is not False:
+            return '请亮屏解锁并确认两端已授权 Shizuku'
+        command = device_control.latest(conn, row['id'])
+        if command and (not stopping or command['id'] != stopping['id']):
+            if command['status'] == 'QUEUED' or not command['release_complete']:
+                return '同机已有指令等待执行'
+            if stopping and command['id'] > stopping['id']:
+                return '目标端已有更新的指令'
+    caps = switch_caps(target)
+    if caps.get('plannedRestKind') or switch_caps(source).get('plannedRestKind') == 'BAIDU_REST':
+        return '设备正在计划休息，稍后再切换'
+    if caps.get('collectionRunning') is not False or target['current_task_id']:
+        return '目标端已在采集或仍持有任务'
+    return ''
+
+
 def heartbeat_recent(value, now):
     try:
         heartbeat = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -832,6 +884,7 @@ def read_operations(conn, now=None, outcome=None, device_id=None, before=None, l
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='collector_monitor_progress'").fetchone():
         tracks = {r['device_id']: dict(r) for r in conn.execute('SELECT * FROM collector_monitor_progress')}
     devices = []
+    pairs = switch_pairs(conn)
     for row in conn.execute("""
         SELECT d.*, COALESCE(c.allowed_generation, 0) AS allowed_gen,
                COALESCE(c.stopped_generation, 0) AS stopped_gen
@@ -856,6 +909,7 @@ def read_operations(conn, now=None, outcome=None, device_id=None, before=None, l
                         "stopSupported": capabilities.get("fleetStopSupported") is True,
                         "remoteControlSupported": capabilities.get("remoteDeviceControl") == 1,
                         "restartSupported": capabilities.get("remoteMapRestart") == 1,
+                        "switchProblem": switch_problem(conn, row, pairs.get(row['id']), now),
                         "health": collector_health.sanitize(capabilities.get('health')),
                         "collectionMode": capabilities.get("collectionMode"),
                         "runRequested": capabilities.get("collectionRunning"),

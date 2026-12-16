@@ -9,6 +9,7 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <queries>
+        <package android:name="com.tigercode.bdcollector" />
         <package android:name="moe.shizuku.privileged.api" />
         <package android:name="com.autonavi.minimap" />
     </queries>

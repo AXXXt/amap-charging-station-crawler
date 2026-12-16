@@ -205,14 +205,16 @@ def may_restart(conn, d, now):
         return False
     if pending_capture(conn, d['id'], now):
         return False
-    recent = conn.execute('''SELECT requested_at FROM collector_device_command WHERE device_id=? AND automatic=1
+    recent = conn.execute('''SELECT requested_at FROM collector_device_command WHERE device_id=? AND action='RESTART' AND automatic=1
         ORDER BY id DESC LIMIT 2''', (d['id'],)).fetchall()
     return all(now - timestamp(r[0]) >= limit for r, limit in zip(recent, [600, 1800]))
 
 
 def expire_restarts(conn, now):
+    conn.execute("""UPDATE collector_device_command SET status='FAILED',error='切换已超时，请确认两端在线后重试'
+        WHERE switch_until<=? AND release_complete=1 AND status='QUEUED'""", (now,))
     conn.execute("""UPDATE collector_device_command SET status='FAILED',error='自动重启已过期，请人工检查'
-        WHERE automatic=1 AND release_complete=1 AND status='QUEUED' AND requested_at<?""",
+        WHERE automatic=1 AND action='RESTART' AND release_complete=1 AND status='QUEUED' AND requested_at<?""",
         (datetime.fromtimestamp(now-90, timezone.utc).isoformat(),))
 
 

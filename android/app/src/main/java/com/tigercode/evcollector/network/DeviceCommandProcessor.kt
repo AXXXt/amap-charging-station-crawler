@@ -12,9 +12,11 @@ internal class DeviceCommandProcessor(
     private val save: (DeviceCommandReceipt) -> Unit,
     private val readControl: suspend () -> FleetControlDto,
     private val stop: suspend () -> Unit,
-    private val start: suspend (Boolean) -> Unit,
+    private val start: suspend (Boolean, Boolean) -> Unit,
     private val acknowledge: suspend (DeviceCommandDto, String, String) -> Unit,
     private val prepareRestart: suspend (suspend () -> Boolean) -> Unit = { error("请升级 App 以支持重新启动") },
+    private val switchMap: suspend (Boolean, suspend () -> Boolean) -> Unit = { _, _ -> error("请升级采集端") },
+    private val switchReady: () -> Boolean = { false },
     private val autoReady: () -> Boolean = { false },
 ) {
     private fun current(command: DeviceCommandDto, control: FleetControlDto): Boolean =
@@ -26,7 +28,22 @@ internal class DeviceCommandProcessor(
         if (!current(command, control)) return
         if (command.action == "STOP") {
             stop()
-            if (control.releaseComplete && command.releaseComplete) acknowledge(command, "APPLIED", "")
+            if (!control.releaseComplete || !command.releaseComplete) return
+            if (command.switching) {
+                try {
+                    check(!command.switchExpired) { "切换已超时，请重新操作" }
+                    switchMap(false) {
+                        val latest = readControl()
+                        current(command, latest) && latest.releaseComplete && latest.deviceCommand?.switchExpired == false
+                    }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    acknowledge(command, "FAILED", (error.message ?: "关闭地图失败").take(500))
+                    return
+                }
+            }
+            acknowledge(command, "APPLIED", "")
             return
         }
         if (command.action !in setOf("START", "RESTART") || control.stopRequired || !control.releaseComplete || !command.releaseComplete) return
@@ -39,6 +56,13 @@ internal class DeviceCommandProcessor(
                 save(failed)
                 acknowledge(command, failed.status, failed.error)
             } else acknowledge(command, saved.status, saved.error)
+            return
+        }
+        // Check before stop(): stopping clears scheduled rest state on the Baidu client.
+        if (command.switching && (command.switchExpired || !switchReady())) {
+            val failed = DeviceCommandReceipt(key, "FAILED", "切换已超时、设备正在休息或地图权限不可用")
+            save(failed)
+            acknowledge(command, failed.status, failed.error)
             return
         }
         if (command.automatic && !autoReady()) {
@@ -55,18 +79,20 @@ internal class DeviceCommandProcessor(
         val receipt = try {
             check(command.mode == mode) { "采集模式不匹配，请更新 App 和采集服务器" }
             val restarting = command.action == "RESTART"
-            if (restarting) {
-                prepareRestart {
+            if (restarting || command.switching) {
+                val allowed: suspend () -> Boolean = {
                     val latest = readControl()
-                    current(command, latest) && !latest.stopRequired && latest.releaseComplete
+                    current(command, latest) && !latest.stopRequired && latest.releaseComplete &&
+                        latest.deviceCommand?.switchExpired != true
                 }
+                if (command.switching) switchMap(true, allowed) else prepareRestart(allowed)
                 val ready = readControl()
-                if (!current(command, ready) || ready.stopRequired || !ready.releaseComplete) {
+                if (!current(command, ready) || ready.stopRequired || !ready.releaseComplete || ready.deviceCommand?.switchExpired == true) {
                     stop()
                     return
                 }
             }
-            start(restarting)
+            start(restarting, command.switching)
             DeviceCommandReceipt(key, "APPLIED")
         } catch (error: CancellationException) {
             throw error

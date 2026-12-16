@@ -12,8 +12,8 @@ android {
         applicationId = "com.tigercode.evcollector"
         minSdk = 26
         targetSdk = 35
-        versionCode = 76
-        versionName = "0.1.42.34"
+        versionCode = 78
+        versionName = "0.1.42.36"
     }
 
     buildTypes {

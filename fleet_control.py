@@ -71,8 +71,10 @@ def snapshot(conn, device):
     stopped = row['stopped_generation'] if row else 0
     command = device_control.active(conn, device['id'], state['generation'])
     individual_stop = bool(command and (command['action'] == 'STOP' or
-        command['action'] == 'RESTART' and command['status'] == 'FAILED'))
-    restart_pending = bool(command and command['action'] == 'RESTART' and command['status'] == 'QUEUED')
+        (command['action'] == 'RESTART' or command['switch_peer']) and command['status'] == 'FAILED'))
+    # Both paths require a confirmed foreground map before the new engine may lease work.
+    restart_pending = bool(command and command['status'] == 'QUEUED' and (
+        command['action'] == 'RESTART' or command['action'] == 'START' and command['switch_peer']))
     return {
         'supported': True,
         'stopGeneration': state['generation'],

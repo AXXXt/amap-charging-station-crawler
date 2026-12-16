@@ -1086,7 +1086,11 @@ class MonitorNameReviewRequest(BaseModel):
 
 class MonitorDeviceCommandRequest(BaseModel):
     requestId: str
-    action: Literal["START", "STOP", "RESTART"]
+    action: Literal["START", "STOP", "RESTART", "SWITCH"]
+
+
+class RateLimitSwitchRequest(FleetGenerationRequest):
+    requestId: uuid.UUID
 
 
 class DeviceCommandAckRequest(BaseModel):
@@ -2133,8 +2137,9 @@ def mobile_config(authorization: Optional[str] = Header(None)):
         control = fleet_control.snapshot(conn, device)
         now = int(time.time())
         command = control.get('deviceCommand') or {}
-        if (command.get('automatic') and command['status'] == 'QUEUED' and command['releaseComplete']
-                and now - collector_health.timestamp(command['requestedAt']) > 90):
+        if (command.get('status') == 'QUEUED' and command['releaseComplete'] and
+                (command.get('switchExpired') or command.get('automatic') and
+                 now - collector_health.timestamp(command['requestedAt']) > 90)):
             with fleet_control.dispatch_guard(MOBILE_DB_PATH), conn:
                 collector_health.expire_restarts(conn, now)
                 control = fleet_control.snapshot(conn, device)
@@ -2364,14 +2369,13 @@ def _health_tick():
                 return
         with fleet_control.dispatch_guard(MOBILE_DB_PATH):
             # A crash after queueing must not lift the dispatch barrier without releasing the lease.
-            if _mysql_configured():
-                unfinished = conn.execute("""SELECT * FROM collector_device_command WHERE automatic=1
-                    AND status='QUEUED' AND release_complete=0""").fetchall()
-                for command in unfinished:
-                    try:
-                        _release_device_tasks(conn, command)
-                    except pymysql.MySQLError:
-                        print('Automatic release pending:', command['id'], file=sys.stderr)
+            unfinished = conn.execute("""SELECT * FROM collector_device_command
+                WHERE (automatic=1 OR switch_peer IS NOT NULL) AND status='QUEUED' AND release_complete=0""").fetchall()
+            for command in unfinished:
+                try:
+                    _release_device_tasks(conn, command)
+                except (pymysql.MySQLError, sqlite3.Error):
+                    print('Automatic release pending:', command['id'], file=sys.stderr)
             with conn:
                 collector_health.maintain(conn, int(time.time()))
         try:
@@ -2486,12 +2490,60 @@ def _release_device_tasks(conn, command):
     if _mysql_configured():
         with closing(_henan_mysql_conn()) as mysql:
             counts = device_control.release_mysql_leases(
-                mysql, command['device_id'], _henan_mysql_utcnow(), refund_supplements=command['action'] == 'RESTART')
+                mysql, command['device_id'], _henan_mysql_utcnow(), refund_supplements=command['action'] == 'RESTART' or bool(command['switch_peer']))
         device_control.record_mysql_release(conn, command['id'], counts)
     return device_control.finish_stop(conn, command['id'], _mobile_utc())
 
 
-def _issue_command(device_id, request, request_id, automatic_task=None, ingestion=None):
+@app.post("/api/v1/devices/me/rate-limit-switch")
+def mobile_rate_limit_switch(request: RateLimitSwitchRequest, authorization: Optional[str] = Header(None)):
+    device = _require_mobile_device(authorization)
+    if collector_monitor.device_platform(device) != 'AMAP':
+        raise HTTPException(403, detail='AMAP_ONLY')
+    request_id = 'rate-' + device['id'] + '-' + request.requestId.hex
+    return _issue_command(device['id'], MonitorDeviceCommandRequest(requestId=request_id, action='SWITCH'),
+                          request_id, rate_generation=request.stopGeneration)
+
+
+def _check_peer_idle(conn, device, peer=None):
+    if peer is None:
+        peer = collector_monitor.switch_pairs(conn).get(device['id'])
+    if not peer:
+        return
+    latest = device_control.latest(conn, peer['id'])
+    if (collector_monitor.switch_caps(peer).get('collectionRunning') or peer['current_task_id'] or
+            latest and (latest['status'] == 'QUEUED' or latest['action'] in ('START', 'RESTART')
+                        and latest['status'] == 'APPLIED' and (peer['last_heartbeat_at'] or '') <= latest['acknowledged_at'])):
+        raise HTTPException(409, detail='SWITCH_PEER_BUSY')
+
+
+def _switch_command(conn, device, request_id, state, rate_generation):
+    automatic = rate_generation is not None
+    existing = conn.execute('SELECT * FROM collector_device_command WHERE request_id=?', (request_id,)).fetchone()
+    if existing:
+        if (existing['device_id'] != device['id'] or existing['action'] != 'STOP' or not existing['switch_peer']
+                or bool(existing['automatic']) != automatic):
+            raise HTTPException(409, detail='REQUEST_ID_CONFLICT')
+        command = existing
+    else:
+        peer = collector_monitor.switch_pairs(conn).get(device['id'])
+        problem = collector_monitor.switch_problem(conn, device, peer, int(time.time()))
+        if problem:
+            raise HTTPException(409, detail=problem)
+        _check_peer_idle(conn, device, peer)
+        if automatic and (rate_generation != state['generation'] or fleet_control.snapshot(conn, device)['stopRequired']
+                          or fleet_control.snapshot(conn, peer)['fleetStopRequired']
+                          or collector_monitor.device_platform(device) != 'AMAP'
+                          or collector_monitor.switch_caps(device).get('collectionRunning') is not True):
+            raise HTTPException(409, detail='SWITCH_STOPPED')
+        command = device_control.begin(conn, device, collector_monitor.device_platform(device), 'STOP', request_id,
+                                       state['generation'], _mobile_utc(), automatic, switch_peer=peer['id'])
+    if command['status'] == 'QUEUED' and not command['release_complete']:
+        return {'command': _release_device_tasks(conn, command)}
+    return {'command': device_control.payload(command)}
+
+
+def _issue_command(device_id, request, request_id, automatic_task=None, ingestion=None, rate_generation=None):
     try:
         with fleet_control.dispatch_guard(MOBILE_DB_PATH):
             conn = mobile_conn()
@@ -2512,6 +2564,11 @@ def _issue_command(device_id, request, request_id, automatic_task=None, ingestio
                 state = conn.execute("SELECT * FROM fleet_control WHERE id=1").fetchone()
                 if not state["release_complete"]:
                     raise HTTPException(409, detail="STOP_RELEASE_IN_PROGRESS")
+                if request.action == 'SWITCH':
+                    return _switch_command(conn, device, request_id, state, rate_generation)
+                if request.action in ('START', 'RESTART') and not conn.execute(
+                        'SELECT 1 FROM collector_device_command WHERE request_id=?', (request_id,)).fetchone():
+                    _check_peer_idle(conn, device)
                 command = device_control.begin(conn, device, collector_monitor.device_platform(device),
                                                request.action, request_id, state["generation"], _mobile_utc(), bool(automatic_task))
                 if command["status"] != "QUEUED" or command["release_complete"] and request.action == "STOP":
@@ -2546,8 +2603,17 @@ def mobile_device_command_result(request: DeviceCommandAckRequest, authorization
             conn = mobile_conn()
             try:
                 control = fleet_control.snapshot(conn, device)
-                result = device_control.acknowledge(conn, device, request.commandId, request.status,
-                                                     request.error, _mobile_utc(), control)
+                stop = device_control.active(conn, device['id'], control['stopGeneration'])
+                target = None
+                status, error = request.status, request.error
+                if (stop and stop['id'] == request.commandId and stop['status'] == 'QUEUED' and stop['switch_peer']
+                        and stop['action'] == 'STOP' and status == 'APPLIED'):
+                    target = collector_monitor.switch_pairs(conn).get(device['id'])
+                    problem = collector_monitor.switch_problem(conn, device, target, int(time.time()), stopping=stop)
+                    if problem or target['id'] != stop['switch_peer']:
+                        status, error = 'FAILED', problem or '同机配对发生变化'
+                result = device_control.acknowledge(conn, device, request.commandId, status, error,
+                                                    _mobile_utc(), control, switch_target=target)
                 return {"command": result}
             finally:
                 conn.close()
@@ -2575,6 +2641,7 @@ def mobile_resume_device(request: FleetGenerationRequest, authorization: Optiona
         with fleet_control.dispatch_guard(MOBILE_DB_PATH):
             conn = mobile_conn()
             try:
+                _check_peer_idle(conn, device)
                 return {"fleetControl": fleet_control.resume_device(conn, device, request.stopGeneration)}
             finally:
                 conn.close()

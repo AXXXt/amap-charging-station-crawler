@@ -7,6 +7,7 @@ import com.tigercode.evcollector.CollectorKeepAliveService
 import com.tigercode.evcollector.CollectorVersions
 import com.tigercode.evcollector.CooldownAlarmScheduler
 import com.tigercode.evcollector.accessibility.ChargingAccessibilityService
+import com.tigercode.evcollector.engine.AmapSliderRecoveryStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -48,7 +49,7 @@ object DeviceCommandClient {
             },
             readControl = { FleetControlClient.control(app, api, allowRegistration = true) },
             stop = { stopLocal(app) },
-            start = { restarting ->
+            start = { restarting, switching ->
                 check(ChargingAccessibilityService.isConnected()) { "无障碍未连接，请在手机上开启采集助手" }
                 if (!restarting) {
                     AppPreferences.setNonformalMode(app, false)
@@ -61,7 +62,7 @@ object DeviceCommandClient {
                     while (!CollectorKeepAliveService.isCollectingServiceRunning()) delay(50L)
                 }
                 check(AppPreferences.isScanning(app)) { "采集服务未能启动，请查看手机端日志" }
-                if (!restarting) ChargingAccessibilityService.current()?.launchAmap()
+                if (!restarting && !switching) ChargingAccessibilityService.current()?.launchAmap()
                 if (restarting) {
                     AppPreferences.setRemoteStatus(app, "监控台正在恢复原采集模式")
                 } else {
@@ -70,22 +71,40 @@ object DeviceCommandClient {
                 }
             },
             acknowledge = { command, status, error ->
-                api.acknowledgeDeviceCommand(DeviceCommandAckRequest(command.commandId, status, error))
-                if (command.action == "STOP") AppPreferences.setRemoteStatus(app, "监控台已停止本设备采集")
+                val response = api.acknowledgeDeviceCommand(DeviceCommandAckRequest(command.commandId, status, error))
+                val result = response["command"] as? Map<*, *>
+                if (command.switching && result?.get("status") == "FAILED") {
+                    val reason = result["error"] as? String ?: "请检查同机另一端"
+                    AppPreferences.setRemoteStatus(app, "切换采集失败", reason)
+                    AppPreferences.appendLog(app, "切换采集失败：$reason")
+                    return@DeviceCommandProcessor
+                }
+                if (command.action == "STOP") AppPreferences.setRemoteStatus(app,
+                    if (command.switching) "原端停采完成，等待同机另一端接手" else "监控台已停止本设备采集")
                 if (status == "APPLIED" && command.action == "RESTART") {
                     AppPreferences.setRemoteStatus(app, "监控台已重新启动地图并恢复采集")
                     AppPreferences.appendLog(app, "监控台重新启动完成，已按原采集模式恢复采集")
                 }
                 if (status == "FAILED") {
-                    AppPreferences.setRemoteStatus(app, "远程启动或重启失败", error)
-                    AppPreferences.appendLog(app, "远程启动或重启失败：$error")
+                    AppPreferences.setRemoteStatus(app, "远程设备操作失败", error)
+                    AppPreferences.appendLog(app, "远程设备操作失败：$error")
                 }
             },
             prepareRestart = { allowed -> RemoteMapRestart.prepare(app, allowed) },
+            switchMap = { opening, allowed ->
+                if (opening) RemoteMapRestart.open(app, allowed) else RemoteMapRestart.close(app, allowed)
+            },
+            switchReady = {
+                val caps = collectorCapabilities(app)
+                val health = caps["health"] as? Map<*, *>
+                caps["collectorSwitch"] == 1 && caps["collectionRunning"] == false && caps["plannedRestKind"] == null &&
+                    health?.get("screenOn") == true && health["locked"] == false && health["shizuku"] == "READY"
+            },
             autoReady = {
                 val caps = collectorCapabilities(app)
                 val health = caps["health"] as? Map<*, *>
                 caps["collectionRunning"] == true && caps["plannedRestKind"] == null &&
+                    !AmapSliderRecoveryStore.blocksNewTask(app) &&
                     health?.get("mapForeground") == true && health["locked"] == false &&
                     health["screenOn"] == true && health["shizuku"] == "READY"
             },

@@ -2,6 +2,8 @@
 import json
 import os
 import unittest
+import uuid
+from contextlib import closing
 from unittest.mock import patch, MagicMock
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -49,6 +51,138 @@ class DeviceControlTests(unittest.TestCase):
     def ack(self, code, command, status='APPLIED'):
         return api_server.mobile_device_command_result(api_server.DeviceCommandAckRequest(
             commandId=command['commandId'], status=status), self.auth(code))['command']
+
+    def pair(self, code='AM-two', **override):
+        with closing(api_server.mobile_conn()) as conn, conn:
+            for current in ('AM-two', 'BD-one'):
+                row = conn.execute('SELECT * FROM collector_device WHERE id=?', (self.ids[current],)).fetchone()
+                caps = dict(json.loads(row['capabilities']), phonePair='a'*64, collectorSwitch=1,
+                            collectionRunning=current == code, accessibilityConnected=True,
+                            health={'screenOn': True, 'locked': False, 'shizuku': 'READY'})
+                caps.pop('plannedRestKind', None)
+                if current != code:
+                    caps.update(override)
+                conn.execute('UPDATE collector_device SET capabilities=?,last_heartbeat_at=? WHERE id=?',
+                             (json.dumps(caps), api_server._mobile_utc(), self.ids[current]))
+
+    def test_switch_release_then_stop_receipt_then_one_target_start(self):
+        self.add_tasks(2)
+        self.claim('AM-two')
+        self.pair()
+        cmd = self.command('AM-two', 'SWITCH')
+        self.assertTrue(cmd['switching'])
+        self.assertEqual('STOP', cmd['action'])
+        self.assertEqual(1, cmd['releasedTaskCount'])
+        self.assertIsNone(self.control('BD-one')['deviceCommand'])
+        for action in ('START', 'SWITCH'):
+            with self.assertRaises(HTTPException):
+                self.command('BD-one', action, 'too-early')
+        self.ack('AM-two', cmd)
+        start = self.control('BD-one')['deviceCommand']
+        self.assertEqual(('START', 'DEVICE_DISPATCH', True), (start['action'], start['mode'], start['switching']))
+        self.ack('AM-two', cmd)
+        self.assertEqual(start, self.control('BD-one')['deviceCommand'])
+        self.assertEqual(cmd['commandId'], self.command('AM-two', 'SWITCH')['commandId'])
+        self.assertTrue(self.control('AM-two')['stopRequired'])
+        self.ack('BD-one', start)
+        self.pair('BD-one')
+        back = self.command('BD-one', 'SWITCH', 'back')
+        self.ack('BD-one', back)
+        self.assertEqual('PRIORITY_DETAIL', self.control('AM-two')['deviceCommand']['mode'])
+        self.assertTrue(self.control('BD-one')['stopRequired'])
+
+    def test_rate_limit_switch_enforces_device_and_generation(self):
+        self.pair()
+        client = TestClient(api_server.app)
+        url = '/api/v1/devices/me/rate-limit-switch'
+        body = {'requestId': str(uuid.uuid4()), 'stopGeneration': 0}
+        self.assertEqual(401, client.post(url, json=body).status_code)
+        self.assertEqual(403, client.post(url, json=body, headers={'Authorization': self.auth('BD-one')}).status_code)
+        headers = {'Authorization': self.auth('AM-two')}
+        self.assertEqual(409, client.post(url, json=dict(body, stopGeneration=12), headers=headers).status_code)
+        source = client.post(url, json=body, headers=headers).json()['command']
+        self.assertTrue(source['automatic'])
+        self.assertEqual(source, client.post(url, json=body, headers=headers).json()['command'])
+        self.ack('AM-two', source)
+        self.assertEqual('START', self.control('BD-one')['deviceCommand']['action'])
+        self.assertFalse(self.control('BD-one')['deviceCommand']['automatic'])
+
+    def test_switch_rejects_missing_mismatched_busy_or_resting_peer_before_stop(self):
+        with self.assertRaises(HTTPException):
+            self.command('AM-two', 'SWITCH')
+        for changes in [dict(phonePair='b'*64), dict(health={}), dict(collectionRunning=True),
+                        dict(plannedRestKind='BAIDU_REST'), dict(accessibilityConnected=False)]:
+            self.pair(**changes)
+            with self.assertRaises(HTTPException):
+                self.command('AM-two', 'SWITCH')
+            self.assertIsNone(self.control('AM-two')['deviceCommand'])
+        self.pair()
+        stop = self.command('AM-two', 'SWITCH')
+        with closing(api_server.mobile_conn()) as conn, conn:
+            conn.execute("UPDATE collector_device SET last_heartbeat_at='' WHERE id=?", (self.ids['BD-one'],))
+        self.assertEqual('FAILED', self.ack('AM-two', stop)['status'])
+        self.assertIsNone(self.control('BD-one')['deviceCommand'])
+
+    def test_switch_never_starts_target_after_stop_failure_or_fleet_stop(self):
+        self.pair()
+        cmd = self.command('AM-two', 'SWITCH')
+        self.ack('AM-two', cmd, 'FAILED')
+        self.assertIsNone(self.control('BD-one')['deviceCommand'])
+        cmd = self.command('AM-two', 'SWITCH', 'again')
+        api_server.collector_monitor_stop_all(api_server.FleetStopRequest(requestId='fleet-switch'), '123456')
+        with self.assertRaises(HTTPException):
+            self.ack('AM-two', cmd)
+        self.assertIsNone(self.control('BD-one')['deviceCommand'])
+        self.assertTrue(self.control('BD-one')['stopRequired'])
+
+    def test_switch_release_failure_blocks_target_until_release_and_stop_ack(self):
+        self.pair()
+        with patch.object(api_server, '_release_device_tasks', side_effect=api_server.sqlite3.OperationalError):
+            with self.assertRaises(HTTPException):
+                self.command('AM-two', 'SWITCH')
+        self.assertIsNone(self.control('BD-one')['deviceCommand'])
+        cmd = self.command('AM-two', 'SWITCH')
+        self.assertTrue(cmd['releaseComplete'])
+        self.assertIsNone(self.control('BD-one')['deviceCommand'])
+        self.ack('AM-two', cmd)
+        self.assertTrue(self.control('BD-one')['deviceCommand']['switching'])
+
+    def test_switch_start_expires_and_old_receipt_cannot_restart_it(self):
+        self.pair()
+        self.ack('AM-two', self.command('AM-two', 'SWITCH'))
+        command = self.control('BD-one')['deviceCommand']
+        with closing(api_server.mobile_conn()) as conn, conn:
+            conn.execute('UPDATE collector_device_command SET switch_until=1 WHERE id=?', (command['commandId'],))
+        self.assertTrue(self.control('BD-one')['stopRequired'])
+        self.assertEqual('FAILED', self.ack('BD-one', command)['status'])
+
+    def test_switch_requires_target_receipt_before_dispatch(self):
+        self.add_tasks(1)
+        self.pair()
+        self.ack('AM-two', self.command('AM-two', 'SWITCH'))
+        target = self.control('BD-one')['deviceCommand']
+        self.assertIsNone(self.claim('BD-one'))
+        self.ack('BD-one', target)
+        self.assertIsNotNone(self.claim('BD-one'))
+
+    def test_switch_late_target_receipt_without_poll_cannot_allow_dispatch(self):
+        self.add_tasks(1)
+        self.pair()
+        self.ack('AM-two', self.command('AM-two', 'SWITCH'))
+        target = self.control('BD-one')['deviceCommand']
+        with closing(api_server.mobile_conn()) as conn, conn:
+            conn.execute('UPDATE collector_device_command SET switch_until=1 WHERE id=?', (target['commandId'],))
+        self.assertEqual('FAILED', self.ack('BD-one', target)['status'])
+        self.assertTrue(self.control('BD-one')['stopRequired'])
+        self.assertIsNone(self.claim('BD-one'))
+
+    def test_switch_new_target_stop_cancels_handoff(self):
+        self.pair()
+        source = self.command('AM-two', 'SWITCH')
+        stop = self.command('BD-one', 'STOP', 'cancel')
+        self.ack('BD-one', stop)
+        self.assertEqual('FAILED', self.ack('AM-two', source)['status'])
+        self.assertTrue(self.control('BD-one')['stopRequired'])
 
     def test_http_routes_require_monitor_password_and_device_auth(self):
         client = TestClient(api_server.app)

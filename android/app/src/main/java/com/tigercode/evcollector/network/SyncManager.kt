@@ -46,7 +46,7 @@ class SyncManager(
 ) {
     suspend fun runOnce(): SyncOutcome {
         if (AmapSliderRecoveryStore.blocksNewTask(context)) {
-            return SyncOutcome.SliderRestart("滑块恢复或任务释放尚未结束，暂停领取新任务")
+            return SyncOutcome.SliderRestart("高德恢复或任务释放尚未结束，暂停领取新任务")
         }
         return try {
             runOnceAllowed()
@@ -271,6 +271,7 @@ class SyncManager(
                             resultSummary = summary,
                         ),
                     )
+                    AmapSliderRecoveryStore.taskCompleted(context)
                     SyncOutcome.Completed(details.size)
                 } finally {
                     leaseRenewJob?.cancelAndJoin()
@@ -442,12 +443,8 @@ class SyncManager(
     private fun deferSliderRestart(
         task: RemoteTaskDto?, deviceCode: String, mode: String, error: AmapSliderRestartException,
     ): SyncOutcome {
-        task?.let {
-            AmapSliderRecoveryStore.rememberLease(context,
-                AmapSliderRecoveryStore.PendingLease(it.id, deviceCode, it.leaseToken, mode))
-        }
-        // A concurrent manual/fleet stop must not re-arm the automatic restart.
-        if (AppPreferences.isScanning(context)) AmapSliderRecoveryStore.request(context)
+        val lease = task?.let { AmapSliderRecoveryStore.PendingLease(it.id, deviceCode, it.leaseToken, mode) }
+        AmapSliderRecoveryStore.request(context, lease, error.rateLimited)
         return SyncOutcome.SliderRestart(error.message.orEmpty())
     }
 

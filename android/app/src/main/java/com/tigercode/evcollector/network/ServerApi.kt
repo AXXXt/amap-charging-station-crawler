@@ -153,6 +153,7 @@ data class DeviceCommandDto(
     @SerializedName("automatic") val automatic: Boolean = false,
     @SerializedName("switching") val switching: Boolean = false,
     @SerializedName("switchExpired") val switchExpired: Boolean = false,
+    @SerializedName("switchPeerAwake") val switchPeerAwake: Boolean? = null,
 )
 
 data class RateLimitSwitchRequest(val requestId: String, val stopGeneration: Long)

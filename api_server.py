@@ -1474,7 +1474,7 @@ def _require_mobile_device(authorization):
     return row
 
 
-def _update_monitor_device_task(device_id, task_id, status, stage=None):
+def _update_monitor_device_task(device_id, task_id, status, stage=None, *, finished_task=None):
     """更新设备当前任务指针（MONITOR 模式专用）。
 
     `collector_device.current_task_id` 上有部分唯一索引（`idx_device_current_task`）：
@@ -1505,10 +1505,15 @@ def _update_monitor_device_task(device_id, task_id, status, stage=None):
                    WHERE current_task_id = ? AND id != ?""",
                 (now, task_id, device_id),
             )
-        conn.execute(
-            "UPDATE collector_device SET current_task_id=?, status=?, updated_at=? WHERE id=?",
-            (task_id or None, status, now, device_id),
+        # A late completion/release must not erase a newer claim on the same device.
+        updated = conn.execute(
+            "UPDATE collector_device SET current_task_id=?, status=?, updated_at=? WHERE id=?"
+            + (" AND current_task_id=?" if finished_task else ""),
+            (task_id or None, status, now, device_id) + ((finished_task,) if finished_task else ()),
         )
+        if not updated.rowcount:
+            conn.rollback()
+            return
         collector_monitor.record_task_step(conn, device_id, task_id, stage, int(time.time()))
         conn.commit()
     except Exception as error:
@@ -2119,6 +2124,14 @@ def mobile_heartbeat(
     ).fetchone()
     conn.commit()
     conn.close()
+    # Repair legacy clients after two stopped heartbeats, even before the next manual switch.
+    if (row['current_task_id'] and row['status'] == device['status'] == 'STOPPED'
+            and device['current_task_id'] == row['current_task_id']
+            and collector_monitor.switch_caps(row).get('collectionRunning') is False):
+        with fleet_control.dispatch_guard(MOBILE_DB_PATH), closing(mobile_conn()) as conn:
+            current = conn.execute('SELECT * FROM collector_device WHERE id=?', (row['id'],)).fetchone()
+            if current and current['current_task_id'] == row['current_task_id']:
+                row = _reconcile_stopped_pointer(conn, current)
     return {"device": _mobile_device_payload(row)}
 
 
@@ -2143,6 +2156,12 @@ def mobile_config(authorization: Optional[str] = Header(None)):
             with fleet_control.dispatch_guard(MOBILE_DB_PATH), conn:
                 collector_health.expire_restarts(conn, now)
                 control = fleet_control.snapshot(conn, device)
+        command = control.get('deviceCommand') or {}
+        if command.get('switching') and command['action'] == 'STOP' and command['status'] == 'QUEUED':
+            peer = conn.execute('''SELECT d.last_heartbeat_at FROM collector_device_command c
+                                   JOIN collector_device d ON d.id=c.switch_peer WHERE c.id=?''',
+                                (command['commandId'],)).fetchone()
+            command['switchPeerAwake'] = bool(peer and (peer['last_heartbeat_at'] or '') > command['requestedAt'])
         control['captureId'] = collector_health.pending_capture(conn, device['id'], now)
     return {
         "scanEnabled": not control["stopRequired"] and control["releaseComplete"] and not control["restartPending"],
@@ -2505,9 +2524,60 @@ def mobile_rate_limit_switch(request: RateLimitSwitchRequest, authorization: Opt
                           request_id, rate_generation=request.stopGeneration)
 
 
+def _mysql_device_has_live_lease(device_id):
+    # All three queues may be present on the same installation. Unknown expiry is busy.
+    from cross_platform_monitor import unix_time
+    now = _henan_mysql_utcnow()
+    with closing(_henan_mysql_conn()) as mysql, mysql.cursor() as cursor:
+        for table in ('station_monitor_task', 'henan_heavy_truck_charging_station_task',
+                      'station_monitor_supplement_task'):
+            cursor.execute('SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name=%s',
+                           (table,))
+            if not cursor.fetchone():
+                continue
+            supplement = table == 'station_monitor_supplement_task'
+            active = '(1,2)' if supplement else "('LEASED','RUNNING')"
+            cursor.execute(f"SELECT 1 FROM {table} WHERE lease_device_id=%s AND status IN {active} "
+                           "AND (lease_expires_at IS NULL OR lease_expires_at >= %s) LIMIT 1",
+                           (device_id, unix_time(now) if supplement else now))
+            if cursor.fetchone():
+                return True
+    return False
+
+
+def _reconcile_stopped_pointer(conn, peer):
+    """Under dispatch_guard, repair a stale display pointer only. Never revoke a live lease."""
+    if not peer or not peer['current_task_id'] or peer['status'] != 'STOPPED':
+        return peer
+    caps = collector_monitor.switch_caps(peer)
+    control = fleet_control.snapshot(conn, peer)
+    latest = device_control.latest(conn, peer['id'])
+    if (caps.get('collectionRunning') is not False or caps.get('plannedRestKind')
+            or not collector_monitor.heartbeat_recent(peer['last_heartbeat_at'], int(time.time()))
+            or control['fleetStopRequired'] or not control['releaseComplete']
+            or latest and (latest['status'] == 'QUEUED' or
+                           (latest['acknowledged_at'] or '') >= peer['last_heartbeat_at'])):
+        return peer
+    if conn.execute("""SELECT 1 FROM scan_task WHERE assigned_device_id=? AND status IN ('LEASED','RUNNING')
+                       AND (julianday(lease_expires_at) IS NULL OR julianday(lease_expires_at)>=julianday('now')) LIMIT 1""",
+                    (peer['id'],)).fetchone():
+        return peer
+    try:
+        if _mysql_configured() and _mysql_device_has_live_lease(peer['id']):
+            return peer
+    except pymysql.MySQLError:
+        return peer
+    # A heartbeat/progress request may have arrived while the authoritative DB was queried.
+    with conn:
+        conn.execute("""UPDATE collector_device SET current_task_id=NULL,updated_at=?
+                        WHERE id=? AND current_task_id=? AND status='STOPPED' AND last_heartbeat_at=? AND updated_at=?""",
+                     (_mobile_utc(), peer['id'], peer['current_task_id'], peer['last_heartbeat_at'], peer['updated_at']))
+    return conn.execute('SELECT * FROM collector_device WHERE id=?', (peer['id'],)).fetchone()
+
+
 def _check_peer_idle(conn, device, peer=None):
     if peer is None:
-        peer = collector_monitor.switch_pairs(conn).get(device['id'])
+        peer = _reconcile_stopped_pointer(conn, collector_monitor.switch_pairs(conn).get(device['id']))
     if not peer:
         return
     latest = device_control.latest(conn, peer['id'])
@@ -2526,7 +2596,7 @@ def _switch_command(conn, device, request_id, state, rate_generation):
             raise HTTPException(409, detail='REQUEST_ID_CONFLICT')
         command = existing
     else:
-        peer = collector_monitor.switch_pairs(conn).get(device['id'])
+        peer = _reconcile_stopped_pointer(conn, collector_monitor.switch_pairs(conn).get(device['id']))
         problem = collector_monitor.switch_problem(conn, device, peer, int(time.time()))
         if problem:
             raise HTTPException(409, detail=problem)
@@ -3129,7 +3199,7 @@ def mobile_complete_task(
             )
         except monitor_scheduler.MonitorTaskError as error:
             raise HTTPException(409, detail=str(error))
-        _update_monitor_device_task(device["id"], "", "IDLE", "REPORTED")
+        _update_monitor_device_task(device["id"], "", "IDLE", "REPORTED", finished_task=task_id)
         _record_health_event(collector_health.task_result, device['id'], True)
         return {"task": task}
     henan_task = _henan_mysql_get_task(task_id) if HENAN_MYSQL_AUTHORITATIVE else None
@@ -3237,8 +3307,9 @@ def mobile_release_task(
         task = monitor_scheduler.release(DB_CONFIG, task_id, device["id"], request.leaseToken)
     except monitor_scheduler.MonitorTaskError as error:
         raise HTTPException(409, detail=str(error))
-    stage = "BAIDU_REST" if collector_monitor.device_platform(device) == "BAIDU" else "RETURNED"
-    _update_monitor_device_task(device["id"], "", "IDLE", stage)
+    stage = ("BAIDU_REST" if collector_monitor.device_platform(device) == "BAIDU" and
+             request.errorCode in ("", "SCHEDULED_REST") else "RETURNED")
+    _update_monitor_device_task(device["id"], "", "IDLE", stage, finished_task=task_id)
     return {"released": True, "task": task}
 
 
@@ -3258,7 +3329,7 @@ def mobile_fail_task(
             )
         except monitor_scheduler.MonitorTaskError as error:
             raise HTTPException(409, detail=str(error))
-        _update_monitor_device_task(device["id"], "", "IDLE", "REPORTED")
+        _update_monitor_device_task(device["id"], "", "IDLE", "REPORTED", finished_task=task_id)
         _record_health_event(collector_health.task_result, device['id'], False)
         return {"task": task}
     henan_task = _henan_mysql_get_task(task_id) if HENAN_MYSQL_AUTHORITATIVE else None

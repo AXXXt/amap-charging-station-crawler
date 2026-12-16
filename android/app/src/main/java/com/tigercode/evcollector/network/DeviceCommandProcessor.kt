@@ -1,8 +1,20 @@
 package com.tigercode.evcollector.network
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 
 data class DeviceCommandReceipt(val key: String, val status: String, val error: String = "")
+
+// Accessibility can reconnect while a manual resume is in flight. An old STOP receipt
+// must not cancel that click. A running engine, global stop or release barrier still wins.
+internal fun FleetControlDto.needsLocalStop(active: Boolean, firstSeen: Boolean): Boolean {
+    if (!stopRequired && releaseComplete) return false
+    val stop = deviceCommand?.takeIf { it.action == "STOP" && it.stopGeneration == stopGeneration }
+    if (stop?.status == "QUEUED") return false // Joined by DeviceCommandProcessor.
+    if (active) return true
+    return firstSeen && (fleetStopRequired || !releaseComplete || stop?.status != "APPLIED")
+}
 
 /** Commands are receipts, not a persistent instruction to auto-restart after a later stop. */
 internal class DeviceCommandProcessor(
@@ -35,6 +47,20 @@ internal class DeviceCommandProcessor(
                     switchMap(false) {
                         val latest = readControl()
                         current(command, latest) && latest.releaseComplete && latest.deviceCommand?.switchExpired == false
+                    }
+                    // New servers require a heartbeat after the switch request. Older servers omit this field.
+                    if (command.switchPeerAwake != null) {
+                        check(withTimeoutOrNull(20_000L) {
+                            do {
+                                val latest = readControl()
+                                if (!current(command, latest) || !latest.releaseComplete || latest.deviceCommand?.switchExpired != false) {
+                                    return@withTimeoutOrNull false
+                                }
+                                if (latest.deviceCommand.switchPeerAwake == true) break
+                                delay(600L)
+                            } while (true)
+                            true
+                        } == true) { "同机采集端未及时响应或切换已取消，请检查无障碍和后台权限" }
                     }
                 } catch (error: CancellationException) {
                     throw error

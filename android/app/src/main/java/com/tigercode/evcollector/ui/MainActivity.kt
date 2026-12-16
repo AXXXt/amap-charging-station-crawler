@@ -68,6 +68,11 @@ class MainActivity : AppCompatActivity() {
         refreshUi()
     }
 
+    override fun onResume() {
+        super.onResume()
+        com.tigercode.evcollector.network.DeviceCommandClient.pollNow()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)

@@ -45,6 +45,33 @@ class DeviceCommandProcessorTest {
         assertFalse(target.preservingMode)
     }
 
+    @Test fun appliedStopCannotCancelManualResumeOnAccessibilityReconnect() {
+        val device = Device()
+        val stop = device.command.copy(action = "STOP", status = "APPLIED", switching = true)
+        val control = device.control.copy(stopRequired = true, deviceCommand = stop)
+        assertFalse(control.needsLocalStop(active = false, firstSeen = true))
+        assertFalse(control.needsLocalStop(active = false, firstSeen = false))
+        assertTrue(control.needsLocalStop(active = true, firstSeen = false))
+        assertTrue(control.copy(fleetStopRequired = true).needsLocalStop(false, true))
+        assertTrue(control.copy(releaseComplete = false).needsLocalStop(false, true))
+        assertFalse(control.copy(deviceCommand = stop.copy(status = "QUEUED")).needsLocalStop(true, true))
+    }
+
+    @Test fun switchingRequiresPeerHeartbeatAndStillCurrentStopAfterWake() = runBlocking {
+        for (expired in listOf(false, true)) {
+            val source = Device()
+            val stop = source.command.copy(action = "STOP", switching = true, switchPeerAwake = false)
+            source.control = source.control.copy(stopRequired = true, deviceCommand = stop)
+            source.onPrepare = {
+                source.control = source.control.copy(deviceCommand = stop.copy(switchPeerAwake = true, switchExpired = expired))
+            }
+            source.processor().apply(source.control)
+            assertEquals(listOf(false), source.mapActions)
+            assertEquals(listOf(if (expired) "11:FAILED" else "11:APPLIED"), source.receipts)
+            assertEquals(0, source.starts)
+        }
+    }
+
     @Test fun switchingHonorsRestTimeoutAndStopWhileOpening() = runBlocking {
         for (expired in listOf(false, true)) {
             val target = Device()

@@ -16,6 +16,8 @@ import com.tigercode.evcollector.network.RetrofitClient
 import com.tigercode.evcollector.network.TaskActionRequest
 import com.tigercode.evcollector.privileged.ShizukuMapController
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -90,7 +92,11 @@ object AmapSliderRecoveryStore {
     }
     @Synchronized fun pendingLease(context: Context): PendingLease? =
         prefs(context).getString("pending_lease", null)?.let { gson.fromJson(it, PendingLease::class.java) }
-    @Synchronized fun clearLease(context: Context) {
+    @Synchronized fun saveForRelease(context: Context, lease: PendingLease) {
+        check(prefs(context).edit().putString("pending_lease", gson.toJson(lease)).commit()) { "无法保存待归还任务" }
+    }
+    @Synchronized fun clearLease(context: Context, expected: PendingLease) {
+        if (pendingLease(context) != expected) return
         check(prefs(context).edit().remove("pending_lease").commit()) { "无法保存任务释放结果" }
     }
     fun blocksNewTask(context: Context): Boolean = state(context) != null || pendingLease(context) != null
@@ -101,6 +107,11 @@ class AmapSliderRecoveryController(
     private val context: Context,
     private val notify: (String) -> Unit,
 ) {
+    private companion object {
+        // The engine and stopped heartbeat may both try to return the same lease.
+        val releaseLock = Mutex()
+    }
+
     private fun running() = AppPreferences.isScanning(context)
     private var lastLoggedStatus = ""
     private var scheduledDeadlineElapsed = 0L
@@ -116,10 +127,12 @@ class AmapSliderRecoveryController(
         }
     }
 
-    suspend fun releasePendingLease(): Boolean = withContext(Dispatchers.IO) {
+    suspend fun releasePendingLease(): Boolean = releaseLock.withLock { releaseCurrentLease() }
+
+    private suspend fun releaseCurrentLease(): Boolean = withContext(Dispatchers.IO) {
         val lease = AmapSliderRecoveryStore.pendingLease(context) ?: return@withContext true
         try {
-            val api = RetrofitClient.serverApi(AppPreferences.serverUrl(context), context)
+            val api = FleetControlClient.api(context)
             val body = TaskActionRequest(deviceCode = lease.deviceCode, mode = lease.mode, leaseToken = lease.leaseToken)
             if (lease.mode.startsWith("MONITOR")) {
                 check(api.releaseTask(lease.taskId, body)["released"] == true) { "服务端未确认任务释放" }
@@ -127,7 +140,7 @@ class AmapSliderRecoveryController(
                 // The legacy NORMAL queue has no release endpoint; use its existing retry protocol.
                 api.failTask(lease.taskId, body.copy(errorCode = "SLIDER_RESTART", errorMessage = "地图暂停，重启高德后重试", retryable = true))
             }
-            AmapSliderRecoveryStore.clearLease(context)
+            AmapSliderRecoveryStore.clearLease(context, lease)
             AppPreferences.appendLog(context, if (lease.mode.startsWith("MONITOR")) "高德恢复：当前任务已释放回队列" else "高德恢复：普通任务已提交重试")
             true
         } catch (error: CancellationException) {
@@ -137,7 +150,7 @@ class AmapSliderRecoveryController(
                 JsonParser.parseString(error.response()?.errorBody()?.string().orEmpty()).asJsonObject.get("detail")?.asString
             }.getOrNull() else null
             if (detail in setOf("TASK_LEASE_STALE", "TASK_NOT_ACTIVE", "TASK_NOT_FOUND")) {
-                AmapSliderRecoveryStore.clearLease(context)
+                AmapSliderRecoveryStore.clearLease(context, lease)
                 AppPreferences.appendLog(context, "高德恢复：原任务租约已不属于本机，无需再次释放")
                 true
             } else {
@@ -179,7 +192,14 @@ class AmapSliderRecoveryController(
             AppPreferences.setScanning(context, false)
             val reason = when (error.code()) {
                 404, 405 -> "请升级调度服务"
-                409 -> "请检查同机百度采集端是否在线、空闲且已授权，以及设备停采状态"
+                409 -> when (val detail = runCatching {
+                    JsonParser.parseString(error.response()?.errorBody()?.string().orEmpty()).asJsonObject.get("detail")?.asString
+                }.getOrNull()) {
+                    "SWITCH_STOPPED" -> "本机或百度端受全停保护，请确认后手动恢复对应采集端"
+                    "SWITCH_PEER_BUSY" -> "百度端正在采集、归还任务或执行指令"
+                    else -> detail?.takeIf { it.startsWith("请") || it.startsWith("同机") || it.startsWith("设备") || it.startsWith("目标端") }
+                        ?.take(100) ?: "请检查同机百度采集端是否在线、空闲且已授权，以及设备停采状态"
+                }
                 else -> "请检查设备注册和调度服务（${error.code()}）"
             }
             val message = "高德重启两次仍限频，已暂停，未能切换百度。$reason"

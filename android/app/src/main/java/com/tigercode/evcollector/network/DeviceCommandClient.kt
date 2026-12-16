@@ -14,10 +14,14 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Lives with accessibility, so stopping collection does not stop command reception or heartbeat. */
 object DeviceCommandClient {
+    private val wake = Channel<Unit>(Channel.CONFLATED)
+    fun pollNow() { wake.trySend(Unit) }
+
     private val activityStops = linkedMapOf<Any, suspend () -> Unit>()
 
     fun attachActivity(owner: Any, stop: suspend () -> Unit) { activityStops[owner] = stop }
@@ -58,9 +62,10 @@ object DeviceCommandClient {
                 }
                 AppPreferences.setScanning(app, true)
                 CollectorKeepAliveService.start(app)
-                withTimeout(5_000L) {
+                check(withTimeoutOrNull(5_000L) {
                     while (!CollectorKeepAliveService.isCollectingServiceRunning()) delay(50L)
-                }
+                    true
+                } == true) { "采集服务启动超时，请检查后台运行权限" }
                 check(AppPreferences.isScanning(app)) { "采集服务未能启动，请查看手机端日志" }
                 if (!restarting && !switching) ChargingAccessibilityService.current()?.launchAmap()
                 if (restarting) {
@@ -92,7 +97,7 @@ object DeviceCommandClient {
             },
             prepareRestart = { allowed -> RemoteMapRestart.prepare(app, allowed) },
             switchMap = { opening, allowed ->
-                if (opening) RemoteMapRestart.open(app, allowed) else RemoteMapRestart.close(app, allowed)
+                if (opening) RemoteMapRestart.open(app, allowed) else RemoteMapRestart.handOff(app, allowed)
             },
             switchReady = {
                 val caps = collectorCapabilities(app)
@@ -109,6 +114,8 @@ object DeviceCommandClient {
                     health["screenOn"] == true && health["shizuku"] == "READY"
             },
         )
+        var lastStop: Pair<Long, Long?>? = null
+        var lastRunning: Boolean? = null
         var lastGlobalStop = -1L
         var lastCapture: String? = null
         var lastHeartbeat = 0L
@@ -119,21 +126,25 @@ object DeviceCommandClient {
                 if (apiServer != configuredServer) {
                     api = FleetControlClient.api(app)
                     apiServer = configuredServer
+                    lastStop = null
+                    lastRunning = null
                     lastGlobalStop = -1L
                     lastHeartbeat = 0L
                 }
                 val control = FleetControlClient.control(app, api, allowRegistration = true)
-                if (control.stopRequired || !control.releaseComplete) {
-                    if (AppPreferences.isScanning(app) || lastGlobalStop != control.stopGeneration) {
-                        stopLocal(app)
-                        if (control.deviceCommand?.action != "STOP") FleetControlClient.markStopped(app)
-                    }
-                    if (control.fleetStopRequired && lastGlobalStop != control.stopGeneration) {
-                        api.acknowledgeStop(FleetGenerationRequest(control.stopGeneration))
-                        lastGlobalStop = control.stopGeneration
-                    }
+                val stopping = control.stopRequired || !control.releaseComplete
+                val stopKey = control.stopGeneration to control.deviceCommand?.commandId
+                val active = AppPreferences.isScanning(app) || CollectorKeepAliveService.isCollectingServiceRunning()
+                if (control.needsLocalStop(active, lastStop != stopKey)) {
+                    stopLocal(app)
+                    if (control.deviceCommand?.action != "STOP") FleetControlClient.markStopped(app)
                 }
                 processor.apply(control)
+                lastStop = stopKey.takeIf { stopping }
+                if (control.fleetStopRequired && lastGlobalStop != control.stopGeneration) {
+                    api.acknowledgeStop(FleetGenerationRequest(control.stopGeneration))
+                    lastGlobalStop = control.stopGeneration
+                }
                 val capture = control.captureId
                 if (capture != null && capture != lastCapture && control.deviceCommand?.status != "QUEUED") {
                     lastCapture = capture
@@ -142,16 +153,23 @@ object DeviceCommandClient {
                     launch { DeviceHealth.respond(app, client, server, capture) }
                 }
                 val now = SystemClock.elapsedRealtime()
-                if (now - lastHeartbeat >= 15_000L) {
+                val running = AppPreferences.isScanning(app)
+                if (running != lastRunning || now - lastHeartbeat >= 15_000L) {
                     api.heartbeat(HeartbeatRequest(
-                        status = if (AppPreferences.isScanning(app)) "RUNNING" else "STOPPED",
+                        status = if (running) "RUNNING" else "STOPPED",
                         lastError = AppPreferences.remoteError(app),
                         appVersion = CollectorVersions.APP_VERSION,
                         parserVersion = CollectorVersions.PARSER_VERSION,
                         targetAppVersion = "",
                         capabilities = collectorCapabilities(app),
                     ))
+                    if (!running && !AppPreferences.isScanning(app) && !CollectorKeepAliveService.isCollectingServiceRunning()) {
+                        if (AmapSliderRecoveryStore.pendingLease(app) != null) {
+                            com.tigercode.evcollector.engine.AmapSliderRecoveryController(app) {}.releasePendingLease()
+                        }
+                    }
                     lastHeartbeat = now
+                    lastRunning = running
                 }
             } catch (error: CancellationException) {
                 throw error
@@ -163,7 +181,8 @@ object DeviceCommandClient {
                     lastErrorAt = now
                 }
             }
-            delay(3_000L)
+            // An activity resume also proves a frozen peer is awake, even if its mode is unchanged.
+            if (withTimeoutOrNull(3_000L) { wake.receive() } != null) lastRunning = null
         }
     }
 }

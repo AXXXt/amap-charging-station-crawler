@@ -370,9 +370,10 @@ class CollectorKeepAliveService : Service() {
             active.fleetWatchJob?.cancelAndJoin()
             active.loopJob?.cancelAndJoin()
             active.stopSelf()
-            kotlinx.coroutines.withTimeout(5_000L) {
+            check(kotlinx.coroutines.withTimeoutOrNull(5_000L) {
                 while (remoteInstance === active) delay(25L)
-            }
+                true
+            } == true) { "等待采集服务停止超时" }
         }
 
         private const val CHANNEL_ID = "collector_foreground"

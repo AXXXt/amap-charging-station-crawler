@@ -22,11 +22,13 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import retrofit2.HttpException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.io.EOFException
@@ -135,7 +137,17 @@ class SyncManager(
                 failureTitle = "页面恢复失败"
                 engine.prepareForRemoteTask()
                 failureTitle = "同步失败"
-                val claim = activeApi.claimTask(ClaimTaskRequest(deviceCode, collectionMode))
+                // A stop racing the claim must still receive the token before cancellation.
+                currentCoroutineContext().ensureActive()
+                // A claim can involve several database queues. Do not use the short poll timeout:
+                // losing the response after assignment also loses the token needed to return it.
+                val claim = withContext(NonCancellable) {
+                    val response = withTimeoutOrNull(30_000L) {
+                        activeApi.claimTask(ClaimTaskRequest(deviceCode, collectionMode))
+                    } ?: error("领取任务超时，请检查调度服务")
+                    response.also { claimedTask = it.task }
+                }
+                currentCoroutineContext().ensureActive()
                 if (claim.reason == "FLEET_STOPPED") {
                     engine.stop()
                     FleetControlClient.markStopped(context)
@@ -150,7 +162,6 @@ class SyncManager(
                     throw FleetStoppedException()
                 }
                 val task = claim.task
-                claimedTask = task
                 if (task == null) {
                     uploadPendingResults(
                         api = activeApi,
@@ -432,9 +443,15 @@ class SyncManager(
                 }
                 SyncOutcome.Failed(friendlyNetworkError(error), failureTitle)
             } finally {
+                val cancelled = !currentCoroutineContext().isActive
                 withContext(NonCancellable) {
                     fleetWatchJob?.cancelAndJoin()
                     leaseRenewJob?.cancelAndJoin()
+                    if (cancelled && collectionMode.startsWith("MONITOR")) claimedTask?.let { task ->
+                        val lease = AmapSliderRecoveryStore.PendingLease(task.id, deviceCode, task.leaseToken, collectionMode)
+                        AmapSliderRecoveryStore.saveForRelease(context, lease)
+                        com.tigercode.evcollector.engine.AmapSliderRecoveryController(context) {}.releasePendingLease()
+                    }
                 }
             }
         }

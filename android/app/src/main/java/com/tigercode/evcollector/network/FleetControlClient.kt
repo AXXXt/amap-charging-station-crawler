@@ -1,6 +1,8 @@
 package com.tigercode.evcollector.network
 
 import android.content.Context
+import com.google.gson.JsonParser
+import kotlinx.coroutines.delay
 import android.os.Build
 import android.os.SystemClock
 import com.tigercode.evcollector.core.engine.AmapSliderRestartPolicy
@@ -46,7 +48,7 @@ private fun switchCapabilities(context: Context): Map<String, Any> = runCatching
         pm.checkSignatures(context.packageName, "com.tigercode.bdcollector") != android.content.pm.PackageManager.SIGNATURE_MATCH ||
         pm.getLaunchIntentForPackage(ChargingAccessibilityService.AMAP_PACKAGE) == null) return emptyMap()
     val digest = java.security.MessageDigest.getInstance("SHA-256").digest("collector-switch-v1:$id".toByteArray())
-    mapOf<String, Any>("collectorSwitch" to 1, "phonePair" to digest.joinToString("") { "%02x".format(it) })
+    mapOf<String, Any>("collectorSwitch" to 1, "peerWake" to 1, "phonePair" to digest.joinToString("") { "%02x".format(it) })
 }.getOrDefault(emptyMap())
 
 private fun plannedRest(context: Context): Map<String, Any> {
@@ -100,10 +102,27 @@ object FleetControlClient {
         val api = api(context)
         val control = control(context, api, allowRegistration = true)
         check(control.releaseComplete) { "全停任务仍在释放，请稍后再开始" }
-        val resumed = api.resumeDevice(FleetGenerationRequest(control.stopGeneration)).fleetControl
-        check(resumed?.supported == true && resumed.releaseComplete && !resumed.stopRequired &&
-            resumed.stopGeneration == control.stopGeneration
-        ) { "全部停止状态已变化，请稍后重新点击开始" }
+        val generation = FleetGenerationRequest(control.stopGeneration)
+        repeat(4) { attempt ->
+            try {
+                val resumed = api.resumeDevice(generation).fleetControl
+                check(resumed?.supported == true && resumed.releaseComplete && !resumed.stopRequired &&
+                    resumed.stopGeneration == control.stopGeneration
+                ) { "停采状态已变化，请重新点击开始" }
+                return
+            } catch (error: HttpException) {
+                if (error.code() != 409) throw error
+                val reason = runCatching { JsonParser.parseString(error.response()?.errorBody()?.string().orEmpty())
+                    .asJsonObject.get("detail")?.asString }.getOrNull()
+                if (reason != "SWITCH_PEER_BUSY") error("停采状态已变化或任务仍在释放，请稍后重新开始")
+                if (attempt == 3) error("同机另一端仍在采集或归还任务，请确认另一端已停止后重试")
+                delay(1_500L)
+                val fresh = control(context, api)
+                check(fresh.stopGeneration == control.stopGeneration && fresh.releaseComplete &&
+                    fresh.deviceCommand?.commandId == control.deviceCommand?.commandId
+                ) { "期间收到新的调度指令，请确认后再开始" }
+            }
+        }
     }
 
     fun markStopped(context: Context) {

@@ -128,6 +128,7 @@ object AppPreferences {
             .putBoolean(KEY_SCANNING, scanning)
             .apply()
         if (!scanning) com.tigercode.evcollector.engine.AmapSliderRecoveryStore.cancel(context)
+        com.tigercode.evcollector.network.DeviceCommandClient.pollNow()
     }
 
     fun activationCode(context: Context): String =

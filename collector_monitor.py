@@ -791,10 +791,17 @@ def switch_pairs(conn):
 def switch_problem(conn, source, target, now, *, stopping=None):
     if not target:
         return '未找到同机采集端，请安装并升级两个采集程序'
+    # A paired idle Xiaomi app can be frozen despite having accessibility enabled. Only
+    # upgraded peers may attempt wake-up. The stop receipt must prove the peer responded.
+    can_wake = switch_caps(source).get('peerWake') == switch_caps(target).get('peerWake') == 1
+    if stopping and can_wake and (target['last_heartbeat_at'] or '') <= stopping['requested_at']:
+        return '同机采集端未响应唤醒，请检查无障碍和后台权限'
     for row in (source, target):
         caps = switch_caps(row)
         health = caps.get('health')
-        if not heartbeat_recent(row['last_heartbeat_at'], now) or caps.get('accessibilityConnected') is not True:
+        waking = (row is target and not stopping and can_wake and target['status'] == 'STOPPED'
+                  and bool(target['last_heartbeat_at']))
+        if (not waking and not heartbeat_recent(row['last_heartbeat_at'], now)) or caps.get('accessibilityConnected') is not True:
             return '请确认同机两端在线并已开启无障碍'
         if not isinstance(health, dict) or health.get('shizuku') != 'READY' or health.get('screenOn') is not True or health.get('locked') is not False:
             return '请亮屏解锁并确认两端已授权 Shizuku'

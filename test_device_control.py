@@ -65,6 +65,87 @@ class DeviceControlTests(unittest.TestCase):
                 conn.execute('UPDATE collector_device SET capabilities=?,last_heartbeat_at=? WHERE id=?',
                              (json.dumps(caps), api_server._mobile_utc(), self.ids[current]))
 
+    def heartbeat(self, code, **changes):
+        with closing(api_server.mobile_conn()) as conn:
+            caps = json.loads(conn.execute('SELECT capabilities FROM collector_device WHERE id=?',
+                                            (self.ids[code],)).fetchone()[0])
+        caps.update(changes)
+        api_server.mobile_heartbeat(api_server.MobileHeartbeatRequest(status='STOPPED', capabilities=caps), self.auth(code))
+
+    def pointer(self, code):
+        with closing(api_server.mobile_conn()) as conn:
+            return conn.execute('SELECT current_task_id FROM collector_device WHERE id=?', (self.ids[code],)).fetchone()[0]
+
+    def freeze_amap(self):
+        self.pair('BD-one')
+        self.heartbeat('AM-two', peerWake=1)
+        with closing(api_server.mobile_conn()) as conn, conn:
+            conn.execute("UPDATE collector_device SET last_heartbeat_at='2001-01-01T00:00:00+00:00' WHERE id=?",
+                         (self.ids['AM-two'],))
+
+    def test_frozen_peer_requires_upgrade_and_fresh_heartbeat_before_start(self):
+        self.freeze_amap()
+        with self.assertRaises(HTTPException):
+            self.command('BD-one', 'SWITCH')
+        self.heartbeat('BD-one', peerWake=1)
+        stop = self.command('BD-one', 'SWITCH')
+        self.assertFalse(self.control('BD-one')['deviceCommand']['switchPeerAwake'])
+        self.assertIsNone(self.control('AM-two')['deviceCommand'])
+        self.heartbeat('AM-two')
+        self.assertTrue(self.control('BD-one')['deviceCommand']['switchPeerAwake'])
+        self.assertEqual('APPLIED', self.ack('BD-one', stop)['status'])
+        self.assertEqual('PRIORITY_DETAIL', self.control('AM-two')['deviceCommand']['mode'])
+
+    def test_frozen_peer_without_wake_response_never_starts(self):
+        self.freeze_amap()
+        self.heartbeat('BD-one', peerWake=1)
+        stop = self.command('BD-one', 'SWITCH')
+        self.assertEqual('FAILED', self.ack('BD-one', stop)['status'])
+        self.assertIsNone(self.control('AM-two')['deviceCommand'])
+
+    def test_resume_only_clears_expired_stopped_peer_pointer(self):
+        self.add_tasks(1)
+        task = self.claim('AM-two')
+        self.pair('idle')
+        self.heartbeat('AM-two')
+        self.heartbeat('AM-two')
+        def resume():
+            return api_server.mobile_resume_device(api_server.FleetGenerationRequest(stopGeneration=0),
+                                                   self.auth('BD-one'))['fleetControl']
+        with self.assertRaises(HTTPException) as busy:
+            resume()
+        self.assertEqual('SWITCH_PEER_BUSY', busy.exception.detail)
+        self.assertEqual(task['id'], self.pointer('AM-two'))
+        with closing(api_server.mobile_conn()) as conn, conn:
+            conn.execute("UPDATE scan_task SET lease_expires_at='2020-01-01T00:00:00+00:00' WHERE id=?", (task['id'],))
+        self.assertFalse(resume()['stopRequired'])
+        self.assertIsNone(self.pointer('AM-two'))
+        with closing(api_server.mobile_conn()) as conn:
+            self.assertEqual('LEASED', conn.execute('SELECT status FROM scan_task WHERE id=?', (task['id'],)).fetchone()[0])
+
+    def test_stopped_pointer_kept_for_rest_active_unknown_or_live_mysql_lease(self):
+        self.pair('idle')
+        api_server._update_monitor_device_task(self.ids['AM-two'], 'old', 'STOPPED')
+        self.heartbeat('AM-two', plannedRestKind='BACKOFF')
+        self.assertEqual('old', self.pointer('AM-two'))
+        self.heartbeat('AM-two', plannedRestKind=None, collectionRunning=True)
+        self.assertEqual('old', self.pointer('AM-two'))
+        with patch.object(api_server, '_mysql_configured', return_value=True), \
+                patch.object(api_server, '_mysql_device_has_live_lease', side_effect=[True, api_server.pymysql.OperationalError()]):
+            for _ in range(2):
+                self.heartbeat('AM-two', collectionRunning=False)
+                self.assertEqual('old', self.pointer('AM-two'))
+        self.heartbeat('AM-two')
+        self.assertIsNone(self.pointer('AM-two'))
+
+    def test_late_return_cannot_clear_new_task_and_switch_repairs_stale_pointer(self):
+        self.pair('BD-one')
+        api_server._update_monitor_device_task(self.ids['AM-two'], 'new', 'STOPPED')
+        api_server._update_monitor_device_task(self.ids['AM-two'], '', 'IDLE', 'RETURNED', finished_task='old')
+        self.assertEqual('new', self.pointer('AM-two'))
+        self.assertTrue(self.command('BD-one', 'SWITCH')['switching'])
+        self.assertIsNone(self.pointer('AM-two'))
+
     def test_switch_release_then_stop_receipt_then_one_target_start(self):
         self.add_tasks(2)
         self.claim('AM-two')

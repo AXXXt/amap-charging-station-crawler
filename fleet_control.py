@@ -40,6 +40,11 @@ def init_schema(conn):
     """)
 
     device_control.init_schema(conn)
+    with conn:
+        conn.execute('BEGIN IMMEDIATE')
+        columns = {row[1] for row in conn.execute('PRAGMA table_info(fleet_device_control)')}
+        if 'resume_command_id' not in columns:
+            conn.execute('ALTER TABLE fleet_device_control ADD COLUMN resume_command_id INTEGER NOT NULL DEFAULT 0')
 
 
 @contextmanager
@@ -207,9 +212,8 @@ def resume_device(conn, device, generation):
         raise FleetControlError('STOP_RELEASE_IN_PROGRESS')
     with conn:
         device_control.cancel_for_manual_resume(conn, device['id'])
-        conn.execute('INSERT INTO fleet_device_control(device_id,allowed_generation) VALUES(?,?) '
-                     'ON CONFLICT(device_id) DO UPDATE SET allowed_generation=excluded.allowed_generation',
-                     (device['id'],generation))
+        last_id = conn.execute('SELECT COALESCE(MAX(id),0) FROM collector_device_command').fetchone()[0]
+        device_control.grant_start(conn, device['id'], generation, last_id)
     return snapshot(conn,device)
 
 

@@ -16,6 +16,11 @@ internal fun FleetControlDto.needsLocalStop(active: Boolean, firstSeen: Boolean)
     return firstSeen && (fleetStopRequired || !releaseComplete || stop?.status != "APPLIED")
 }
 
+// Keep non-dispatch operations and pre-upgrade servers on the original local start path.
+internal fun FleetControlDto.manualStart(amapMode: String?): ManualCollectionRequest? =
+    if (amapMode != null && manualCommands) ManualCollectionRequest("START", stopGeneration, deviceCommand?.commandId, amapMode)
+    else null
+
 /** Commands are receipts, not a persistent instruction to auto-restart after a later stop. */
 internal class DeviceCommandProcessor(
     private val mode: String,
@@ -24,7 +29,7 @@ internal class DeviceCommandProcessor(
     private val save: (DeviceCommandReceipt) -> Unit,
     private val readControl: suspend () -> FleetControlDto,
     private val stop: suspend () -> Unit,
-    private val start: suspend (Boolean, Boolean) -> Unit,
+    private val start: suspend (Boolean, Boolean, String) -> Unit,
     private val acknowledge: suspend (DeviceCommandDto, String, String) -> Unit,
     private val prepareRestart: suspend (suspend () -> Boolean) -> Unit = { error("请升级 App 以支持重新启动") },
     private val switchMap: suspend (Boolean, suspend () -> Boolean) -> Unit = { _, _ -> error("请升级采集端") },
@@ -103,7 +108,9 @@ internal class DeviceCommandProcessor(
         if (!current(command, fresh) || fresh.stopRequired || !fresh.releaseComplete) return
         save(DeviceCommandReceipt(key, "EXECUTING"))
         val receipt = try {
-            check(command.mode == mode) { "采集模式不匹配，请更新 App 和采集服务器" }
+            val phoneMode = mode == "PRIORITY_DETAIL" && command.action == "START" &&
+                command.mode in setOf("AMAP_DISPATCH", "AMAP_HOURLY")
+            check(command.mode == mode || phoneMode) { "采集模式不匹配，请更新 App 和采集服务器" }
             val restarting = command.action == "RESTART"
             if (restarting || command.switching) {
                 val allowed: suspend () -> Boolean = {
@@ -118,7 +125,7 @@ internal class DeviceCommandProcessor(
                     return
                 }
             }
-            start(restarting, command.switching)
+            start(restarting, command.switching, command.mode)
             DeviceCommandReceipt(key, "APPLIED")
         } catch (error: CancellationException) {
             throw error

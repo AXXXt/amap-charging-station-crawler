@@ -788,7 +788,7 @@ def switch_pairs(conn):
     return pairs
 
 
-def switch_problem(conn, source, target, now, *, stopping=None):
+def switch_problem(conn, source, target, now, *, stopping=None, continue_stop=False):
     if not target:
         return '未找到同机采集端，请安装并升级两个采集程序'
     # A paired idle Xiaomi app can be frozen despite having accessibility enabled. Only
@@ -799,7 +799,9 @@ def switch_problem(conn, source, target, now, *, stopping=None):
     for row in (source, target):
         caps = switch_caps(row)
         health = caps.get('health')
-        waking = (row is target and not stopping and can_wake and target['status'] == 'STOPPED'
+        # Fleet stop marks even frozen, already idle clients STOPPING. They must still
+        # report a fresh idle heartbeat before the source's receipt can authorize START.
+        waking = (row is target and not stopping and can_wake and target['status'] in ('STOPPED', 'STOPPING')
                   and bool(target['last_heartbeat_at']))
         if (not waking and not heartbeat_recent(row['last_heartbeat_at'], now)) or caps.get('accessibilityConnected') is not True:
             return '请确认同机两端在线并已开启无障碍'
@@ -807,6 +809,8 @@ def switch_problem(conn, source, target, now, *, stopping=None):
             return '请亮屏解锁并确认两端已授权 Shizuku'
         command = device_control.latest(conn, row['id'])
         if command and (not stopping or command['id'] != stopping['id']):
+            if continue_stop and row is source and device_control.pending_plain_stop(command):
+                continue
             if command['status'] == 'QUEUED' or not command['release_complete']:
                 return '同机已有指令等待执行'
             if stopping and command['id'] > stopping['id']:

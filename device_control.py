@@ -34,7 +34,7 @@ def init_schema(conn):
         columns = {r[1] for r in conn.execute('PRAGMA table_info(collector_device_command)')}
         for name, spec in [('automatic', 'INTEGER NOT NULL DEFAULT 0'), ('claimed_at', 'INTEGER'),
                            ('claimed_task', 'TEXT'), ('recovered_at', 'INTEGER'), ('prior_status', 'TEXT'),
-                           ('switch_peer', 'TEXT'), ('switch_until', 'INTEGER')]:
+                           ('switch_peer', 'TEXT'), ('switch_until', 'INTEGER'), ('switch_mode', 'TEXT')]:
             if name not in columns:
                 conn.execute(f'ALTER TABLE collector_device_command ADD COLUMN {name} {spec}')
 
@@ -66,11 +66,25 @@ def active(conn, device_id, generation):
     return row
 
 
-def begin(conn, device, platform, action, request_id, generation, now, automatic=False, switch_peer=None):
+def pending_plain_stop(command):
+    return bool(command and command['status'] == 'QUEUED' and command['action'] == 'STOP'
+                and command['release_complete'] and not command['switch_peer'])
+
+
+def grant_start(conn, device_id, generation, command_id):
+    # Record the command order at the user start, never on retries, heartbeats or automatic restarts.
+    # Only the starting app gets dispatch permission. The peer stays stopped until handoff.
+    conn.execute("""INSERT INTO fleet_device_control(device_id,allowed_generation,resume_command_id) VALUES(?,?,?)
+                    ON CONFLICT(device_id) DO UPDATE SET allowed_generation=excluded.allowed_generation,
+                    resume_command_id=excluded.resume_command_id""", (device_id, generation, command_id))
+
+
+def begin(conn, device, platform, action, request_id, generation, now, automatic=False, switch_peer=None, *, start_mode=None):
     existing = conn.execute('SELECT * FROM collector_device_command WHERE request_id=?', (request_id,)).fetchone()
     if existing:
         if (existing['device_id'] != device['id'] or existing['action'] != action
-                or bool(existing['automatic']) != automatic or existing['switch_peer'] != switch_peer):
+                or bool(existing['automatic']) != automatic or existing['switch_peer'] != switch_peer
+                or action == 'START' and existing['mode'] != (start_mode or MODES.get(platform))):
             raise DeviceControlError('REQUEST_ID_CONFLICT')
         return existing
     previous = latest(conn, device['id'])
@@ -78,14 +92,18 @@ def begin(conn, device, platform, action, request_id, generation, now, automatic
         raise DeviceControlError('DEVICE_RELEASE_IN_PROGRESS_RETRY_PREVIOUS_REQUEST')
     if platform not in MODES:
         raise DeviceControlError('UNKNOWN_DEVICE_PLATFORM')
+    mode = start_mode if action == 'START' and start_mode else MODES[platform]
     with conn:
         conn.execute("UPDATE collector_device_command SET status='CANCELLED' WHERE device_id=? AND status='QUEUED'",
                      (device['id'],))
         cursor = conn.execute("""INSERT INTO collector_device_command
-            (device_id, request_id, action, mode, fleet_generation, release_complete, requested_at, automatic, switch_peer, switch_until)
-            VALUES(?,?,?,?,?,?,?,?,?,?)""", (device['id'], request_id, action, MODES[platform], generation,
+            (device_id, request_id, action, mode, fleet_generation, release_complete, requested_at, automatic, switch_peer, switch_until, switch_mode)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?)""", (device['id'], request_id, action, mode, generation,
                                         int(action not in {'STOP', 'RESTART'}), now, automatic,
-                                        switch_peer, int(time.time()) + 90 if switch_peer else None))
+                                        switch_peer, int(time.time()) + 90 if switch_peer else None,
+                                        start_mode if switch_peer else None))
+        if action == 'START' and not automatic:
+            grant_start(conn, device['id'], generation, cursor.lastrowid)
     return conn.execute('SELECT * FROM collector_device_command WHERE id=?', (cursor.lastrowid,)).fetchone()
 
 
@@ -130,6 +148,8 @@ def finish_stop(conn, command_id, now):
         counts['sqliteTasks'] = result.rowcount
         conn.execute("UPDATE collector_device SET current_task_id=NULL,status='STOPPING',updated_at=? WHERE id=?",
                      (now, row['device_id']))
+        if row['action'] == 'RESTART' and not row['automatic']:
+            grant_start(conn, row['device_id'], row['fleet_generation'], row['id'])
         conn.execute('UPDATE collector_device_command SET release_complete=1,released_tasks=? WHERE id=?',
                      (json.dumps(counts), command_id))
     return payload(conn.execute('SELECT * FROM collector_device_command WHERE id=?', (command_id,)).fetchone())
@@ -154,14 +174,12 @@ def acknowledge(conn, device, command_id, status, error, now, fleet, *, switch_t
             if switch_target is None or switch_target['id'] != row['switch_peer']:
                 raise DeviceControlError('SWITCH_PAIR_UNAVAILABLE')
             target = row['switch_peer']
-            mode = MODES['BAIDU'] if row['mode'] == MODES['AMAP'] else MODES['AMAP']
-            conn.execute("""INSERT INTO collector_device_command
+            mode = row['switch_mode'] or (MODES['BAIDU'] if row['mode'] == MODES['AMAP'] else MODES['AMAP'])
+            start = conn.execute("""INSERT INTO collector_device_command
                 (device_id,request_id,action,mode,fleet_generation,requested_at,switch_peer,switch_until)
                 VALUES(?,?,'START',?,?,?,?,?)""", (target, 'switch-start-' + uuid.uuid4().hex, mode,
                 row['fleet_generation'], now, device['id'], int(time.time()) + 90))
-            conn.execute('INSERT INTO fleet_device_control(device_id,allowed_generation) VALUES(?,?) '
-                         'ON CONFLICT(device_id) DO UPDATE SET allowed_generation=excluded.allowed_generation',
-                         (target, row['fleet_generation']))
+            grant_start(conn, target, row['fleet_generation'], start.lastrowid)
         conn.execute('UPDATE collector_device_command SET status=?, acknowledged_at=?,error=? WHERE id=?',
                      (status, now, error[:500], row['id']))
         # A start receipt confirms service startup; normal heartbeat describes actual task progress.

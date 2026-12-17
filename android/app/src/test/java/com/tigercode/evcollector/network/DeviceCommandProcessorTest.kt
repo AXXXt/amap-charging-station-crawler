@@ -5,11 +5,28 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DeviceCommandProcessorTest {
+    @Test fun phoneStartUsesObservedStopAndOnlyQueuesStandardCollectionOnUpdatedServers() {
+        val old = Device().control
+        assertNull(old.manualStart("AMAP_HOURLY"))
+        val stopped = old.copy(manualCommands = true, stopRequired = true,
+            deviceCommand = old.deviceCommand!!.copy(action = "STOP", status = "APPLIED"))
+        assertNull(stopped.manualStart(null))
+        val start = stopped.manualStart("AMAP_HOURLY")!!
+        assertEquals("START", start.action)
+        assertEquals("AMAP_HOURLY", start.amapMode)
+        assertEquals(2L, start.stopGeneration)
+        assertEquals(11L, start.observedCommandId)
+        val afterFleetStop = stopped.copy(deviceCommand = null, fleetStopRequired = true).manualStart("AMAP_HOURLY")!!
+        assertNull(afterFleetStop.observedCommandId)
+        assertNotEquals(start.requestId, afterFleetStop.requestId)
+    }
+
     private class Device(val mode: String = "DEVICE_DISPATCH") {
         val command = DeviceCommandDto(11, "START", mode, "QUEUED", 2, true)
         var control = FleetControlDto(supported = true, stopGeneration = 2, releaseComplete = true, deviceCommand = command)
         var receipt: DeviceCommandReceipt? = null
         var starts = 0
+        var startedMode: String? = null
         var switchReady = true
         val mapActions = mutableListOf<Boolean>()
         var preparations = 0
@@ -20,12 +37,22 @@ class DeviceCommandProcessorTest {
         var onStop: () -> Unit = {}
         var onStart: () -> Unit = {}
         fun processor() = DeviceCommandProcessor(mode, { "server|device" }, { receipt }, { receipt = it },
-            { control }, { stops++; onStop() }, { preserve, _ -> preservingMode = preserve; starts++; onStart() }, { c, status, _ -> receipts.add("${c.commandId}:$status") },
+            { control }, { stops++; onStop() }, { preserve, _, selected -> preservingMode = preserve; startedMode = selected; starts++; onStart() }, { c, status, _ -> receipts.add("${c.commandId}:$status") },
             switchReady = { switchReady },
             switchMap = { open, allowed ->
                 assertTrue(allowed()); assertTrue(stops > 0); mapActions.add(open); onPrepare()
             },
             prepareRestart = { allowed -> preparations++; assertTrue(allowed()); onPrepare() })
+    }
+
+    @Test fun phoneHandoffPreservesSelectedAmapCollectionMode() = runBlocking {
+        for (mode in listOf("AMAP_HOURLY", "AMAP_DISPATCH", "PRIORITY_DETAIL")) {
+            val target = Device("PRIORITY_DETAIL")
+            target.control = target.control.copy(deviceCommand = target.command.copy(mode = mode, switching = true))
+            target.processor().apply(target.control)
+            assertEquals(mode, target.startedMode)
+            assertEquals(1, target.starts)
+        }
     }
 
     @Test fun switchingStopsAndClosesOnlyAfterReleaseThenLaunchesTargetOnce() = runBlocking {

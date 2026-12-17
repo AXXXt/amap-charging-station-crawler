@@ -1089,6 +1089,14 @@ class MonitorDeviceCommandRequest(BaseModel):
     action: Literal["START", "STOP", "RESTART", "SWITCH"]
 
 
+class MobileCollectionCommandRequest(BaseModel):
+    requestId: uuid.UUID
+    action: Literal["START", "STOP"]
+    stopGeneration: Optional[int] = None
+    observedCommandId: Optional[int] = None
+    amapMode: Optional[Literal['PRIORITY_DETAIL', 'AMAP_DISPATCH', 'AMAP_HOURLY']] = None
+
+
 class RateLimitSwitchRequest(FleetGenerationRequest):
     requestId: uuid.UUID
 
@@ -2162,6 +2170,7 @@ def mobile_config(authorization: Optional[str] = Header(None)):
                                    JOIN collector_device d ON d.id=c.switch_peer WHERE c.id=?''',
                                 (command['commandId'],)).fetchone()
             command['switchPeerAwake'] = bool(peer and (peer['last_heartbeat_at'] or '') > command['requestedAt'])
+        control['manualCommands'] = True
         control['captureId'] = collector_health.pending_capture(conn, device['id'], now)
     return {
         "scanEnabled": not control["stopRequired"] and control["releaseComplete"] and not control["restartPending"],
@@ -2514,6 +2523,15 @@ def _release_device_tasks(conn, command):
     return device_control.finish_stop(conn, command['id'], _mobile_utc())
 
 
+@app.post("/api/v1/devices/me/command")
+def mobile_collection_command(request: MobileCollectionCommandRequest, authorization: Optional[str] = Header(None)):
+    # The authenticated app can only start/stop itself. A handoff always resolves the peer server-side.
+    device = _require_mobile_device(authorization)
+    if request.amapMode and (request.action != 'START' or collector_monitor.device_platform(device) != 'AMAP'):
+        raise HTTPException(409, detail='设备采集模式不匹配')
+    return _issue_command(device['id'], request, 'phone-' + device['id'] + '-' + request.requestId.hex)
+
+
 @app.post("/api/v1/devices/me/rate-limit-switch")
 def mobile_rate_limit_switch(request: RateLimitSwitchRequest, authorization: Optional[str] = Header(None)):
     device = _require_mobile_device(authorization)
@@ -2587,7 +2605,42 @@ def _check_peer_idle(conn, device, peer=None):
         raise HTTPException(409, detail='SWITCH_PEER_BUSY')
 
 
-def _switch_command(conn, device, request_id, state, rate_generation):
+def _rate_switch_problem(conn, source, target, generation, *, stopping=None):
+    """Check the authenticated Amap handoff before STOP and again before granting START."""
+    origin = fleet_control.snapshot(conn, source)
+    if origin['stopGeneration'] != generation:
+        return '设备收到新的全停指令，请确认后重新开始采集'
+    # At receipt time the handoff STOP itself blocks claims and the engine has shut down.
+    if origin['fleetStopRequired'] or (not stopping and origin['deviceStopRequired']):
+        return '设备高德端仍处于停采状态，请手动恢复高德采集'
+    source_caps = collector_monitor.switch_caps(source)
+    if collector_monitor.device_platform(source) != 'AMAP' or (not stopping and source_caps.get('collectionRunning') is not True):
+        return '请确认高德采集正在运行且心跳已更新'
+
+    peer = fleet_control.snapshot(conn, target)
+    if peer['deviceStopRequired']:
+        # A phone resume and a web START both supersede older stops on this pair. A later
+        # operator STOP still wins, including when a queued START request is retried.
+        previous = device_control.active(conn, target['id'], generation)
+        grant = conn.execute('SELECT resume_command_id FROM fleet_device_control WHERE device_id=?',
+                             (source['id'],)).fetchone()
+        handed_off = (previous['action'] == 'STOP' and previous['status'] == 'APPLIED'
+                      and previous['switch_peer'] == source['id'])
+        if not handed_off and (not grant or previous['id'] > grant['resume_command_id']):
+            return '同机百度端在本次开始后已单独停采，请确认后重新开始采集'
+    if not peer['fleetStopRequired']:
+        return ''
+
+    # Old fleet acknowledgements can be lost when an app is frozen. Require proof of
+    # standby *after* wake-up instead. Permission is still withheld until the STOP receipt.
+    if stopping and target['status'] != 'STOPPED':
+        return '同机百度端尚未确认待机，请检查停采状态'
+    if source_caps.get('peerWake') != 1 or collector_monitor.switch_caps(target).get('peerWake') != 1:
+        return '请升级两端采集程序以支持同机唤醒确认'
+    return ''
+
+
+def _switch_command(conn, device, request_id, state, rate_generation, *, expected_target=None, start_mode=None):
     automatic = rate_generation is not None
     existing = conn.execute('SELECT * FROM collector_device_command WHERE request_id=?', (request_id,)).fetchone()
     if existing:
@@ -2597,17 +2650,24 @@ def _switch_command(conn, device, request_id, state, rate_generation):
         command = existing
     else:
         peer = _reconcile_stopped_pointer(conn, collector_monitor.switch_pairs(conn).get(device['id']))
-        problem = collector_monitor.switch_problem(conn, device, peer, int(time.time()))
+        if expected_target and (not peer or peer['id'] != expected_target):
+            raise HTTPException(409, detail='同机配对发生变化')
+        problem = collector_monitor.switch_problem(conn, device, peer, int(time.time()),
+                                                   continue_stop=expected_target is not None)
         if problem:
             raise HTTPException(409, detail=problem)
         _check_peer_idle(conn, device, peer)
-        if automatic and (rate_generation != state['generation'] or fleet_control.snapshot(conn, device)['stopRequired']
-                          or fleet_control.snapshot(conn, peer)['fleetStopRequired']
-                          or collector_monitor.device_platform(device) != 'AMAP'
-                          or collector_monitor.switch_caps(device).get('collectionRunning') is not True):
-            raise HTTPException(409, detail='SWITCH_STOPPED')
+        if automatic:
+            problem = _rate_switch_problem(conn, device, peer, rate_generation)
+            if problem:
+                raise HTTPException(409, detail=problem)
         command = device_control.begin(conn, device, collector_monitor.device_platform(device), 'STOP', request_id,
-                                       state['generation'], _mobile_utc(), automatic, switch_peer=peer['id'])
+                                       state['generation'], _mobile_utc(), automatic, switch_peer=peer['id'],
+                                       start_mode=start_mode)
+    return _switch_result(conn, command)
+
+
+def _switch_result(conn, command):
     if command['status'] == 'QUEUED' and not command['release_complete']:
         return {'command': _release_device_tasks(conn, command)}
     return {'command': device_control.payload(command)}
@@ -2636,27 +2696,40 @@ def _issue_command(device_id, request, request_id, automatic_task=None, ingestio
                     raise HTTPException(409, detail="STOP_RELEASE_IN_PROGRESS")
                 if request.action == 'SWITCH':
                     return _switch_command(conn, device, request_id, state, rate_generation)
-                if request.action in ('START', 'RESTART') and not conn.execute(
-                        'SELECT 1 FROM collector_device_command WHERE request_id=?', (request_id,)).fetchone():
-                    _check_peer_idle(conn, device)
+                existing = conn.execute('SELECT * FROM collector_device_command WHERE request_id=?',
+                                        (request_id,)).fetchone()
+                start_mode = request.amapMode if isinstance(request, MobileCollectionCommandRequest) else None
+                if request.action == 'START' and existing and existing['action'] == 'STOP' and (
+                        existing['switch_peer'] == device_id and not existing['automatic'] and existing['switch_mode'] == start_mode):
+                    # A retry still refers to the original source STOP, even after it has handed off.
+                    return _switch_result(conn, existing)
+                if not existing and request.action in ('START', 'RESTART'):
+                    if isinstance(request, MobileCollectionCommandRequest):
+                        current = device_control.active(conn, device_id, state['generation'])
+                        if (request.stopGeneration != state['generation'] or
+                                request.observedCommandId != (current['id'] if current else None)):
+                            raise HTTPException(409, detail='停采状态已变化，请确认后再开始')
+                    peer = _reconcile_stopped_pointer(conn, collector_monitor.switch_pairs(conn).get(device_id))
+                    if peer and request.action == 'START':
+                        pending = device_control.active(conn, peer['id'], state['generation'])
+                        stopping = device_control.pending_plain_stop(pending)
+                        if pending and pending['status'] == 'QUEUED' and not stopping:
+                            raise HTTPException(409, detail='SWITCH_PEER_BUSY')
+                        # A quick STOP then START can arrive before the phone confirms shutdown.
+                        # Replace only a released plain STOP with a handoff STOP. Its own receipt
+                        # is required, so a late receipt for the first STOP cannot start the peer.
+                        if stopping or collector_monitor.switch_caps(peer).get('collectionRunning') is True:
+                            return _switch_command(conn, peer, request_id, state, None, expected_target=device_id,
+                                                   start_mode=start_mode)
+                    if peer:
+                        _check_peer_idle(conn, device, peer)
                 command = device_control.begin(conn, device, collector_monitor.device_platform(device),
-                                               request.action, request_id, state["generation"], _mobile_utc(), bool(automatic_task))
-                if command["status"] != "QUEUED" or command["release_complete"] and request.action == "STOP":
+                                               request.action, request_id, state["generation"], _mobile_utc(), bool(automatic_task),
+                                               start_mode=start_mode)
+                if command["status"] != "QUEUED" or request.action == "START" or (
+                        request.action == "STOP" and command["release_complete"]):
                     return {"command": device_control.payload(command)}
-                if request.action == "START":
-                    # An explicit web start restores only this client's dispatch permission.
-                    with conn:
-                        conn.execute("INSERT INTO fleet_device_control(device_id,allowed_generation) VALUES(?,?) "
-                                     "ON CONFLICT(device_id) DO UPDATE SET allowed_generation=excluded.allowed_generation",
-                                     (device_id, state["generation"]))
-                    return {"command": device_control.payload(command)}
-                result = _release_device_tasks(conn, command)
-                if request.action == "RESTART" and not command['automatic']:
-                    with conn:
-                        conn.execute("INSERT INTO fleet_device_control(device_id,allowed_generation) VALUES(?,?) "
-                                     "ON CONFLICT(device_id) DO UPDATE SET allowed_generation=excluded.allowed_generation",
-                                     (device_id, state["generation"]))
-                return {"command": result}
+                return {"command": _release_device_tasks(conn, command)}
             finally:
                 conn.close()
     except device_control.DeviceControlError as error:
@@ -2678,10 +2751,15 @@ def mobile_device_command_result(request: DeviceCommandAckRequest, authorization
                 status, error = request.status, request.error
                 if (stop and stop['id'] == request.commandId and stop['status'] == 'QUEUED' and stop['switch_peer']
                         and stop['action'] == 'STOP' and status == 'APPLIED'):
+                    device = conn.execute('SELECT * FROM collector_device WHERE id=?', (device['id'],)).fetchone()
                     target = collector_monitor.switch_pairs(conn).get(device['id'])
                     problem = collector_monitor.switch_problem(conn, device, target, int(time.time()), stopping=stop)
-                    if problem or target['id'] != stop['switch_peer']:
-                        status, error = 'FAILED', problem or '同机配对发生变化'
+                    if not problem and target['id'] != stop['switch_peer']:
+                        problem = '同机配对发生变化'
+                    if not problem and stop['automatic']:
+                        problem = _rate_switch_problem(conn, device, target, stop['fleet_generation'], stopping=stop)
+                    if problem:
+                        status, error = 'FAILED', problem
                 result = device_control.acknowledge(conn, device, request.commandId, status, error,
                                                     _mobile_utc(), control, switch_target=target)
                 return {"command": result}

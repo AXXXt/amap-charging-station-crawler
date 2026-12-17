@@ -3,7 +3,9 @@ import json
 import os
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from threading import Barrier
 from unittest.mock import patch, MagicMock
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -187,6 +189,340 @@ class DeviceControlTests(unittest.TestCase):
         self.ack('AM-two', source)
         self.assertEqual('START', self.control('BD-one')['deviceCommand']['action'])
         self.assertFalse(self.control('BD-one')['deviceCommand']['automatic'])
+
+    def rate_switch(self, generation, request_id=None):
+        request = api_server.RateLimitSwitchRequest(requestId=request_id or uuid.uuid4(), stopGeneration=generation)
+        return api_server.mobile_rate_limit_switch(request, self.auth('AM-two'))['command']
+
+    def resume_amap_after_fleet_stop(self, *, acknowledge_peer=True):
+        self.pair('idle')
+        generation = api_server.collector_monitor_stop_all(
+            api_server.FleetStopRequest(requestId='before-shift'), '123456')['stopGeneration']
+        request = api_server.FleetGenerationRequest(stopGeneration=generation)
+        api_server.mobile_acknowledge_stop(request, self.auth('AM-two'))
+        if acknowledge_peer:
+            api_server.mobile_acknowledge_stop(request, self.auth('BD-one'))
+        self.heartbeat('BD-one', peerWake=1)
+        api_server.mobile_resume_device(request, self.auth('AM-two'))
+        self.heartbeat('AM-two', peerWake=1, collectionRunning=True, collectionMode='PRIORITY_DETAIL')
+        return generation
+
+    def test_rate_switch_can_transfer_resumed_phone_only_after_stop_and_fresh_peer_heartbeat(self):
+        self.add_tasks(2)
+        generation = self.resume_amap_after_fleet_stop()
+        self.assertTrue(self.control('BD-one')['fleetStopRequired'])
+        self.assertIsNone(self.claim('BD-one'))
+        self.assertIsNotNone(self.claim('AM-two'))
+        request_id = uuid.uuid4()
+        stop = self.rate_switch(generation, request_id)
+        self.assertTrue(stop['automatic'])
+        self.assertEqual(1, stop['releasedTaskCount'])
+        self.assertEqual(stop, self.rate_switch(generation, request_id))
+        self.assertTrue(self.control('BD-one')['fleetStopRequired'])
+        self.assertIsNone(self.control('BD-one')['deviceCommand'])
+        self.heartbeat('BD-one')
+        self.assertTrue(self.control('AM-two')['deviceCommand']['switchPeerAwake'])
+        self.assertIsNone(self.claim('BD-one'))
+        self.assertEqual('APPLIED', self.ack('AM-two', stop)['status'])
+        start = self.control('BD-one')['deviceCommand']
+        self.assertEqual(('START', True, generation), (start['action'], start['switching'], start['stopGeneration']))
+        self.ack('AM-two', stop)
+        self.assertEqual(start, self.control('BD-one')['deviceCommand'])
+        self.assertIsNone(self.claim('BD-one'))
+        self.ack('BD-one', start)
+        self.assertIsNotNone(self.claim('BD-one'))
+        self.assertIsNone(self.claim('AM-two'))
+
+    def test_frozen_idle_baidu_while_fleet_stopped_must_wake_before_transfer(self):
+        self.pair('idle', peerWake=1)
+        with closing(api_server.mobile_conn()) as conn, conn:
+            conn.execute("UPDATE collector_device SET last_heartbeat_at='2001-01-01T00:00:00+00:00' WHERE id=?",
+                         (self.ids['BD-one'],))
+        generation = api_server.collector_monitor_stop_all(
+            api_server.FleetStopRequest(requestId='frozen'), '123456')['stopGeneration']
+        start = self.command('AM-two', 'START')
+        self.ack('AM-two', start)
+        self.heartbeat('AM-two', collectionRunning=True)
+        stop = self.rate_switch(generation)
+        self.assertFalse(self.control('AM-two')['deviceCommand']['switchPeerAwake'])
+        self.assertTrue(self.control('BD-one')['fleetStopRequired'])
+        self.heartbeat('BD-one')
+        self.assertEqual('APPLIED', self.ack('AM-two', stop)['status'])
+        self.assertEqual('START', self.control('BD-one')['deviceCommand']['action'])
+
+    def test_lost_fleet_ack_is_replaced_by_fresh_standby_heartbeat(self):
+        generation = self.resume_amap_after_fleet_stop(acknowledge_peer=False)
+        stop = self.rate_switch(generation)
+        self.assertTrue(self.control('BD-one')['fleetStopRequired'])
+        self.heartbeat('BD-one')
+        self.assertEqual('APPLIED', self.ack('AM-two', stop)['status'])
+        self.assertEqual('START', self.control('BD-one')['deviceCommand']['action'])
+
+    def test_rate_switch_keeps_fleet_barrier_without_wake_support(self):
+        generation = self.resume_amap_after_fleet_stop()
+        self.heartbeat('BD-one', peerWake=0)
+        with self.assertRaises(HTTPException) as old:
+            self.rate_switch(generation)
+        self.assertIn('唤醒', old.exception.detail)
+        self.assertIsNone(self.control('AM-two')['deviceCommand'])
+        self.assertTrue(self.control('BD-one')['fleetStopRequired'])
+
+    def test_rate_switch_never_overrides_an_individual_stop(self):
+        self.pair()
+        self.ack('BD-one', self.command('BD-one', 'STOP'))
+        with self.assertRaises(HTTPException) as stopped:
+            self.rate_switch(0)
+        self.assertIn('单独停采', stopped.exception.detail)
+        self.assertIsNone(self.control('AM-two')['deviceCommand'])
+        self.assertTrue(self.control('BD-one')['deviceStopRequired'])
+
+    def phone_request(self, code, action):
+        control = self.control(code)
+        return api_server.MobileCollectionCommandRequest(action=action, requestId=uuid.uuid4(),
+            stopGeneration=control['stopGeneration'], observedCommandId=(control['deviceCommand'] or {}).get('commandId'))
+
+    def phone_command(self, code, request):
+        return api_server.mobile_collection_command(request, self.auth(code))['command']
+
+    def test_restart_from_each_entry_supersedes_prior_individual_stop_for_automatic_handoff(self):
+        for entry in ('web', 'phone', 'legacy'):
+            with self.subTest(entry=entry):
+                self.pair('idle')
+                previous = self.phone_command('BD-one', self.phone_request('BD-one', 'STOP'))
+                self.ack('BD-one', previous)
+                self.heartbeat('BD-one', peerWake=1)
+                if entry == 'legacy':
+                    api_server.mobile_resume_device(api_server.FleetGenerationRequest(stopGeneration=0), self.auth('AM-two'))
+                else:
+                    start = (self.command('AM-two', 'START', 'web-start') if entry == 'web' else
+                             self.phone_command('AM-two', self.phone_request('AM-two', 'START')))
+                    self.ack('AM-two', start)
+                self.heartbeat('AM-two', peerWake=1, collectionRunning=True)
+                stop = self.rate_switch(0)
+                self.assertTrue(self.control('BD-one')['stopRequired'])
+                self.heartbeat('BD-one')
+                self.assertEqual('APPLIED', self.ack('AM-two', stop)['status'])
+                self.ack('BD-one', self.control('BD-one')['deviceCommand'])
+                self.assertFalse(self.control('BD-one')['stopRequired'])
+
+    def test_web_and_phone_start_both_directions_after_fleet_stop(self):
+        for entry in ('web', 'phone'):
+            for source, target in [('BD-one', 'AM-two'), ('AM-two', 'BD-one')]:
+                with self.subTest(entry=entry, source=source):
+                    self.pair('idle')
+                    key = entry + source
+                    generation = api_server.collector_monitor_stop_all(
+                        api_server.FleetStopRequest(requestId=key), '123456')['stopGeneration']
+                    for code in (source, target):
+                        self.heartbeat(code, peerWake=1)
+                    start = (self.command(source, 'START', 'first-' + key) if entry == 'web' else
+                             self.phone_command(source, self.phone_request(source, 'START')))
+                    self.ack(source, start)
+                    self.heartbeat(source, collectionRunning=True)
+                    request = self.phone_request(target, 'START')
+                    def transit():
+                        if entry == 'web':
+                            return self.command(target, 'START', 'second-' + key)
+                        return self.phone_command(target, request)
+                    stop = transit()
+                    self.assertEqual(('STOP', self.ids[source], True), (stop['action'], stop['deviceId'], stop['switching']))
+                    self.assertEqual(stop, transit())
+                    self.assertTrue(self.control(target)['fleetStopRequired'])
+                    self.heartbeat(target)
+                    self.assertEqual('APPLIED', self.ack(source, stop)['status'])
+                    moved = self.control(target)['deviceCommand']
+                    self.assertEqual(('START', generation, True), (moved['action'], moved['stopGeneration'], moved['switching']))
+                    self.ack(target, moved)
+                    self.assertEqual(stop['commandId'], transit()['commandId'])
+                    self.assertEqual(moved['commandId'], self.control(target)['deviceCommand']['commandId'])
+                    self.assertTrue(self.control(source)['stopRequired'])
+
+    def test_start_other_app_during_plain_stop_waits_for_new_receipt(self):
+        for source, target, running in [('AM-two', 'BD-one', True), ('BD-one', 'AM-two', False)]:
+            with self.subTest(source=source):
+                self.pair(source if running else 'idle')
+                generation = api_server.collector_monitor_stop_all(
+                    api_server.FleetStopRequest(requestId='quick-' + source), '123456')['stopGeneration']
+                self.heartbeat(source, peerWake=1)
+                self.heartbeat(target, peerWake=1)
+                first = self.command(source, 'START', 'start-' + source)
+                self.ack(source, first)
+                self.heartbeat(source, collectionRunning=running)
+                if running:
+                    old = self.phone_command(source, self.phone_request(source, 'STOP'))
+                    handoff = self.command(target, 'START', 'quick-start-' + target)
+                else:
+                    old = self.command(source, 'STOP', 'stop-' + source)
+                    handoff = self.phone_command(target, self.phone_request(target, 'START'))
+                self.assertEqual(('STOP', True, generation), (handoff['action'], handoff['switching'], handoff['stopGeneration']))
+                self.assertTrue(self.control(source)['stopRequired'])
+                self.assertTrue(self.control(target)['fleetStopRequired'])
+                with self.assertRaises(HTTPException) as stale:
+                    self.ack(source, old)
+                self.assertEqual('COMMAND_SUPERSEDED', stale.exception.detail)
+                self.assertIsNone(self.control(target)['deviceCommand'])
+                self.heartbeat(target)
+                self.assertEqual('APPLIED', self.ack(source, handoff)['status'])
+                start = self.control(target)['deviceCommand']
+                self.assertEqual('START', start['action'])
+                self.ack(target, start)
+                self.assertFalse(self.control(target)['stopRequired'])
+                self.assertTrue(self.control(source)['stopRequired'])
+
+    def test_start_other_app_cannot_bypass_stop_release_or_an_active_handoff(self):
+        self.pair()
+        with patch.object(api_server, '_release_device_tasks', side_effect=api_server.sqlite3.OperationalError):
+            with self.assertRaises(HTTPException):
+                self.command('AM-two', 'STOP', 'incomplete')
+        with self.assertRaises(HTTPException):
+            self.command('BD-one', 'START', 'blocked')
+        self.assertIsNone(self.control('BD-one')['deviceCommand'])
+        self.command('AM-two', 'STOP', 'incomplete')
+        switch = self.command('BD-one', 'START', 'handoff')
+        with self.assertRaises(HTTPException):
+            self.command('BD-one', 'START', 'duplicate')
+        self.assertEqual(switch['commandId'], self.control('AM-two')['deviceCommand']['commandId'])
+        self.assertIsNone(self.control('BD-one')['deviceCommand'])
+
+    def test_simultaneous_phone_and_console_starts_accept_only_one_app(self):
+        self.pair('idle')
+        request = self.phone_request('AM-two', 'START')
+        barrier = Barrier(2)
+        def start(code):
+            barrier.wait(timeout=5)
+            try:
+                return self.phone_command(code, request) if code == 'AM-two' else self.command(code)
+            except HTTPException as error:
+                self.assertEqual((409, 'SWITCH_PEER_BUSY'), (error.status_code, error.detail))
+                return None
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(start, ['AM-two', 'BD-one']))
+        self.assertEqual(1, sum(bool(result) for result in results))
+        self.assertEqual(1, sum(bool(self.control(code)['deviceCommand']) for code in ('AM-two', 'BD-one')))
+
+    def test_http_phone_start_stop_then_console_start_after_fleet_stop(self):
+        self.pair('idle')
+        generation = api_server.collector_monitor_stop_all(
+            api_server.FleetStopRequest(requestId='http-fleet'), '123456')['stopGeneration']
+        client = TestClient(api_server.app)
+        headers = {'Authorization': self.auth('AM-two')}
+        url = '/api/v1/devices/me/command'
+        config = client.get('/api/v1/devices/me/config', headers=headers).json()['fleetControl']
+        self.assertTrue(config['manualCommands'])
+        start = client.post(url, headers=headers, json={'requestId': str(uuid.uuid4()), 'action': 'START',
+            'amapMode': 'PRIORITY_DETAIL', 'stopGeneration': generation}).json()['command']
+        self.ack('AM-two', start)
+        self.heartbeat('AM-two', collectionRunning=True, peerWake=1)
+        stopped = client.post(url, headers=headers, json={'requestId': str(uuid.uuid4()), 'action': 'STOP'}).json()['command']
+        self.ack('AM-two', stopped)
+        self.heartbeat('AM-two', collectionRunning=False)
+        self.assertTrue(self.control('BD-one')['fleetStopRequired'])
+        start = self.command('BD-one', 'START', 'restart-after-local-stop')
+        self.ack('BD-one', start)
+        self.heartbeat('BD-one', collectionRunning=True, peerWake=1)
+        stop = self.command('BD-one', 'SWITCH', 'switch-back')
+        self.heartbeat('AM-two')
+        self.ack('BD-one', stop)
+        self.assertEqual('START', self.control('AM-two')['deviceCommand']['action'])
+        self.assertTrue(self.control('BD-one')['stopRequired'])
+
+    def test_phone_preserves_selected_amap_mode_on_idle_start_and_on_handoff(self):
+        self.pair('idle')
+        start = self.phone_request('AM-two', 'START')
+        start.amapMode = 'AMAP_DISPATCH'
+        applied = self.phone_command('AM-two', start)
+        self.assertEqual('AMAP_DISPATCH', applied['mode'])
+        self.ack('AM-two', applied)
+        self.heartbeat('AM-two')
+        self.pair('BD-one')
+        transfer = self.phone_request('AM-two', 'START')
+        transfer.amapMode = 'AMAP_HOURLY'
+        source = self.phone_command('AM-two', transfer)
+        self.assertEqual('DEVICE_DISPATCH', source['mode'])
+        self.ack('BD-one', source)
+        self.assertEqual('AMAP_HOURLY', self.control('AM-two')['deviceCommand']['mode'])
+        self.assertEqual(source['commandId'], self.phone_command('AM-two', transfer)['commandId'])
+        invalid = self.phone_request('BD-one', 'START')
+        invalid.amapMode = 'AMAP_HOURLY'
+        with self.assertRaises(HTTPException):
+            self.phone_command('BD-one', invalid)
+
+    def test_legacy_fleet_resume_can_hand_off_after_schema_upgrade(self):
+        generation = self.resume_amap_after_fleet_stop()
+        with closing(api_server.mobile_conn()) as conn, conn:
+            # Simulate the fields present before the upgrade, retaining existing grants.
+            conn.execute('ALTER TABLE fleet_device_control DROP COLUMN resume_command_id')
+            conn.execute('ALTER TABLE collector_device_command DROP COLUMN switch_mode')
+        api_server.init_mobile_db()
+        api_server.init_mobile_db()
+        stop = self.rate_switch(generation)
+        self.heartbeat('BD-one')
+        self.assertEqual('APPLIED', self.ack('AM-two', stop)['status'])
+        self.assertEqual('START', self.control('BD-one')['deviceCommand']['action'])
+
+    def test_phone_stop_during_handoff_cancels_target_and_repeated_start_does_not_revive_it(self):
+        self.pair()
+        start = self.phone_request('BD-one', 'START')
+        switching = self.phone_command('BD-one', start)
+        stop = self.phone_command('BD-one', self.phone_request('BD-one', 'STOP'))
+        self.ack('BD-one', stop)
+        self.assertEqual('FAILED', self.ack('AM-two', switching)['status'])
+        self.assertEqual('FAILED', self.phone_command('BD-one', start)['status'])
+        self.assertEqual(stop['commandId'], self.control('BD-one')['deviceCommand']['commandId'])
+
+    def test_phone_start_requires_fresh_control_and_authentication(self):
+        self.pair('idle')
+        url = '/api/v1/devices/me/command'
+        client = TestClient(api_server.app)
+        headers = {'Authorization': self.auth('AM-two')}
+        request = self.phone_request('AM-two', 'START').model_dump(mode='json')
+        self.assertEqual(401, client.post(url, json=request).status_code)
+        self.assertEqual(422, client.post(url, json=dict(request, action='SWITCH'), headers=headers).status_code)
+        self.command('AM-two', 'STOP')
+        self.assertEqual(409, client.post(url, json=request, headers=headers).status_code)
+        api_server.collector_monitor_stop_all(api_server.FleetStopRequest(requestId='later'), '123456')
+        self.assertEqual(409, client.post(url, json=request, headers=headers).status_code)
+        self.assertTrue(self.control('AM-two')['stopRequired'])
+
+    def test_web_start_retry_cannot_supersede_later_target_stop(self):
+        self.pair('idle')
+        first = self.command('AM-two', 'START', 'begin')
+        self.ack('BD-one', self.command('BD-one', 'STOP', 'later'))
+        self.assertEqual(first, self.command('AM-two', 'START', 'begin'))
+        self.ack('AM-two', first)
+        self.heartbeat('AM-two', collectionRunning=True)
+        with self.assertRaises(HTTPException):
+            self.rate_switch(0)
+        self.assertTrue(self.control('BD-one')['stopRequired'])
+
+    def test_return_from_baidu_then_amap_rate_limit_can_hand_back(self):
+        self.pair('BD-one')
+        self.ack('BD-one', self.command('BD-one', 'SWITCH'))
+        self.ack('AM-two', self.control('AM-two')['deviceCommand'])
+        self.pair('AM-two')
+        self.assertEqual('APPLIED', self.ack('AM-two', self.rate_switch(0))['status'])
+        self.assertEqual('START', self.control('BD-one')['deviceCommand']['action'])
+
+    def test_rate_switch_never_revives_a_phone_after_new_stop(self):
+        generation = self.resume_amap_after_fleet_stop()
+        stop = self.rate_switch(generation)
+        self.heartbeat('BD-one')
+        new = api_server.collector_monitor_stop_all(api_server.FleetStopRequest(requestId='end-shift'), '123456')
+        with self.assertRaises(HTTPException):
+            self.ack('AM-two', stop)
+        for value in (generation, new['stopGeneration']):
+            with self.assertRaises(HTTPException):
+                self.rate_switch(value)
+        self.assertIsNone(self.control('BD-one')['deviceCommand'])
+        self.assertTrue(self.control('BD-one')['fleetStopRequired'])
+
+    def test_rate_switch_losing_wake_capability_during_handoff_preserves_fleet_stop(self):
+        generation = self.resume_amap_after_fleet_stop()
+        stop = self.rate_switch(generation)
+        self.heartbeat('BD-one', peerWake=0)
+        self.assertEqual('FAILED', self.ack('AM-two', stop)['status'])
+        self.assertTrue(self.control('BD-one')['fleetStopRequired'])
+        self.assertIsNone(self.control('BD-one')['deviceCommand'])
 
     def test_switch_rejects_missing_mismatched_busy_or_resting_peer_before_stop(self):
         with self.assertRaises(HTTPException):

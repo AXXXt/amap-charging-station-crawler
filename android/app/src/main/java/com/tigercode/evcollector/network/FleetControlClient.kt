@@ -98,23 +98,37 @@ object FleetControlClient {
     }
 
     // Called only from a user click, never from automatic recovery or polling.
-    suspend fun resumeManually(context: Context) {
+    // True means the caller owns startup. An accepted command is run only by DeviceCommandProcessor.
+    suspend fun resumeManually(context: Context, amapMode: String?): Boolean {
         val api = api(context)
         val control = control(context, api, allowRegistration = true)
         check(control.releaseComplete) { "全停任务仍在释放，请稍后再开始" }
+        val command = control.manualStart(amapMode?.takeIf { ChargingAccessibilityService.isConnected() })
         val generation = FleetGenerationRequest(control.stopGeneration)
         repeat(4) { attempt ->
             try {
+                if (command != null) {
+                    val result = api.manualCommand(command).command
+                    check(result.status == "QUEUED" || result.status == "APPLIED") { "指令已取消或执行失败，请重新开始" }
+                    val message = if (result.switching) "已申请同机切换，等待另一端停止并归还任务" else "已提交开始采集指令"
+                    AppPreferences.setRemoteStatus(context, message)
+                    AppPreferences.appendLog(context, message)
+                    DeviceCommandClient.pollNow()
+                    return false
+                }
                 val resumed = api.resumeDevice(generation).fleetControl
                 check(resumed?.supported == true && resumed.releaseComplete && !resumed.stopRequired &&
                     resumed.stopGeneration == control.stopGeneration
                 ) { "停采状态已变化，请重新点击开始" }
-                return
+                return true
             } catch (error: HttpException) {
                 if (error.code() != 409) throw error
                 val reason = runCatching { JsonParser.parseString(error.response()?.errorBody()?.string().orEmpty())
                     .asJsonObject.get("detail")?.asString }.getOrNull()
-                if (reason != "SWITCH_PEER_BUSY") error("停采状态已变化或任务仍在释放，请稍后重新开始")
+                if (reason != "SWITCH_PEER_BUSY") {
+                    error(reason?.takeIf { it.length <= 100 && it.any { c -> c in '一'..'龥' } }
+                        ?: "停采状态已变化或任务仍在释放，请稍后重新开始")
+                }
                 if (attempt == 3) error("同机另一端仍在采集或归还任务，请确认另一端已停止后重试")
                 delay(1_500L)
                 val fresh = control(context, api)
@@ -122,6 +136,20 @@ object FleetControlClient {
                     fresh.deviceCommand?.commandId == control.deviceCommand?.commandId
                 ) { "期间收到新的调度指令，请确认后再开始" }
             }
+        }
+        error("同机另一端尚未停止")
+    }
+
+    // Only a button click sends this. A remote STOP, a service shutdown or a cooldown must never echo a STOP.
+    suspend fun reportManualStop(context: Context) {
+        if (AppPreferences.deviceToken(context).isBlank()) return
+        try {
+            api(context).manualCommand(ManualCollectionRequest("STOP"))
+            DeviceCommandClient.pollNow()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            AppPreferences.appendLog(context, "本机已停止，未能向服务端确认停止，请检查调度状态")
         }
     }
 

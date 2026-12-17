@@ -116,16 +116,16 @@ class MainActivity : AppCompatActivity() {
             binding.shizukuStopMapButton,
         ) { AppPreferences.isScanning(this) || engine.isRunning() || fleetStartInProgress || collectionJob?.isActive == true }
         binding.startNonformalCollectButton.setOnClickListener { startWithFleetPermission { startNonformalCollect() } }
-        binding.startCollectButton.setOnClickListener { startWithFleetPermission { startCollector() } }
-        binding.stopCollectButton.setOnClickListener { stopCollector() }
+        binding.startCollectButton.setOnClickListener { startWithFleetPermission("AMAP_DISPATCH") { startCollector() } }
+        binding.stopCollectButton.setOnClickListener { stopCollector(); reportManualStop() }
         binding.syncNowButton.setOnClickListener { startWithFleetPermission { syncNow() } }
         binding.importHenanPoiButton.setOnClickListener { importHenanPois() }
-        binding.startHenanCollectButton.setOnClickListener { startWithFleetPermission { startHenanCollect() } }
-        binding.startMonitorCollectButton.setOnClickListener { startWithFleetPermission { startMonitorCollect() } }
-        binding.startMonitorDetailButton.setOnClickListener { startWithFleetPermission { startPriorityDetailCollect() } }
+        binding.startHenanCollectButton.setOnClickListener { startWithFleetPermission("AMAP_DISPATCH") { startHenanCollect() } }
+        binding.startMonitorCollectButton.setOnClickListener { startWithFleetPermission("AMAP_HOURLY") { startMonitorCollect() } }
+        binding.startMonitorDetailButton.setOnClickListener { startWithFleetPermission("PRIORITY_DETAIL") { startPriorityDetailCollect() } }
         binding.resetHenanTasksButton.setOnClickListener { confirmResetHenanTasks() }
         binding.localScanButton.setOnClickListener { startWithFleetPermission { startLocalScan() } }
-        binding.stopRunButton.setOnClickListener { stopRunning() }
+        binding.stopRunButton.setOnClickListener { stopRunning(); reportManualStop() }
         binding.clearLogButton.setOnClickListener { clearLogs() }
 
         // 升级安装/系统回收后，只要用户仍处于“设备调度”状态，打开 App 就自动恢复服务。
@@ -179,7 +179,14 @@ class MainActivity : AppCompatActivity() {
 
     private var fleetStartInProgress = false
 
-    private fun startWithFleetPermission(action: suspend () -> Unit) {
+    private var manualStopJob: Job? = null
+
+    private fun reportManualStop() {
+        if (manualStopJob?.isActive == true) return
+        manualStopJob = lifecycleScope.launch { FleetControlClient.reportManualStop(applicationContext) }
+    }
+
+    private fun startWithFleetPermission(amapMode: String? = null, action: suspend () -> Unit) {
         if (ShizukuMapController.isBusy) {
             Toast.makeText(this, "正在关闭地图，请稍候再操作", Toast.LENGTH_SHORT).show()
             return
@@ -193,8 +200,9 @@ class MainActivity : AppCompatActivity() {
         fleetStartInProgress = true
         startJob = lifecycleScope.launch {
             try {
-                FleetControlClient.resumeManually(this@MainActivity)
-                if (isActive) action()
+                manualStopJob?.join()
+                if (amapMode != null) requestNotificationPermissionIfNeeded()
+                if (FleetControlClient.resumeManually(this@MainActivity, amapMode) && isActive) action()
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {

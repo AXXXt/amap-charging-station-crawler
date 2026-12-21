@@ -397,6 +397,7 @@ def legacy_task(row):
         "source_payload": payload["sourcePayload"],
         "source_sequence": payload["stationSequence"],
         "collection_mode": row.get("collection_mode") or "DETAIL",
+        **({"_formal_source_key": row["source_key"]} if row.get("scope_key") in ("AMAP_MIN240_647", "BAIDU_MIN240_499") and row.get("source_key") else {}),
         **({"cross_platform": supplements.metadata(row)} if row.get("_supplement") else {}),
     }
 

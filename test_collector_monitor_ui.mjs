@@ -16,7 +16,7 @@ const testMonitorKey = 'offline-test-monitor-key';
 
 // Execute the complete shipped script with DOM events and a strictly offline API.
 // Do not replace render(), request(), or any command/state management function.
-function createHarness({ firstStop = 'success', restartSupported = true, switchProblem = '', platform = 'BAIDU', unclassifiedSnapshots = null, hash = '', extraRoute, health, alerts } = {}) {
+function createHarness({ firstStop = 'success', restartSupported = true, switchProblem = '', platform = 'BAIDU', unclassifiedSnapshots = null, hash = '', extraRoute, health, alerts, tencent } = {}) {
   let document;
   class Element {
     constructor(tag = 'div') {
@@ -89,6 +89,10 @@ function createHarness({ firstStop = 'success', restartSupported = true, switchP
     const target = new URL(url);
     assert.equal(target.origin, 'https://offline.invalid');
     assert.equal(options.headers['X-Collector-Monitor-Key'], testMonitorKey);
+    if (target.pathname === '/api/v1/collector-monitor/tencent') {
+      assert.equal(options.method, 'GET');
+      return tencent ? tencent(target, response) : response(503, { detail: 'TENCENT_DISABLED' });
+    }
     if (extraRoute && target.pathname !== '/api/v1/collector-monitor') {
       return extraRoute(target, options, response);
     }
@@ -292,4 +296,21 @@ test('RESTART stays disabled on an old client while START and STOP remain availa
   assert.equal(app.button('START').disabled, false);
   assert.equal(app.button('STOP').disabled, false);
   assert.equal(app.posts.length, 0);
+});
+
+test('Tencent recovery shows distinct names, missing fields, filters and clears on logout', async () => {
+  const filters = [];
+  const app = createHarness({ tencent(target, response) {
+    filters.push(target.searchParams.get('status'));
+    return response(200, { counts: { COMPLETE: 1 }, page: 1, pages: 1, total: 1, scannedAt: 123, now: 130,
+      rows: [{ name: '测试站甲', matchedName: '测试站乙', platform: 'AMAP', crossPlatform: 'BAIDU', crossStatus: 3, batch: 5, roundNo: 2, reason: 'GAP',
+        missing: 1, remaining: 0, filled: 1, status: 'COMPLETE', updatedAt: 120 }] });
+  }});
+  await app.login(); await new Promise(resolve => setImmediate(resolve));
+  const body = app.ids.get('tx-body');
+  assert.match(body.textContent, /测试站甲腾讯：测试站乙高德 → 百度.*跨端未补齐分时电价已补齐无/);
+  const filter = app.ids.get('tx-filter'); filter.value = 'COMPLETE'; await filter.dispatch('change');
+  assert.deepEqual(filters, ['', 'COMPLETE']);
+  await app.ids.get('operator').dispatch('click');
+  assert.equal(body.textContent, ''); assert.equal(filter.disabled, true);
 });

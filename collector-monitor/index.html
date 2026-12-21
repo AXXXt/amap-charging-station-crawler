@@ -180,6 +180,25 @@
         </details>
         <p class="panel-foot" id="collection-note">今日与昨日覆盖均按北京时间自然日和本期正式名单统计。百度、高德分别从本批次第一次开轮起计数。每轮耗时包含休息和暂停，结束时仍可能有站点未入库。</p>
       </section>
+      <section class="panel tx-panel" aria-labelledby="tx-title">
+        <div class="panel-head">
+          <div><h2 id="tx-title">腾讯补采</h2><p>已有数据先入库。有跨端任务时，等高德、百度都结束后，腾讯只补剩余缺项。待领取和采集中含往轮，其余按今日结束计。</p></div>
+          <select id="tx-filter" aria-label="筛选腾讯补采状态" disabled>
+            <option value="">全部状态</option><option value="PENDING">待领取</option><option value="RUNNING">采集中</option>
+            <option value="COMPLETE">已补齐</option><option value="PARTIAL">部分补回</option>
+            <option value="FAILED">未补回</option><option value="COVERED">其他端已补齐</option>
+          </select>
+        </div>
+        <div id="tx-counts" hidden></div>
+        <p id="tx-note" class="panel-foot" role="status">登录后查看腾讯补采任务</p>
+        <div id="tx-rows" hidden>
+          <table aria-label="腾讯补采站点和缺项"><thead><tr><th>任务站点 / 腾讯异名</th><th>来源 · 批次 / 轮次</th><th>原因 · 转入时缺项</th><th>补采进度</th><th>仍缺</th><th>设备尾号</th><th>更新于</th></tr></thead>
+            <tbody id="tx-body"></tbody></table>
+          <div class="list-pagination"><span id="tx-page" class="quiet"></span><div>
+            <button type="button" id="tx-prev">上一页</button><button type="button" id="tx-next">下一页</button>
+          </div></div>
+        </div>
+      </section>
     </div>
     <section id="devices-view" hidden aria-labelledby="page-title">
       <div class="panel" id="alert-panel">

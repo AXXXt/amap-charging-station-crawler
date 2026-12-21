@@ -1,0 +1,90 @@
+package com.tigercode.tencentcollector
+
+import android.graphics.Rect
+import org.json.JSONObject
+
+/** Replays the two distinct text formats observed on Tencent without connecting to a window. */
+object Checks {
+    @JvmStatic fun main(args: Array<String>) {
+        fun fixture(name: String, city: String, district: String) = JSONObject()
+            .put("station_name",name).put("city",city).put("district",district).put("station_address","示例西路")
+        val rows=listOf(
+            fixture("云快充超级充电站(示例甲园重卡充电站)","商丘市","睢阳区"),
+            fixture("雲杉测试超充站甲区","郑州市","登封市"),
+            fixture("云快充(示例丙园重卡充电站)","郑州市","新郑市"),
+            fixture("特来电(示例丁园充电站)","郑州市","金水区"),
+            fixture("云快充(示例甲园重卡充电站2号站)","商丘市","睢阳区"))
+        Names.loadCatalog(rows)
+        var n=0
+        fun expect(label: String, ok: Boolean) { check(ok) { label }; n++ }
+        fun station(index: Int) = Station(rows[index-1])
+        fun node(desc:String="", text:String="", parent:Node?=null): Node {
+            val bounds=if (parent==null) Rect(0,0,1080,2400) else Rect(115,439,776,542)
+            return Node(bounds,"","View",text,desc,"VC",parent).also { parent?.children?.add(it) }
+        }
+        fun screen(vararg cards:String): Screen {
+            val root=node()
+            return Screen(listOf(root)+cards.map { node(it,parent=root) })
+        }
+        val gx=station(1);val yp=station(2);val hs=station(3);val xs=station(4)
+        val gxTitle="云快充(示例甲园重卡充电站)"
+        val good="$gxTitle,浏览过,充电站,商丘市-睢阳区-示例西路"
+        expect("catalog", rows.size==5)
+        expect("operator alias", Names.score(gx.name,gxTitle)==990)
+        expect("station suffix", Names.score(station(5).name,gxTitle)==0)
+        expect("substring only", Names.score(gx.name,"甲园重卡充电站")==0)
+        expect("generic operator", Names.score(gx.name,"云快充充电站")==0)
+        expect("wrong brand", Names.score(gx.name,gxTitle.replace("云快充","特来电"))==0)
+        expect("wrong branch", Names.score(gx.name,gxTitle.replace("站)","站西区)"))==0)
+        expect("generic", Names.genericTarget("充电站"))
+        expect("cross city", !gx.locationOK("郑州市睢阳区示例西路"))
+        expect("cross province", !gx.locationOK("山东省商丘市睢阳区示例西路"))
+        expect("wrong district", !gx.locationOK("河南省商丘市金水区示例西路"))
+        expect("valid province", gx.locationOK("河南省商丘市睢阳区示例西路"))
+        expect("recommendations", Names.best(screen("以下是可能相关结果",good),gx,true)==null)
+        expect("suggest", Names.best(screen(good),gx,true)?.name==gxTitle)
+        expect("reject tie", Names.best(screen("$gxTitle,充电站,商丘市-睢阳区-甲","$gxTitle,充电站,商丘市-睢阳区-乙"),gx,true)==null)
+        expect("simplified", Names.best(screen("云杉测试超充站甲区，充电站，距你95公里，登封市示例西路，24小时营业"),yp,false)!=null)
+        expect("list", Names.best(screen("特来电(示例丁园充电站)，充电站，距你5公里，金水区示例西路，24小时营业"),xs,false)!=null)
+        expect("city search", hs.queries.last()=="郑州市示例丙园重卡充电站" && Names.best(screen("云快充(示例丙园重卡充电站),浏览过,充电站,新郑市-示例西路"),hs,true)!=null)
+        expect("risk stop", (runCatching { screen("安全验证").safe() }.exceptionOrNull() as? Halt)?.status=="NEEDS_HUMAN")
+        expect("separate kW", GunCard.counts(listOf("超", "空闲2", "/2", "320kW/1000V"))==(2 to 2))
+        expect("mixed gun card", GunCard.counts(listOf("空闲8", "/12", "400kW/1000V", "空闲1/4"))==(9 to 16))
+        val root=node();val header=node(text="分时段价格参考",parent=root)
+        val tab=node(text="超充价格",parent=root)
+        for (time in listOf("00:00-07:00","07:00-24:00")) {
+            val row=node(parent=root)
+            for (label in listOf(time,"参考价 ￥0.69/度","电费：￥0.63","服务费：￥0.06")) node(text=label,parent=row)
+        }
+        val page=Screen(listOf(root)+root.descendants())
+        val periods=Tariff.rows(page)
+        expect("price tab", Tariff.tabs(page).single()===tab)
+        expect("full day", periods.size==2 && Tariff.valid(periods))
+        expect("missing period", !Tariff.valid(periods.dropLast(1)))
+        expect("wrong fee", !Tariff.valid(listOf(periods.first().copy(service="0.07".toBigDecimal()),periods.last())))
+        expect("no heading", Tariff.rows(Screen(page.all-header)).isEmpty())
+        expect("pace", CollectionPacingPolicy.requiredDetailDelayMs(List(6){0L},1000L)==60500L)
+        Names.loadCatalog(emptyList())
+        expect("no catalog: wrong city", !gx.locationOK("郑州市睢阳区示例西路"))
+        expect("no catalog: wrong district", !gx.locationOK("商丘市金水区示例西路"))
+        expect("no catalog: correct district", gx.locationOK("商丘市睢阳区示例西路"))
+        expect("HTTPS root", TaskClient.validRoot("https://test.invalid:8443/collector"))
+        for (rootUrl in listOf("http://test.invalid", "https://token@test.invalid", "https://test.invalid/?k=x",
+            "https://test.invalid/#x", "https://test.invalid/../b", "https://test.invalid:99999")) {
+            expect("unsafe endpoint $rootUrl", !TaskClient.validRoot(rootUrl))
+        }
+        val wire=JSONObject().put("status","OK").put("tencent_name","示例异名").put("screenshot","local")
+            .put("prices",JSONObject().put("快充价格",org.json.JSONArray(periods.map { it.json() })))
+            .put("gun_total",1).put("guns_valid",true).put("guns",org.json.JSONArray().put(JSONObject()
+                .put("display_id","A").put("type","快充").put("status","空闲").put("ocr_confidence",1)))
+        val priceOnly=recoveryPayload(wire.put("requested_fields",TARIFF))
+        expect("price only",priceOnly.has("prices") && !priceOnly.has("guns") && !priceOnly.has("gunTotal"))
+        val pileOnly=recoveryPayload(wire.put("requested_fields",PILES))
+        expect("piles only",pileOnly.has("guns") && !pileOnly.has("prices") && pileOnly.getInt("gunTotal")==1)
+        expect("local only",!pileOnly.has("screenshot") && !pileOnly.toString().contains("ocr_confidence"))
+        val both=recoveryPayload(wire.put("requested_fields",BOTH))
+        expect("both",both.has("prices") && both.has("guns") && both.getString("matchedName")=="示例异名")
+        expect("bad guns",!recoveryPayload(wire.put("guns_valid",false)).has("guns"))
+        println("PASS: $n checks (synthetic UI only)")
+    }
+}

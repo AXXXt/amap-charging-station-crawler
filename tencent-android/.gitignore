@@ -1,0 +1,9 @@
+.gradle/
+.kotlin/
+build/
+local.properties
+*.onnx
+*.aar
+*.whl
+!android/app/src/**/*.xml
+!android/app/src/main/AndroidManifest.xml

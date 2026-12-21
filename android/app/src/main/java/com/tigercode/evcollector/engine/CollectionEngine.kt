@@ -1563,7 +1563,7 @@ class CollectionEngine(
         if (StationCardCapturePolicy.canSave(detail) || detail.pileDetailsComplete) {
             if (missing.isNotEmpty()) {
                 AppPreferences.appendLog(context,
-                    "已采到有效分时电价，保留结果；详情首页缺少${missing.joinToString("、")}: $stationName")
+                    "保留已采到的有效数据；详情首页缺少${missing.joinToString("、")}: $stationName")
             }
             return
         }

@@ -146,6 +146,19 @@ def _has_pile_card_summary(payload: Dict[str, Any]) -> bool:
     )
 
 
+def _complete_live_card(payload: Dict[str, Any]) -> bool:
+    """A total without a valid idle count is not a replacement for live status."""
+    seen = False
+    for prefix in ("fast", "super", "slow"):
+        total, idle = payload.get(prefix + "Total"), payload.get(prefix + "Available")
+        if all(v is None or not str(v).strip() for v in (total, idle)):
+            continue
+        if not (_is_pile_count(total) and _is_pile_count(idle) and int(idle) <= int(total)):
+            return False
+        seen = seen or int(total) > 0
+    return seen
+
+
 def _pile_snapshot_summary(payload: Dict[str, Any]) -> Tuple[Dict[str, Dict[str, int]], Dict[str, int]]:
     """按逐桩状态统计快充、超充、慢充的空闲/忙碌/未知数量。"""
     summary = {
@@ -626,8 +639,10 @@ class SiteExplorationBridge:
             datetime.now(timezone.utc).timestamp()
         )
         received_ts = unix_timestamp(received_at) or captured_ts
+        # Keep cross-end and Tencent observations distinct from a same-second primary.
+        suffix = f":{task_id}" if collection_source == "TENCENT" or str(task_id).startswith("XPL-") else ""
         snapshot_key = hashlib.sha256(
-            f"{source_key}:{captured_ts}".encode("utf-8")
+            f"{source_key}:{captured_ts}{suffix}".encode("utf-8")
         ).hexdigest()
         summary, overall = _pile_snapshot_summary(payload)
         price_json = {
@@ -638,7 +653,8 @@ class SiteExplorationBridge:
         }
         # Preserve tariff provenance and missing live-field markers on this snapshot.
         for field in ("priceScheduleCapturedAt", "priceScheduleMode", "priceSchedulePlatform",
-                      "stationCardComplete", "missingStationCardFields",
+                      "stationCardComplete", "missingStationCardFields", "uniformPriceConfirmed",
+                      "tencentPriceGroups", "recoveryOrigin", "recoveryFields",
                       "pileDetailsRequired", "pileDetailsEntered", "pileDetailsComplete", "pileDetailsExpectedTotal"):
             if payload.get(field) is not None:
                 price_json[field] = payload[field]
@@ -719,7 +735,8 @@ class SiteExplorationBridge:
 
             return cursor.rowcount == 1
 
-    def _merge_latest_result_payload(self, conn, source_key: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    def _merge_latest_result_payload(self, conn, source_key: str, payload: Dict[str, Any], *,
+                                     recovery=False, formal_origin=None) -> Dict[str, Any]:
         """Merge fresh station observations and retain absent historical fields.
 
         Formal modes retain static equipment. The nonformal mode replaces it only
@@ -730,7 +747,7 @@ class SiteExplorationBridge:
         table = quote_identifier(self.result_table, "result table")
         with conn.cursor() as cursor:
             cursor.execute(
-                f"SELECT result_payload, current_price FROM {table} "
+                f"SELECT result_payload, current_price, task_id FROM {table} "
                 "WHERE source_key=%s LIMIT 1 FOR UPDATE",
                 (source_key,),
             )
@@ -745,10 +762,28 @@ class SiteExplorationBridge:
             if isinstance(parsed, dict):
                 previous = parsed
 
+        if formal_origin and row and (row.get("task_id") if isinstance(row, dict) else row[2]) == formal_origin:
+            # A retry or cross-platform upload can have prices plus an unusable
+            # gun total. Keep the whole valid group from this very task, never
+            # combine categories. The caller still records the raw snapshot.
+            if _complete_live_card(previous) and not _complete_live_card(payload):
+                payload = dict(payload)
+                for prefix in ("fast", "super", "slow"):
+                    for suffix in ("Available", "Total", "Power"):
+                        payload.pop(prefix + suffix, None)
+                for field in ("chargingPileTotal", "chargingPileCount", "pileStatusSource"):
+                    payload.pop(field, None)
+                    if field in previous:
+                        payload[field] = previous[field]
+            if previous.get("uniformPriceConfirmed") is True and not (payload.get("fastPrices") or payload.get("slowPrices")):
+                payload = dict(payload, uniformPriceConfirmed=True, currentPrice=previous.get("currentPrice"))
+
         def has_text(value: Any) -> bool:
             return value is not None and bool(str(value).strip())
 
-        merged = dict(payload)
+        merged = {**previous, **payload} if recovery else dict(payload)
+        if recovery and previous.get("stationName"):
+            merged["stationName"] = previous["stationName"]
         # Older rows may have retained only the scalar price column. Use it to
         # keep the JSON used by station details consistent with the list price.
         if not has_text(merged.get("currentPrice")):
@@ -839,6 +874,7 @@ class SiteExplorationBridge:
         payload: Dict[str, Any],
         captured_at: Any,
         received_at: Any,
+        *, connection=None, recovery_key=None, latest_at=0,
     ) -> bool:
         if not self.enabled or task is None or task["type"] not in RESULT_TASK_TYPES:
             return False
@@ -849,9 +885,12 @@ class SiteExplorationBridge:
         source_station_id = str(task["source_station_id"] or station_id or "")
         requested_name = str(source_payload.get("name") or task["keyword"] or "")
         matched_name = str(payload.get("stationName") or requested_name)
-        source_key = station_source_key(source_station_id, matched_name or requested_name)
+        formal_key = task.get("_formal_source_key") if isinstance(task, dict) else None
+        source_key = recovery_key or formal_key or station_source_key(source_station_id, matched_name or requested_name)
+        if recovery_key:
+            collection_source = "TENCENT"
         table = quote_identifier(self.result_table, "result table")
-        conn = self.mysql_connect()
+        conn = connection if connection is not None else self.mysql_connect()
         try:
             column_meta = self._result_column_meta or self._result_column_metadata(conn, table)
             self._result_column_meta = column_meta
@@ -862,6 +901,10 @@ class SiteExplorationBridge:
                 if uses_unix_time
                 else mysql_datetime(captured_at or payload.get("collectedAt"))
             )
+            if recovery_key and latest_at > unix_timestamp(captured_at):
+                # A field-wise merge must not regress the station timestamp.
+                # History below always retains the actual capture time.
+                captured_value = latest_at if uses_unix_time else mysql_datetime(latest_at)
             received_value = (
                 unix_timestamp(received_at) or now_value
                 if uses_unix_time
@@ -878,7 +921,10 @@ class SiteExplorationBridge:
                 if not uses_unix_time
                 else now_value
             )
-            merged_payload = self._merge_latest_result_payload(conn, source_key, payload)
+            origin = (task.get("cross_platform") or {}).get("originTaskId", task["id"]) if formal_key else None
+            merged_payload = self._merge_latest_result_payload(
+                conn, source_key, payload, recovery=bool(recovery_key), formal_origin=origin,
+            )
             values = {
                 "source_key": source_key,
                 "observation_id": str(observation_id or ""),
@@ -940,6 +986,10 @@ class SiteExplorationBridge:
             for column in columns:
                 if column in {"source_key", "created_at", "captured_at", "updated_at"}:
                     continue
+                if recovery_key and column in {"matched_station_name", "collected_address", "source_address",
+                                                "requested_name", "source_latitude", "source_longitude"}:
+                    # Keep original identity and metadata even if Tencent uses an alias.
+                    continue
                 incoming = f"VALUES({column})"
                 if column in preserve_if_blank:
                     incoming = f"IF({incoming} <> '', {incoming}, {column})"
@@ -967,19 +1017,25 @@ class SiteExplorationBridge:
                     task_id=str(task["id"] or ""),
                     device_id=str(device_id or ""),
                     collection_source=collection_source,
-                    matched_station_name=matched_name,
+                    matched_station_name=payload.get("tencentMatchedName", matched_name) if recovery_key else matched_name,
                     payload=payload,
                     captured_at=captured_at or payload.get("collectedAt"),
                     received_at=received_at,
                 )
             except Exception as error:
+                if formal_key or recovery_key:
+                    # Do not acknowledge a partial primary or close a recovery
+                    # unless both the latest row and its raw evidence commit.
+                    raise
                 # The dynamic history table must not break the existing latest-result
                 # upsert path. The next successful upload can retry the snapshot.
                 print(f"  Dynamic history snapshot skipped: {error}", file=sys.stderr)
-            conn.commit()
+            if connection is None:
+                conn.commit()
             return inserted
         finally:
-            conn.close()
+            if connection is None:
+                conn.close()
 
 
 def unix_timestamp(value: Any) -> int:

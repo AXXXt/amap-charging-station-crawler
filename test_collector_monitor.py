@@ -50,6 +50,15 @@ class CollectorIngestionTests(unittest.TestCase):
         self.assertEqual(1, stats["outside"]["windows"]["30"]["snapshots"])
         self.assertEqual({"snapshots": 4, "stations": 2, "stationsInScope": 3, "outstanding": 1}, stats["total"]["today"])
 
+    def test_tencent_covers_owned_station_without_inflating_primary_speeds(self):
+        cutoff = monitor.midnight(1_800_000_000) + 3600
+        rows = [receipt("B1", None, cutoff - 30, "tx-" + "1" * 32)]
+        stats = monitor.summarize_ingestion(cutoff, membership(), rows, rows, True)
+        self.assertEqual(1, stats["platforms"]["BAIDU"]["today"]["stations"])
+        for key in ("total", "unclassified"):
+            self.assertEqual(0, stats["speed"][key]["windows"]["30"]["snapshots"])
+        self.assertEqual({}, stats["devices"])
+
     def test_round_coverage_keeps_prior_day_receipts_and_excludes_supplements(self):
         cutoff = monitor.midnight(1_800_000_000) + 3600
         started = cutoff - 7200

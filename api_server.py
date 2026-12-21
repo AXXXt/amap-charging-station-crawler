@@ -30,6 +30,7 @@ import monitor_scheduler
 import nonformal_collection
 import priority_station_scopes
 import fleet_control
+import tencent_recovery
 import collector_monitor
 import collector_health
 import collector_name_review
@@ -245,6 +246,8 @@ async def startup():
             print(f"  Site exploration task source unavailable: {e}")
     else:
         seed_default_mobile_tasks()
+    if site_exploration_bridge.enabled and tencent_recovery.configured():
+        threading.Thread(target=tencent_recovery.worker, args=(site_exploration_bridge,), daemon=True).start()
     threading.Thread(target=_lease_reaper_loop, daemon=True).start()
     threading.Thread(target=_health_loop, daemon=True).start()
     try:
@@ -2208,6 +2211,8 @@ def _stop_collection_fleet(request_id, operator):
                         mysql_counts = fleet_control.release_mysql_leases(mysql, _henan_mysql_utcnow())
                     finally:
                         mysql.close()
+                if site_exploration_bridge.enabled and tencent_recovery.configured():
+                    mysql_counts["tencent"] = tencent_recovery.release_all(site_exploration_bridge, int(time.time()))
                 return fleet_control.finish_stop(conn, request_id, mysql_counts, _mobile_utc())
             finally:
                 conn.close()
@@ -2292,6 +2297,51 @@ def collector_monitor_overview(
     collector_monitor.attach_diagnostics(ingestion, operations)
     return {"ingestion": ingestion, "operations": operations,
             "deviceView": collector_monitor.read_device_view(ingestion, operations, MOBILE_DB_PATH)}
+
+
+@app.get("/api/v1/collector-monitor/tencent")
+def tencent_monitor(response: Response, x_collector_monitor_key: Optional[str] = Header(None),
+                    status: Literal["", "PENDING", "RUNNING", "COMPLETE", "PARTIAL", "FAILED", "COVERED"] = Query(""),
+                    page: int = Query(1, ge=1, le=100000)):
+    _require_collector_monitor_key(x_collector_monitor_key)
+    response.headers["Cache-Control"] = "no-store"
+    if not tencent_recovery.configured() or not site_exploration_bridge.enabled:
+        raise HTTPException(503, "TENCENT_DISABLED")
+    try:
+        return tencent_recovery.report(site_exploration_bridge, int(time.time()), status, page)
+    except pymysql.MySQLError:
+        raise HTTPException(503, "TENCENT_QUEUE_UNAVAILABLE")
+
+
+@app.post("/api/v1/tencent/{op}")
+def tencent_mobile(op: Literal["claim", "renew", "release", "result"], request: tencent_recovery.Request,
+                   response: Response, authorization: Optional[str] = Header(None)):
+    tencent_recovery.authorize(authorization)
+    response.headers["Cache-Control"] = "no-store"
+    bridge = site_exploration_bridge
+    if not bridge.enabled:
+        raise HTTPException(503, "TENCENT_DISABLED")
+    try:
+        if op in ("claim", "renew"):
+            with fleet_control.dispatch_guard(MOBILE_DB_PATH):
+                conn = mobile_conn()
+                try:
+                    generation, released = conn.execute("SELECT generation,release_complete FROM fleet_control WHERE id=1").fetchone()
+                finally:
+                    conn.close()
+                manual_start = op == "claim" and request.generation is None
+                if not released or not manual_start and request.generation != generation:
+                    raise HTTPException(409, "FLEET_STOPPED")
+                now = int(time.time())
+                result = (tencent_recovery.claim(bridge, request, now) if op == "claim"
+                          else tencent_recovery.action(bridge, request, op, now))
+                return dict(result, generation=generation)
+        result = tencent_recovery.action(bridge, request, op, int(time.time()))
+        if result.get("filled"):
+            _expire_monitor_ingestion()
+        return result
+    except (pymysql.MySQLError, sqlite3.Error):
+        raise HTTPException(503, "TENCENT_QUEUE_UNAVAILABLE")
 
 
 @app.get("/api/v1/collector-monitor/outstanding-stations")

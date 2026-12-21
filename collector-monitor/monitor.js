@@ -102,6 +102,76 @@ function showAuth() {
   $('monitor-key').focus();
 }
 
+const txStates = { PENDING: '待领取', RUNNING: '采集中', COMPLETE: '已补齐', PARTIAL: '部分补回', FAILED: '未补回', COVERED: '其他端已补齐' };
+const txFields = ['无', '分时电价', '电桩状态', '两项均缺'];
+const txReasons = { GAP: '数据缺项', FAILED: '原任务失败', NO_MATCH: '未匹配' };
+const txOutcomes = { NO_MATCH: '未匹配', SKIP_GENERIC: '站名过泛', RETRY_EXHAUSTED: '已重试', ERROR: '采集异常', OK: '未通过校验', PARTIAL: '数据不完整' };
+let txPage = 1, txRequest = 0, txLoading = false;
+
+function clearTencent(text) {
+  txRequest++; txLoading = false;
+  $('tx-body').replaceChildren(); $('tx-counts').replaceChildren();
+  $('tx-filter').disabled = $('tx-rows').hidden = $('tx-counts').hidden = true;
+  message('tx-note', text);
+}
+
+function showTencent(data) {
+  const counts = $('tx-counts');
+  counts.replaceChildren();
+  for (const [status, label] of Object.entries(txStates)) {
+    const item = element('div'); item.dataset.status = status;
+    item.append(element('span', label), element('strong', digits(data.counts[status] || 0)));
+    counts.append(item);
+  }
+  $('tx-filter').disabled = counts.hidden = false;
+  $('tx-rows').hidden = !data.rows.length;
+  const stale = data.scannedAt && data.now - data.scannedAt > 120;
+  const notice = !data.scannedAt ? '等待正式批次首次检查' : stale ? `队列检查已延迟，上次检查 ${at(data.scannedAt, roundTime)}` : '';
+  message('tx-note', notice || (!data.rows.length ? '当前没有符合条件的补采任务' : ''));
+  const body = $('tx-body'); body.replaceChildren();
+  for (const row of data.rows) {
+    const tr = element('tr'); tr.dataset.status = row.status;
+    const cell = (text, label) => {
+      const td = element('td', text); td.dataset.label = label; tr.append(td); return td;
+    };
+    const name = cell(row.name, '任务站点');
+    if (row.matchedName && row.matchedName !== row.name) name.append(element('small', `腾讯：${row.matchedName}`));
+    const route = [row.platform, row.crossPlatform].filter(Boolean).map(key => platformNames[key]).join(' → ');
+    cell(route, '来源').append(element('small', `批次 ${row.batch} / 第 ${row.roundNo} 轮`));
+    const reason = row.crossPlatform ? (row.reason === 'NO_MATCH' ? '跨端未匹配' :
+      row.crossStatus === 4 ? '跨端失败' : '跨端未补齐') : txReasons[row.reason];
+    cell(reason, '转入原因').append(element('small', txFields[row.missing]));
+    const state = cell(txStates[row.status], '进度');
+    if (row.status === 'FAILED') state.append(element('small', txOutcomes[row.outcome] || '无有效回传'));
+    if (row.status === 'PARTIAL') state.append(element('small', `已补${txFields[row.filled]}`));
+    cell(txFields[row.remaining], '仍缺'); cell(row.device?.slice(-6) || '—', '设备尾号');
+    cell(at(row.updatedAt, roundTime), '更新于'); body.append(tr);
+  }
+  txPage = data.page;
+  setText('tx-page', `共 ${digits(data.total)} 个任务 · 第 ${txPage} / ${data.pages} 页 · 检查于 ${at(data.scannedAt)}`);
+  $('tx-prev').disabled = txPage <= 1;
+  $('tx-next').disabled = txPage >= data.pages;
+}
+
+async function loadTencent(page = txPage, automatic = false) {
+  if (!connected || !snapshot || (automatic && txLoading)) return;
+  const serial = ++txRequest;
+  txLoading = true;
+  try {
+    const params = new URLSearchParams({ page, status: $('tx-filter').value });
+    const data = await request(`/tencent?${params}`);
+    if (serial === txRequest && connected) showTencent(data);
+  } catch (error) {
+    if (serial !== txRequest || !connected) return;
+    clearTencent(error.message === 'TENCENT_DISABLED' || error.status === 404 ? '腾讯补采服务尚未启用' : '腾讯补采暂不可用，等待下次刷新');
+  } finally {
+    if (serial === txRequest) txLoading = false;
+  }
+}
+$('tx-filter').addEventListener('change', () => loadTencent(1));
+$('tx-prev').addEventListener('click', () => loadTencent(txPage - 1));
+$('tx-next').addEventListener('click', () => loadTencent(txPage + 1));
+
 function apply(result) {
   const lastCheck = snapshot?.operations?.checkedAt;
   const currentCheck = result.operations?.checkedAt;
@@ -110,6 +180,7 @@ function apply(result) {
   connected = true;
   failure = false;
   render();
+  loadTencent(txPage, true);
   if (isOutstandingPage()) loadOutstanding();
   checkSubmittedReview();
   if (stationList?.kind === 'changed' && stationList.page && !document.hidden) loadStationList(stationList.page, true);
@@ -1156,6 +1227,10 @@ function stopReady(fleet) {
 }
 
 function render() {
+  if (!snapshot) {
+    clearTencent(connected ? '等待监控刷新' : '登录后查看腾讯补采任务');
+    if (!connected) { txPage = 1; $('tx-filter').value = ''; }
+  }
   const ingestion = snapshot?.ingestion;
   const operations = snapshot?.operations;
   const fleet = operations?.fleet;

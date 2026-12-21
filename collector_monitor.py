@@ -300,6 +300,10 @@ def summarize_ingestion(cutoff, membership, receipts, latest, has_supplements, *
         platform_rows[owner].append(row)
         if owner not in PLATFORMS:
             continue
+        # Tencent contributes to station coverage, but is separately metered.
+        # Do not label it as an unknown AMap/Baidu client or inflate their rates.
+        if (row.get("device_id") or "").startswith("tx-"):
+            continue
         collector = SCOPES.get(row["collector_scope"])
         collector_rows[collector].append(row)
         by_device[row["device_id"] or ""].append((collector, row))
@@ -337,6 +341,8 @@ def summarize_ingestion(cutoff, membership, receipts, latest, has_supplements, *
             source = row["source_key"]
             latest_station[source] = max(stamp, latest_station.get(source, 0))
             device = row["device_id"] or ""
+            if device.startswith("tx-"):
+                continue
             latest_device[device] = max(stamp, latest_device.get(device, 0))
             collector = SCOPES.get(row["collector_scope"])
             platform = collector or UNCLASSIFIED

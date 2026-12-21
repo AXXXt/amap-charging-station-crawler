@@ -152,6 +152,15 @@ class StationCardCapturePolicyTest {
         assertTrue(Policy.canSave(read(card + price)))
     }
 
+    @Test fun availabilityAloneIsWorthUploadingButATotalAloneIsNot() {
+        val piles = StationDetail(fastAvailable = "0", fastTotal = "8")
+        assertTrue(Policy.canSave(piles))
+        assertFalse(Policy.isComplete(piles))
+        assertFalse(Policy.canSave(piles.copy(fastAvailable = "")))
+        assertFalse(Policy.canSave(piles.copy(fastAvailable = "9")))
+        assertFalse(Policy.canSave(piles.copy(fastTotal = "0")))
+    }
+
     @Test fun allVisibleChargeGroupsMustHaveValidCounts() {
         val detail = read(card + price).copy(fastAvailable = "3", fastTotal = "5")
         assertTrue(Policy.isComplete(detail))

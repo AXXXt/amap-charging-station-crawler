@@ -1,0 +1,202 @@
+package com.tigercode.tencentcollector
+
+import android.graphics.Bitmap
+import android.graphics.Rect
+import android.os.Bundle
+import android.view.accessibility.AccessibilityNodeInfo
+import org.json.JSONArray
+import org.json.JSONObject
+
+const val MAP = "com.tencent.map"
+class Halt(val status: String, reason: String): Exception(reason)
+class Retry(reason: String): Exception(reason)
+
+interface Phone {
+    val debugNodes get()=false
+    fun root(): AccessibilityNodeInfo?
+    fun capture(): Bitmap
+    fun gesture(x: Int, y: Int, endY: Int = y, ms: Long = 75)
+    fun back()
+    fun checkRunning() {}
+    fun log(message: String) = println(message)
+    fun foreground(): AccessibilityNodeInfo {
+        checkRunning()
+        val r = root() ?: throw Halt("INTERRUPTED", "没有前台窗口，已停止")
+        if (r.packageName?.toString() != MAP) throw Halt("INTERRUPTED", "腾讯地图不在前台，已停止")
+        return r
+    }
+}
+
+class Node(val rect: Rect, val id: String, val cls: String, val text: String, val desc: String,
+           val flags: String, val parent: Node?, val source: AccessibilityNodeInfo? = null) {
+    val children = mutableListOf<Node>()
+    val label get() = desc.ifBlank { text }
+    val x get() = rect.centerX()
+    val y get() = rect.centerY()
+    val h get() = rect.height()
+    val w get() = rect.width()
+    val visible get() = 'V' in flags && !rect.isEmpty
+    val recycler get() = cls.endsWith("RecyclerView")
+    fun visibleChildren() = children.filter { it.visible }
+    fun descendants(): List<Node> = visibleChildren().flatMap { listOf(it) + it.descendants() }
+
+    fun edit(query: String) {
+        val n = source ?: throw Retry("输入框已失效")
+        if (!n.refresh() || !n.isEditable || n.isPassword || n.packageName?.toString() != MAP ||
+            n.contentDescription?.toString() != "搜索输入框") throw Retry("未确认搜索输入框")
+        if (!n.isFocused) n.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        val args = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, query) }
+        if (!n.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) throw Retry("站名输入失败")
+    }
+}
+
+class Screen(val all: List<Node>) {
+    val nodes = all.filter { it.visible }
+    val width = all.first().rect.width()
+    val height = all.first().rect.height()
+    val editor = nodes.firstOrNull { 'E' in it.flags && it.desc == "搜索输入框" }
+    val home = nodes.firstOrNull { it.id in setOf("input_text", "input_container") && it.desc == "搜索框" && 'C' in it.flags }
+    val modify = nodes.firstOrNull { it.desc.startsWith("搜索：") && "点击可修改" in it.desc }
+    val search = nodes.firstOrNull { it.label == "搜索" && it.x > width*.75 && 'C' in it.flags }
+    val tariff = nodes.any { it.label == "分时段价格参考" }
+    val devices = nodes.any { it.id == "kuikly_container" } && nodes.count { it.recycler } >= 2 &&
+        nodes.none { it.desc.startsWith("收藏此地点") } && modify == null && editor == null
+    val detail = nodes.any { it.desc.startsWith("收藏此地点") || it.desc.endsWith("，标题") } && modify == null && editor == null
+    val address = nodes.firstOrNull { it.desc.startsWith("距你") && '，' in it.desc }?.desc?.substringAfter('，').orEmpty()
+    val title: String get() {
+        if (!detail) return ""
+        val head = nodes.firstOrNull { it.desc.endsWith("，标题") }
+        return head?.desc?.removeSuffix("，标题") ?: nodes.firstOrNull {
+            'C' in it.flags && it.rect.left < width*.15 && it.w > width*.18 && it.y < height*.72 &&
+                it.desc.isNotBlank() && !it.desc.contains('，') && ("充" in it.desc || "电站" in it.desc)
+        }?.desc.orEmpty()
+    }
+    val risks get() = nodes.any { risk.containsMatchIn(it.desc + " " + it.text) }
+    val recommendations get() = nodes.any { "未找到符合结果" in it.label || "以下是可能相关结果" in it.label }
+    fun safe() {
+        if (risks) throw Halt("NEEDS_HUMAN", "出现验证或访问限制，请手动处理后重新开始")
+        if (height <= width) throw Halt("INTERRUPTED", "请使用竖屏")
+    }
+    companion object {
+        private val risk = Regex("人机验证|安全验证|请完成验证|身份验证|验证码|拖动滑块|滑动验证|(?:操作|请求|访问)(?:过于|太)?频繁|操作太快|访问受限|异常访问|账号存在风险")
+        fun read(root: AccessibilityNodeInfo): Screen {
+            val list = mutableListOf<Node>()
+            fun visit(a: AccessibilityNodeInfo, p: Node?, depth: Int) {
+                if (depth > 65 || list.size >= 5000 || a.packageName?.toString() != MAP) return
+                val rect = Rect().also(a::getBoundsInScreen)
+                val flags = (if (a.isVisibleToUser) "V" else "") + (if (a.isClickable) "C" else "") +
+                    (if (a.isScrollable) "S" else "") + (if (a.isEditable && !a.isPassword) "E" else "")
+                val n = Node(rect, a.viewIdResourceName.orEmpty().substringAfter(":id/"), a.className.toString().substringAfterLast('.'),
+                    if (a.isPassword) "" else a.text?.toString().orEmpty(), if (a.isPassword) "" else a.contentDescription?.toString().orEmpty(), flags, p, a)
+                list.add(n); p?.children?.add(n)
+                for (i in 0 until a.childCount) a.getChild(i)?.let { visit(it, n, depth + 1) }
+            }
+            visit(root, null, 0)
+            if (list.isEmpty()) throw Halt("INTERRUPTED", "腾讯地图窗口已切换")
+            return Screen(list)
+        }
+    }
+}
+
+fun JSONArray.objects() = (0 until length()).map { getJSONObject(it) }
+class Station(val json: JSONObject) {
+    val name = json.getString("station_name").trim()
+    val city = json.optString("city").trim()
+    val district = json.optString("district").trim()
+    val address = json.optString("station_address").trim()
+    val core = Names.inner(name).ifBlank { name }.replace('雲','云')
+    val queries = listOf(name, core, if (core.startsWith(city)) core else city + core).distinct()
+    private val grams = Names.address(address).windowed(3).distinct()
+    fun hits(value: String): Int {
+        val a = Names.address(value)
+        return grams.count { it in a }.coerceAtMost(9)
+    }
+    fun locationOK(addr: String): Boolean {
+        val raw = addr.trimStart()
+        if (Names.outsideProvince.containsMatchIn(raw)) return false
+        val head = raw.removePrefix("河南省").trimStart(' ', '-')
+        if (city.isNotEmpty() && Names.cities.any { it != city && head.startsWith(it) }) return false
+        // A task-only build may have no bundled catalogue. Reject explicit
+        // conflicting city/district prefixes even then (county cities are valid).
+        val statedCity = Regex("^([一-龥]{2,5}?市)").find(head)?.value
+        if (city.isNotBlank() && statedCity!=null && statedCity!=city && statedCity!=district) return false
+        val rest = if (city.isEmpty()) head else head.removePrefix(city).trimStart('-',' ')
+        val county = Regex("^([\\u4e00-\\u9fa5]{1,5}?[县区市])").find(rest)?.value
+        if (county != null && district.isNotBlank() && !rest.startsWith(district) && county != city &&
+            (rest.startsWith("$county-") || county in Names.districts || (Names.districts.isEmpty() && head.startsWith(city)))) return false
+        return (city.isNotEmpty() && city in head) || (district.isNotEmpty() && district in head) || hits(head) >= 1 ||
+            (city.isBlank() && district.isBlank() && address.isBlank())
+    }
+}
+
+object Names {
+    private val noise = Regex("[\\s（）()·•\\-—_.．。…]+")
+    private val generic = setOf("充电站","重卡充电站","新能源充电站","重卡快充站","充电桩","充电","重卡超充站")
+    private val dynamic = Regex("空\\s*\\d+\\s*/\\s*\\d+|\\d+(?:\\.\\d+)?(?:元)?/度|停车费|有人充电|空闲|忙碌")
+    private val category = Regex("[,，](?:汽车)?充电[站桩][,，]")
+    // The bundled catalogue contains Henan stations only. A same-named district in another province is not a match.
+    val outsideProvince = Regex("^(?:(?!河南省)[一-龥]{2,3}省|北京市|天津市|上海市|重庆市|内蒙古自治区|广西壮族自治区|西藏自治区|宁夏回族自治区|新疆维吾尔自治区)")
+    var cities = emptySet<String>()
+    var districts = emptySet<String>()
+    fun loadCatalog(rows: List<JSONObject>) {
+        cities = rows.map { it.optString("city") }.filter(String::isNotBlank).toSet()
+        districts = rows.map { it.optString("district") }.filter(String::isNotBlank).toSet()
+    }
+    fun address(s: String) = s.replace(Regex("[\\s·,，。.、\\-—()（）]"), "")
+    private fun plain(s: String) = noise.replace(s, "").replace("汽车充电站", "充电站").replace("超级充电站", "充电站").replace('雲','云').lowercase()
+    fun inner(s: String): String {
+        val i = s.indexOfAny(charArrayOf('(','（')); val j = s.lastIndexOfAny(charArrayOf(')','）'))
+        return if (i >= 0 && j > i) s.substring(i+1,j).trim() else ""
+    }
+    private fun outer(s: String) = plain(s.takeWhile { it != '(' && it != '（' })
+    fun normalize(s: String): String {
+        val i = s.indexOfAny(charArrayOf('(','（')); val head = outer(s); val brand = head.removeSuffix("充电站")
+        if (i >= 0 && head.endsWith("充电站") && head !in generic && brand.length >= 2) {
+            val rest = plain(s.substring(i+1))
+            if (rest.startsWith(brand) && rest.length-brand.length>=2) return head+rest.removePrefix(brand)
+        }
+        return plain(s)
+    }
+    fun genericTarget(s: String) = normalize(s) in generic || (inner(s).isEmpty() && normalize(s).length <= 7)
+    fun score(target: String, candidate: String): Int {
+        val a = normalize(target); val b = normalize(candidate)
+        if (a.isEmpty() || b.isEmpty() || b in generic || genericTarget(target)) return 0
+        if (inner(target).isNotEmpty() && (b == outer(target) || b == outer(target).removeSuffix("充电站"))) return 0
+        if (a == b) return 1000
+        val t = plain(inner(target)); val c = plain(inner(candidate))
+        if (t.isNotBlank() && c.isBlank()) {
+            // The operator may be omitted, not the identifying part of the station name.
+            if (t.length < 6 || t in generic) return 0
+            val brand = outer(target).removeSuffix("充电站")
+            if (b != t && b != brand+t && b != outer(target)+t) return 0
+        }
+        if (t.isNotBlank() && c.isNotBlank()) {
+            // 腾讯通常将“云快充超级充电站(站名)”写为“云快充(站名)”。保留运营商品牌、分站编号。
+            if (outer(target).removeSuffix("充电站") != outer(candidate).removeSuffix("充电站")) return 0
+            if (t == c && t !in generic) return 990
+            if (t != c) return 0
+        }
+        if (minOf(a.length, b.length) < 6) return 0
+        return when { a in b -> 800 + a.length; b in a -> 700 + b.length; else -> 0 }
+    }
+    data class Match(val node: Node, val name: String, val addr: String, val rank: Long)
+    fun cards(s: Screen, suggestion: Boolean): List<Node> = s.nodes.filter { n ->
+        n.y > s.height*.12 && n.h >= s.width*.042 && n.w >= s.width*.25 &&
+            category.containsMatchIn(n.desc) && (if (suggestion) ',' in n.desc else '，' in n.desc) &&
+            listOf("小程序", "历史记录", "图片", "点击可修改", "查看路线", "搜索框").none { it in n.desc }
+    }
+    fun best(s: Screen, station: Station, suggestion: Boolean): Match? {
+        if (s.recommendations) return null
+        val choices = cards(s,suggestion).mapNotNull { n ->
+            val name = n.desc.takeWhile { it != '，' && it != ',' }.trim()
+            val addr = category.split(n.desc, 2).last().split('，', ',').firstOrNull { !it.startsWith("距你") }.orEmpty()
+            val score = score(station.name,name)
+            if (score == 0 || !station.locationOK(addr)) return@mapNotNull null
+            val block = n.parent?.parent?.descendants()?.joinToString(" ") { it.label } ?: n.desc
+            val rank = score * 10000L + station.hits(addr) * 100L + if (dynamic.containsMatchIn(block)) 1L else 0L
+            Match(n,name,addr,rank)
+        }.distinctBy { it.name to it.addr }.sortedByDescending { it.rank }
+        if (choices.size > 1 && choices[0].rank == choices[1].rank) return null
+        return choices.firstOrNull()
+    }
+}

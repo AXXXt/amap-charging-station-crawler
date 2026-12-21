@@ -1,0 +1,6 @@
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeViewScrolled"
+    android:accessibilityFeedbackType="feedbackGeneric" android:notificationTimeout="100"
+    android:accessibilityFlags="flagReportViewIds|flagIncludeNotImportantViews"
+    android:packageNames="com.tencent.map" android:description="@string/disclosure"
+    android:canRetrieveWindowContent="true" android:canPerformGestures="true" android:canTakeScreenshot="true"/>

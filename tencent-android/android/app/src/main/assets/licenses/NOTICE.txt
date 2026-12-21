@@ -1,0 +1,7 @@
+Tencent station collector — bundled components
+
+rec.onnx: ch_PP-OCRv4_rec_infer.onnx from rapidocr_onnxruntime 1.4.4 (RapidAI/RapidOCR), derived from PaddlePaddle/PaddleOCR. See RapidOCR-LICENSE.txt and PaddleOCR-LICENSE.txt.
+Model SHA-256: 48fc40f24f6d2a207a2b1091d3437eb3cc3eb6b676dc3ef9c37384005483683b
+
+Microsoft ONNX Runtime for Android 1.20.0: com.microsoft.onnxruntime:onnxruntime-android:1.20.0. See onnxruntime-LICENSE.txt and onnxruntime-ThirdPartyNotices.txt.
+AAR SHA-256: 07a8f71ef890afed8c6087a56220e6d558a492804276ee2dd7cb7f6262242027

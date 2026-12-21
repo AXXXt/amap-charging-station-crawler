@@ -28,16 +28,18 @@ object StationCardCapturePolicy {
         return count > 0 && available in 0..count
     }
 
-    fun missingFields(detail: StationDetail): List<String> = buildList {
-        if (!validPrice(detail.currentPrice)) add("实时电价")
+    private fun hasLiveCounts(detail: StationDetail): Boolean {
         val groups = listOf(
             detail.fastAvailable to detail.fastTotal,
             detail.superAvailable to detail.superTotal,
             detail.slowAvailable to detail.slowTotal,
         ).filter { (idle, total) -> idle.isNotBlank() || total.isNotBlank() }
-        if (groups.isEmpty() || groups.any { (idle, total) -> !validGroup(idle, total) }) {
-            add("空闲/总枪数")
-        }
+        return groups.isNotEmpty() && groups.all { (idle, total) -> validGroup(idle, total) }
+    }
+
+    fun missingFields(detail: StationDetail): List<String> = buildList {
+        if (!validPrice(detail.currentPrice)) add("实时电价")
+        if (!hasLiveCounts(detail)) add("空闲/总枪数")
     }
 
     fun isComplete(detail: StationDetail): Boolean = missingFields(detail).isEmpty()
@@ -55,7 +57,9 @@ object StationCardCapturePolicy {
             }
         }
 
-    fun canSave(detail: StationDetail): Boolean = isComplete(detail) || hasUsableTariff(detail)
+    // A formal station can contribute live availability even without a price header or sheet.
+    fun canSave(detail: StationDetail): Boolean =
+        hasUsableTariff(detail) || hasLiveCounts(detail)
 
     /** Keep tariff metadata and static fields, but prefer a newly read valid live value. */
     fun merge(first: StationDetail, latest: StationDetail): StationDetail {

@@ -5,6 +5,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DeviceCommandProcessorTest {
+    @Test fun onlyActiveK60NotifiesPeerAndCannotPingPongOnResume() {
+        assertFalse(shouldNotifyPeer("23013RK75C", false, null, 10L))
+        assertFalse(shouldNotifyPeer("other", true, null, 10L))
+        assertTrue(shouldNotifyPeer("23013RK75C", true, null, 10L))
+        assertFalse(shouldNotifyPeer("23013RK75C", true, 10L, 15_009L))
+        assertTrue(shouldNotifyPeer("23013RK75C", true, 10L, 15_010L))
+    }
+
     @Test fun phoneStartUsesObservedStopAndOnlyQueuesStandardCollectionOnUpdatedServers() {
         val old = Device().control
         assertNull(old.manualStart("AMAP_HOURLY"))
@@ -30,6 +38,7 @@ class DeviceCommandProcessorTest {
         var switchReady = true
         val mapActions = mutableListOf<Boolean>()
         var preparations = 0
+        var startPreparations = 0
         var preservingMode = false
         var onPrepare: () -> Unit = {}
         var stops = 0
@@ -42,6 +51,7 @@ class DeviceCommandProcessorTest {
             switchMap = { open, allowed ->
                 assertTrue(allowed()); assertTrue(stops > 0); mapActions.add(open); onPrepare()
             },
+            prepareStart = { allowed -> startPreparations++; assertTrue(allowed()); assertEquals(0, starts); onPrepare() },
             prepareRestart = { allowed -> preparations++; assertTrue(allowed()); onPrepare() })
     }
 
@@ -68,6 +78,7 @@ class DeviceCommandProcessorTest {
         target.control = target.control.copy(deviceCommand = target.command.copy(switching = true))
         repeat(2) { target.processor().apply(target.control) }
         assertEquals(listOf(true), target.mapActions)
+        assertEquals(0, target.startPreparations)
         assertEquals(1, target.starts)
         assertFalse(target.preservingMode)
     }
@@ -124,6 +135,24 @@ class DeviceCommandProcessorTest {
         assertEquals(0, device.preparations + device.starts + device.stops)
     }
 
+    @Test fun startWithoutVerifiedForegroundCannotClaimOrReportSuccess() = runBlocking {
+        val device = Device()
+        device.onPrepare = { error("未确认采集助手前台") }
+        repeat(2) { device.processor().apply(device.control) }
+        assertEquals(0, device.starts)
+        assertEquals(1, device.startPreparations)
+        assertEquals(listOf("11:FAILED", "11:FAILED"), device.receipts)
+    }
+
+    @Test fun stopDuringOrdinaryStartHandoffPreventsServiceStart() = runBlocking {
+        val device = Device()
+        device.onPrepare = { device.control = device.control.copy(stopRequired = true, stopGeneration = 3) }
+        device.processor().apply(device.control)
+        assertEquals(1, device.startPreparations)
+        assertEquals(0, device.starts)
+        assertTrue(device.receipts.isEmpty())
+    }
+
     @Test fun bothPlatformModesStartAndAcknowledgeExactlyOnce() = runBlocking {
         for (mode in listOf("DEVICE_DISPATCH", "PRIORITY_DETAIL")) {
             val device = Device(mode)
@@ -131,6 +160,7 @@ class DeviceCommandProcessorTest {
             processor.apply(device.control)
             processor.apply(device.control) // Lost acknowledgement: resend receipt, never restart service.
             assertEquals(1, device.starts)
+            assertEquals(1, device.startPreparations)
             assertEquals(listOf("11:APPLIED", "11:APPLIED"), device.receipts)
         }
     }
@@ -223,6 +253,7 @@ class DeviceCommandProcessorTest {
             processor.apply(device.control)
             processor.apply(device.control)
             assertEquals(1, device.preparations)
+            assertEquals(0, device.startPreparations)
             assertEquals(1, device.starts)
             assertTrue(device.preservingMode)
             assertEquals(listOf("11:APPLIED", "11:APPLIED"), device.receipts)

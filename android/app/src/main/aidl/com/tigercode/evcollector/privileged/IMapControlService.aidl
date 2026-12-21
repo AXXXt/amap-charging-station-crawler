@@ -7,4 +7,5 @@ interface IMapControlService {
     Bundle forceStopMap() = 1;
     Bundle launchMap() = 2;
     Bundle wakePeerCollector() = 3;
+    Bundle wakeOwnCollector() = 4;
 }

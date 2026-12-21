@@ -1577,6 +1577,13 @@ class CollectionEngine(
     suspend fun prepareForRemoteTask() = withContext(Dispatchers.Main.immediate) {
         stopRequested = false
         val service = waitForService() ?: throw IllegalStateException("无障碍服务未连接")
+        // If the phone was left on another app after a rest or a remote restart,
+        // briefly bring the collector activity forward first.  This gives MIUI a
+        // chance to restore the accessibility surface before AMap is opened.
+        if (!ensureCollectorHandoff(service, "远程重新开始")) {
+            if (stopRequested) throw CancellationException("采集已停止")
+            throw IllegalStateException("采集助手前台恢复失败，尚未领取新任务；等待下次恢复")
+        }
         if (!restoreSearchSurface(service)) {
             if (stopRequested) throw CancellationException("采集已停止")
             throw IllegalStateException("高德页面恢复失败，尚未领取新任务；等待下次恢复")
@@ -1590,9 +1597,54 @@ class CollectionEngine(
         restoreSearchSurface(service)
     }
 
+    private suspend fun ensureCollectorHandoff(
+        service: ChargingAccessibilityService,
+        reason: String,
+    ): Boolean {
+        // Do not interrupt a live AMap page.  The handoff is only needed when
+        // another app/launcher owns the foreground or when the collector itself
+        // is already visible and can safely be used as the recovery bridge.
+        if (service.isAmapForeground() || service.isCollectorForeground()) return true
+        val before = service.currentForegroundPackage() ?: "unknown"
+        AppPreferences.appendLog(context, "$reason：检测到前台不是高德/采集助手($before)，先恢复采集助手")
+        repeat(2) { attempt ->
+            // launchApp contains a bounded wait and a recents fallback. Keep
+            // that wait off the accessibility/main dispatcher so a slow MIUI
+            // transition cannot freeze the remote-start button itself.
+            val launched = withContext(Dispatchers.Default) {
+                runCatching { service.launchCollectorApp() }.getOrDefault(false)
+            }
+            delay(250L)
+            if (service.isCollectorForeground()) {
+                AppPreferences.appendLog(context, "$reason：采集助手已回到前台，尝试=${attempt + 1}")
+                return true
+            }
+            AppPreferences.appendLog(
+                context,
+                "$reason：采集助手前台恢复失败，尝试=${attempt + 1}，launch=$launched，当前=${service.currentForegroundPackage() ?: "unknown"}",
+            )
+            if (attempt == 0) delay(400L)
+        }
+        return false
+    }
+
     private suspend fun restoreSearchSurface(service: ChargingAccessibilityService): Boolean {
         repeat(5) { attempt ->
             if (stopRequested) return false
+
+            // A stale accessibility root can survive after MIUI has put the
+            // collector behind Baidu/another app/the launcher. Never send a
+            // global Back to that app: first recover the collector bridge,
+            // then open AMap and confirm that AMap really owns the foreground.
+            if (!service.isAmapForeground()) {
+                if (!ensureCollectorHandoff(service, "页面恢复")) return false
+                if (!service.isAmapForeground()) {
+                    if (!launchAmapWithConfirmation(service, "页面恢复")) return false
+                    delay(800L)
+                    return@repeat
+                }
+            }
+
             val root = service.freshSnapshot()
             if (root != null) {
                 // Check before navigating back or claiming a new task.
@@ -1609,9 +1661,37 @@ class CollectionEngine(
                     service.globalBack()
                 }
             } else {
-                if (attempt == 4 || !service.launchAmap()) return false
+                if (!launchAmapWithConfirmation(service, "页面恢复")) return false
             }
             delay(800L)
+        }
+        return false
+    }
+
+    /**
+     * launchAmap() performs bounded waits and a recents fallback. Keep those
+     * blocking accessibility calls off Dispatchers.Main so a slow MIUI
+     * transition cannot freeze the remote restart button or the engine loop.
+     */
+    private suspend fun launchAmapWithConfirmation(
+        service: ChargingAccessibilityService,
+        reason: String,
+    ): Boolean {
+        repeat(2) { attempt ->
+            if (service.isAmapForeground()) return true
+            val launched = withContext(Dispatchers.Default) {
+                runCatching { service.launchAmap() }.getOrDefault(false)
+            }
+            delay(250L)
+            if (service.isAmapForeground()) {
+                AppPreferences.appendLog(context, "$reason：已确认高德地图前台，尝试=${attempt + 1}")
+                return true
+            }
+            AppPreferences.appendLog(
+                context,
+                "$reason：高德地图未能接管前台，尝试=${attempt + 1}，launch=$launched，当前=${service.currentForegroundPackage() ?: "unknown"}",
+            )
+            if (attempt == 0) delay(500L)
         }
         return false
     }

@@ -946,6 +946,57 @@ class ChargingAccessibilityService : AccessibilityService() {
         return launchApp(packageName, label)
     }
 
+    /**
+     * Returns the top-most application package reported by Accessibility.
+     * MIUI can leave rootInActiveWindow stale after the screen has been idle,
+     * so the application-window list is preferred and the last event is only
+     * used as a fallback.
+     */
+    fun currentForegroundPackage(): String? {
+        val topPackage = topApplicationPackage()
+        if (!topPackage.isNullOrBlank()) {
+            foregroundPackage = topPackage
+            return topPackage
+        }
+        return foregroundPackage
+    }
+
+    fun isPackageForeground(targetPackage: String): Boolean =
+        currentForegroundPackage() == targetPackage
+
+    fun isCollectorForeground(): Boolean = isPackageForeground(packageName)
+
+    fun isAmapForeground(): Boolean =
+        currentForegroundPackage() == AMAP_PACKAGE || isAmapWindowActive()
+
+    private fun topApplicationPackage(): String? {
+        val currentWindows = try {
+            windows
+        } catch (_: Throwable) {
+            null
+        } ?: return null
+        var bestLayer = Int.MIN_VALUE
+        var bestPackage: String? = null
+        try {
+            for (window in currentWindows) {
+                if (window.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                val root = window.root ?: continue
+                val pkg = try {
+                    root.packageName?.toString()
+                } finally {
+                    root.recycle()
+                }
+                if (!pkg.isNullOrBlank() && window.layer >= bestLayer) {
+                    bestLayer = window.layer
+                    bestPackage = pkg
+                }
+            }
+        } finally {
+            currentWindows.forEach { it.recycle() }
+        }
+        return bestPackage
+    }
+
     private fun launchApp(targetPackage: String, label: String): Boolean {
         val launchIntent = packageManager.getLaunchIntentForPackage(targetPackage)
         if (launchIntent != null) {
@@ -1021,13 +1072,14 @@ class ChargingAccessibilityService : AccessibilityService() {
     private fun waitForForegroundPackage(targetPackage: String, timeoutMs: Long): Boolean {
         val deadline = SystemClock.uptimeMillis() + timeoutMs
         while (SystemClock.uptimeMillis() < deadline) {
+            if (currentForegroundPackage() == targetPackage) return true
             val root = rootInActiveWindow
             val packageName = root?.packageName?.toString()
             root?.recycle()
             if (packageName == targetPackage) return true
             SystemClock.sleep(100L)
         }
-        return false
+        return currentForegroundPackage() == targetPackage
     }
 
     fun scrollForward(): Boolean = gestureScroll(0.83f, 0.27f, 420)

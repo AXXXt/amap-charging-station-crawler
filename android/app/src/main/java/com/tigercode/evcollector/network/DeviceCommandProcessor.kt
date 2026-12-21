@@ -31,6 +31,7 @@ internal class DeviceCommandProcessor(
     private val stop: suspend () -> Unit,
     private val start: suspend (Boolean, Boolean, String) -> Unit,
     private val acknowledge: suspend (DeviceCommandDto, String, String) -> Unit,
+    private val prepareStart: suspend (suspend () -> Boolean) -> Unit,
     private val prepareRestart: suspend (suspend () -> Boolean) -> Unit = { error("请升级 App 以支持重新启动") },
     private val switchMap: suspend (Boolean, suspend () -> Boolean) -> Unit = { _, _ -> error("请升级采集端") },
     private val switchReady: () -> Boolean = { false },
@@ -112,18 +113,20 @@ internal class DeviceCommandProcessor(
                 command.mode in setOf("AMAP_DISPATCH", "AMAP_HOURLY")
             check(command.mode == mode || phoneMode) { "采集模式不匹配，请更新 App 和采集服务器" }
             val restarting = command.action == "RESTART"
-            if (restarting || command.switching) {
-                val allowed: suspend () -> Boolean = {
-                    val latest = readControl()
-                    current(command, latest) && !latest.stopRequired && latest.releaseComplete &&
-                        latest.deviceCommand?.switchExpired != true
-                }
-                if (command.switching) switchMap(true, allowed) else prepareRestart(allowed)
-                val ready = readControl()
-                if (!current(command, ready) || ready.stopRequired || !ready.releaseComplete || ready.deviceCommand?.switchExpired == true) {
-                    stop()
-                    return
-                }
+            val allowed: suspend () -> Boolean = {
+                val latest = readControl()
+                current(command, latest) && !latest.stopRequired && latest.releaseComplete &&
+                    latest.deviceCommand?.switchExpired != true
+            }
+            when {
+                command.switching -> switchMap(true, allowed)
+                restarting -> prepareRestart(allowed)
+                else -> prepareStart(allowed)
+            }
+            // A newer STOP during either foreground transition must win before any lease is claimed.
+            if (!allowed()) {
+                stop()
+                return
             }
             start(restarting, command.switching, command.mode)
             DeviceCommandReceipt(key, "APPLIED")

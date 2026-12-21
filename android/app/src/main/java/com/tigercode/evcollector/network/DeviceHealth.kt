@@ -51,6 +51,8 @@ internal object DeviceHealth {
     private fun screenOn(context: Context) = context.getSystemService(PowerManager::class.java)?.isInteractive == true
     private fun locked(context: Context) = context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false
 
+    fun screenReady(context: Context) = screenOn(context) && !locked(context)
+
     fun sample(context: Context): Map<String, Any> = buildMap {
         put("version", 1)
         put("capture", when {

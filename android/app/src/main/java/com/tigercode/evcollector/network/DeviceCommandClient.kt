@@ -1,6 +1,7 @@
 package com.tigercode.evcollector.network
 
 import android.content.Context
+import android.os.Build
 import android.os.SystemClock
 import com.tigercode.evcollector.AppPreferences
 import com.tigercode.evcollector.CollectorKeepAliveService
@@ -53,8 +54,9 @@ object DeviceCommandClient {
             },
             readControl = { FleetControlClient.control(app, api, allowRegistration = true) },
             stop = { stopLocal(app) },
-            start = { restarting, switching, mode ->
+            start = { restarting, _, mode ->
                 check(ChargingAccessibilityService.isConnected()) { "无障碍未连接，请在手机上开启采集助手" }
+                RemoteMapRestart.requireReady(app)
                 if (!restarting) {
                     AppPreferences.setNonformalMode(app, false)
                     AppPreferences.setMonitorMode(app, mode != "AMAP_DISPATCH")
@@ -67,7 +69,6 @@ object DeviceCommandClient {
                     true
                 } == true) { "采集服务启动超时，请检查后台运行权限" }
                 check(AppPreferences.isScanning(app)) { "采集服务未能启动，请查看手机端日志" }
-                if (!restarting && !switching) ChargingAccessibilityService.current()?.launchAmap()
                 if (restarting) {
                     AppPreferences.setRemoteStatus(app, "监控台正在恢复原采集模式")
                 } else {
@@ -100,6 +101,7 @@ object DeviceCommandClient {
                     AppPreferences.appendLog(app, "远程设备操作失败：$error")
                 }
             },
+            prepareStart = { allowed -> RemoteMapRestart.open(app, allowed, normalFirst = true) },
             prepareRestart = { allowed -> RemoteMapRestart.prepare(app, allowed) },
             switchMap = { opening, allowed ->
                 if (opening) RemoteMapRestart.open(app, allowed) else RemoteMapRestart.handOff(app, allowed)
@@ -124,6 +126,7 @@ object DeviceCommandClient {
         var lastGlobalStop = -1L
         var lastCapture: String? = null
         var lastHeartbeat = 0L
+        var lastPeerNotice: Long? = null
         var lastErrorAt = 0L
         while (isActive) {
             try {
@@ -172,6 +175,10 @@ object DeviceCommandClient {
                         if (AmapSliderRecoveryStore.pendingLease(app) != null) {
                             com.tigercode.evcollector.engine.AmapSliderRecoveryController(app) {}.releasePendingLease()
                         }
+                    }
+                    if (shouldNotifyPeer(Build.MODEL, running && AppPreferences.isScanning(app), lastPeerNotice, now)) {
+                        lastPeerNotice = now
+                        PeerStatusReceiver.notifyIdlePeer(app)
                     }
                     lastHeartbeat = now
                     lastRunning = running

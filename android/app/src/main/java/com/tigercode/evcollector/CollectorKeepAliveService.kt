@@ -12,10 +12,14 @@ import android.os.IBinder
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.tigercode.evcollector.accessibility.ChargingAccessibilityService
+import com.tigercode.evcollector.accessibility.ensureOwnForeground
+import com.tigercode.evcollector.accessibility.visiblePackage
+import com.tigercode.evcollector.network.DeviceHealth
 import com.tigercode.evcollector.data.CollectorRepository
 import com.tigercode.evcollector.engine.CollectionEngine
 import com.tigercode.evcollector.engine.AmapSliderRecoveryController
@@ -44,6 +48,8 @@ class CollectorKeepAliveService : Service() {
     private var fleetWatchJob: Job? = null
     private var engine: CollectionEngine? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var lastCollectorForegroundEnsureAt = 0L
+    @Volatile private var amapHandoffPending = false
 
     override fun onCreate() {
         super.onCreate()
@@ -65,6 +71,11 @@ class CollectorKeepAliveService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
+            // The alarm may wake an already-running service, or recreate one
+            // after MIUI killed it during the cooldown. In both cases the next
+            // loop iteration must perform the foreground handoff instead of
+            // assuming that the old AMap window is still usable.
+            amapHandoffPending = true
             startAsForeground("采集服务继续运行")
             startSyncLoop()
             return START_STICKY
@@ -153,18 +164,36 @@ class CollectorKeepAliveService : Service() {
                 }
                 engine.awaitReadyForNextTask()
                 CooldownAlarmScheduler.cancel(this@CollectorKeepAliveService)
-                if (cooldownActive && shouldKeepCollectorForegroundDuringCooldown()) {
-                    val switchedBack = ChargingAccessibilityService.current()
-                        ?.launchAmap() == true
+                if (cooldownActive) amapHandoffPending = true
+                if (amapHandoffPending) {
+                    // 息屏/休息期间 MIUI 可能把前台焦点留在地图、桌面或别的应用，
+                    // 采集服务本身仍存活，但无障碍操作会像“卡住”。先短暂确认采集助手
+                    // 真正回到前台，再打开高德并校验高德确实接管了前台。
+                    val collectorReady = ensureCollectorForeground("批次休息结束")
+                    val service = ChargingAccessibilityService.current()
+                    val switchedBack = collectorReady && service != null && isActive &&
+                        AppPreferences.isScanning(this@CollectorKeepAliveService) && DeviceHealth.screenReady(service) &&
+                        service.launchAmap() && service.visiblePackage() == ChargingAccessibilityService.AMAP_PACKAGE
                     AppPreferences.appendLog(
                         this@CollectorKeepAliveService,
-                        if (switchedBack) {
-                            "批次休息结束，已切换回高德地图"
-                        } else {
-                            "批次休息结束，切换回高德地图失败"
+                        when {
+                            switchedBack -> "批次休息结束，已确认采集助手前台后切回高德地图"
+                            !collectorReady -> "批次休息结束，采集助手未能回到前台，暂不打开高德"
+                            else -> "批次休息结束，采集助手已回前台但切回高德失败"
                         },
                     )
-                    updateNotification("批次休息结束，正在返回高德采集")
+                    updateNotification(
+                        when {
+                            switchedBack -> "批次休息结束，正在返回高德采集"
+                            !collectorReady -> "批次休息结束，正在恢复采集助手前台"
+                            else -> "批次休息结束，高德地图恢复失败，等待重试"
+                        },
+                    )
+                    if (!switchedBack) {
+                        delay(2_000L)
+                        continue
+                    }
+                    amapHandoffPending = false
                 }
                 if (!isActive || !AppPreferences.isScanning(this@CollectorKeepAliveService)) break
                 updateNotification("正在同步服务端")
@@ -294,6 +323,30 @@ class CollectorKeepAliveService : Service() {
         }
     }
 
+    /**
+     * Restore the collector activity before handing the screen back to AMap.
+     * This is intentionally throttled: the service loop can run every few
+     * seconds and repeatedly launching the activity would make the phone look
+     * even more stuck and would increase map foreground churn.
+     */
+    private suspend fun ensureCollectorForeground(reason: String): Boolean {
+        val accessibility = ChargingAccessibilityService.current()
+        if (accessibility == null) {
+            AppPreferences.appendLog(this, "$reason：无障碍服务未连接，无法恢复采集助手前台")
+            return false
+        }
+        if (!DeviceHealth.screenReady(this)) return false
+        val now = SystemClock.uptimeMillis()
+        if (accessibility.visiblePackage() != packageName) {
+            if (lastCollectorForegroundEnsureAt != 0L &&
+                now - lastCollectorForegroundEnsureAt < FOREGROUND_RECOVERY_THROTTLE_MS) return false
+            lastCollectorForegroundEnsureAt = now
+        }
+        val ready = accessibility.ensureOwnForeground({ AppPreferences.isScanning(this) })
+        if (!ready) AppPreferences.appendLog(this, "$reason：未确认采集助手前台，稍后重试")
+        return ready
+    }
+
     private fun acquireKeepAliveLock() {
         if (wakeLock?.isHeld == true) return
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -382,6 +435,7 @@ class CollectorKeepAliveService : Service() {
         private const val ACTION_RESUME_AFTER_COOLDOWN =
             "com.tigercode.evcollector.RESUME_AFTER_COOLDOWN"
         private const val WAKE_LOCK_TAG = "evcollector:keep_alive"
+        private const val FOREGROUND_RECOVERY_THROTTLE_MS = 8_000L
 
         // 长期采集设备保持插电；这里给一个足够长的上限，服务重启时会重新获取。
         private const val WAKE_LOCK_TIMEOUT_MS = 24L * 60 * 60 * 1000

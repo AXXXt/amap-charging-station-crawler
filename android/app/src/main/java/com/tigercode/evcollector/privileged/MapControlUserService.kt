@@ -60,15 +60,18 @@ class MapControlUserService : IMapControlService.Stub() {
 
     /** Request a launcher activity only; the caller must separately confirm the actual foreground. */
     @Synchronized
-    override fun launchMap(): Bundle = launch(false)
+    override fun launchMap(): Bundle = launch()
 
     @Synchronized
-    override fun wakePeerCollector(): Bundle = launch(true)
+    override fun wakePeerCollector(): Bundle = launch(PEER_COLLECTOR)
 
-    private fun launch(peer: Boolean): Bundle {
+    @Synchronized
+    override fun wakeOwnCollector(): Bundle = launch(BuildConfig.APPLICATION_ID)
+
+    private fun launch(collector: String? = null): Bundle {
         val target = MapProcessPolicy.targetFor(BuildConfig.APPLICATION_ID)
-        val packageName = if (peer) PEER_COLLECTOR else target.packageName
-        val label = if (peer) "同机采集端" else target.displayName
+        val packageName = collector ?: target.packageName
+        val label = if (collector != null) "采集助手" else target.displayName
         val executingUid = Process.myUid()
         val callerUid = Binder.getCallingUid()
         val userId = callerUid / 100_000
@@ -82,8 +85,8 @@ class MapControlUserService : IMapControlService.Stub() {
             Log.i(TAG, "START_REQUEST package=$packageName user=$userId uid=$executingUid caller=$callerUid")
             // am start -p can fail on launchers without CATEGORY_DEFAULT. Resolve the installed
             // map alias (it changes by version), then explicitly start only the expected package.
-            val component = if (peer) {
-                ComponentName(PEER_COLLECTOR, "com.tigercode.evcollector.ui.MainActivity")
+            val component = if (collector != null) {
+                ComponentName(packageName, "com.tigercode.evcollector.ui.MainActivity")
             } else {
                 val resolved = command(
                     "解析地图入口", 4_000, "/system/bin/cmd", "package", "resolve-activity", "--brief",

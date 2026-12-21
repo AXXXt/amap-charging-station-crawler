@@ -8,6 +8,9 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <permission android:name="${applicationId}.permission.POLL_STATUS" android:protectionLevel="signature" />
+    <uses-permission android:name="com.tigercode.bdcollector.permission.POLL_STATUS" />
+
     <queries>
         <package android:name="com.tigercode.bdcollector" />
         <package android:name="moe.shizuku.privileged.api" />
@@ -42,6 +45,11 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="持续执行用户启动的高德地图充电站无障碍普查任务" />
         </service>
+
+        <receiver
+            android:name=".network.PeerStatusReceiver"
+            android:permission="${applicationId}.permission.POLL_STATUS"
+            android:exported="true" />
 
         <receiver
             android:name=".CooldownAlarmReceiver"

@@ -65,6 +65,11 @@ object ShizukuMapController {
             ) == PackageManager.SIGNATURE_MATCH
         }, "采集已恢复或同机采集端签名不匹配", "唤醒", PEER_COLLECTOR) { it.wakePeerCollector() }
 
+    internal suspend fun wakeOwnCollector(context: Context, active: () -> Boolean): ControlResult =
+        controlMapWhenAllowed(context, active, "采集助手唤醒已取消", "唤醒", BuildConfig.APPLICATION_ID) {
+            it.wakeOwnCollector()
+        }
+
     private suspend fun controlMapWhenAllowed(
         context: Context,
         mayControl: () -> Boolean,

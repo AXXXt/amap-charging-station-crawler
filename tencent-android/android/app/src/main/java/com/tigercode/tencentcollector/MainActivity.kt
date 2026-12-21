@@ -33,6 +33,7 @@ class MainActivity: Activity() {
     private lateinit var count: EditText
     private lateinit var start: Button
     private lateinit var tasks: Button
+    private lateinit var stop: Button
     private lateinit var settings: Button
     private lateinit var export: Button
     private lateinit var connect: Button
@@ -79,14 +80,21 @@ class MainActivity: Activity() {
         add(label("高德、百度已采到的数据先入库，这里只补缺少的分时电价或电桩状态。请勿与同机其他采集同时运行。",13),5)
         tasks=button("开始任务站点采集") {
             when {
-                CollectorService.running.get() -> CollectorService.stop()
+                CollectorService.running.get() -> return@button
                 !prefs().contains("apiToken") -> configure(true)
                 else -> launchTasks()
             }
         }
         tasks.setTextColor(bg);tasks.backgroundTintList=android.content.res.ColorStateList.valueOf(blue);add(tasks,12)
+        stop=button("停止采集") {
+            if (CollectorService.running.get()) {
+                CollectorService.stop()
+                updateControls()
+            }
+        }
+        stop.setTextColor(Color.rgb(255,126,137));add(stop,8)
         settings=button("任务服务设置") { configure(false) };add(settings,6)
-        add(label("任务模式会将匹配站名及所缺数据回传到配置的服务。每步截图只存本机，不上传。切换应用会停止采集。",13),8)
+        add(label("任务模式只回传匹配站名和补采数据。如需停止，请切回本应用点“停止采集”。",13),8)
         progress=label("",15);add(progress,12)
         rule();add(label(if (catalog.isEmpty()) "未附本地站表，不影响任务补采" else "本地采集 · 起始站点",14,ink,true),20)
         preview=label("",15)
@@ -119,12 +127,12 @@ class MainActivity: Activity() {
         row.addView(label("连续采集站数",15,ink,true),LinearLayout.LayoutParams(0,-2,1f))
         count=EditText(this).apply { inputType=InputType.TYPE_CLASS_NUMBER;setText(state?.getString("count") ?: "1");gravity=Gravity.END;setTextColor(ink);textSize=18f }
         row.addView(count,LinearLayout.LayoutParams(dp(100),-2));add(row,12)
-        start=button("开始采集") { if (CollectorService.running.get()) CollectorService.stop() else confirm() }
+        start=button("开始本地采集") { if (!CollectorService.running.get()) confirm() }
         add(start,18)
         if (catalog.isEmpty()) listOf(station,preview,row,start).forEach { it.visibility=View.GONE }
-        add(label("开始后保持腾讯地图在前台、屏幕常亮。切换应用会中止。每一步都在本机保存截图，可能包含位置和通知。",13),10)
+        add(label("请保持腾讯地图在前台、屏幕常亮。仅在识别电桩和电价图表时临时读取画面，不保存或上传图片。",13),10)
         rule();add(label("最近一次 · 本机存档",16,ink,true),20)
-        export=button("导出本次结果与截图") {
+        export=button("导出本次结果") {
             exportFolder=prefs().getString("last",null)
             startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE);type="application/zip";putExtra(Intent.EXTRA_TITLE,"腾讯站点-$exportFolder.zip")
@@ -134,7 +142,7 @@ class MainActivity: Activity() {
     }
     private fun launchTasks() {
         val service=CollectorService.current ?: return toast("请先开启腾讯站点采集无障碍服务")
-        try { service.startTasks(this) } catch (e:Exception) { toast(e.message ?: "无法启动补采") }
+        try { service.startTasks(this);updateControls() } catch (e:Exception) { toast(e.message ?: "无法启动补采") }
     }
     private fun configure(startAfter: Boolean) {
         val oldRoot=prefs().getString("apiRoot","").orEmpty()
@@ -172,30 +180,43 @@ class MainActivity: Activity() {
         val n=count.text.toString().toIntOrNull() ?: 0
         if (n !in 1..(catalog.size-i+1)) return toast("站数应为 1 至 ${catalog.size-i+1}")
         AlertDialog.Builder(this).setTitle("采集第 $i 至 ${i+n-1} 站？")
-            .setMessage("${describe(i)}\n\n即将在腾讯地图中输入站名、点击和滑动，逐步截屏并在设备上识别。请避免收到敏感通知。切换到其他应用或遇到验证时停止。")
+            .setMessage("${describe(i)}\n\n即将在腾讯地图中搜索站点、点击和滑动。仅在本机识别，不保存图片。切回本应用可停止采集。")
             .setNegativeButton("取消",null).setPositiveButton("打开腾讯地图") { _,_->
-                try { service.startBatch(this,i,n) } catch (e:Exception) { toast(e.message ?: "启动失败") }
+                try { service.startBatch(this,i,n);updateControls() } catch (e:Exception) { toast(e.message ?: "启动失败") }
             }.show()
     }
-    private val refresh=object:Runnable {
-        override fun run() {
-            val busy=CollectorService.running.get()
-            val enabled=CollectorService.current!=null
-            connect.text=if (enabled) "无障碍已连接  ·  管理权限" else "开启腾讯站点采集无障碍服务"
-            connect.isEnabled=!busy;settings.isEnabled=!busy
-            tasks.text=if (busy) "停止采集" else "开始任务站点采集"
-            settings.text=if (prefs().contains("apiToken")) "任务服务已配置  ·  修改" else "任务服务设置"
-            val local=!busy && catalog.isNotEmpty()
-            station.isEnabled=local;count.isEnabled=local;start.isEnabled=local
-            start.text="开始本地采集"
-            start.setTextColor(if (busy) Color.rgb(240,104,130) else blue)
-            progress.text=if (busy) CollectorService.progress else prefs().getString("summary","尚未运行")
-            export.isEnabled=!busy && !exporting && prefs().contains("last");export.alpha=if(export.isEnabled) 1f else .45f
-            main.postDelayed(this,700)
+    private fun updateControls() {
+        val busy=CollectorService.running.get()
+        val stopping=busy && CollectorService.stopped
+        connect.text=if (CollectorService.current!=null) "无障碍已连接  ·  管理权限" else "开启腾讯站点采集无障碍服务"
+        connect.isEnabled=!busy;settings.isEnabled=!busy;tasks.isEnabled=!busy
+        stop.isEnabled=busy && !stopping
+        stop.text=if (stopping) "正在停止…" else "停止采集"
+        settings.text=if (prefs().contains("apiToken")) "任务服务已配置  ·  修改" else "任务服务设置"
+        val local=!busy && catalog.isNotEmpty()
+        station.isEnabled=local;count.isEnabled=local;start.isEnabled=local
+        start.setTextColor(blue)
+        progress.text=when {
+            stopping -> "正在停止，等待当前操作结束…"
+            busy -> CollectorService.progress
+            else -> prefs().getString("summary","尚未运行")
         }
+        export.isEnabled=!busy && !exporting && prefs().contains("last")
+        for (control in listOf(connect,tasks,stop,settings,start,export)) control.alpha=if (control.isEnabled) 1f else .45f
     }
-    override fun onResume() { super.onResume();main.post(refresh) }
-    override fun onPause() { main.removeCallbacks(refresh);super.onPause() }
+    private val refresh=object:Runnable {
+        override fun run() { updateControls();main.postDelayed(this,500) }
+    }
+    override fun onResume() {
+        super.onResume()
+        CollectorService.controlsVisible=true
+        refresh.run()
+        if (CollectorService.running.get()) (content.parent as ScrollView).scrollTo(0,0)
+    }
+    override fun onPause() {
+        CollectorService.controlsVisible=false
+        main.removeCallbacks(refresh);super.onPause()
+    }
     override fun onSaveInstanceState(out:Bundle) {
         super.onSaveInstanceState(out);out.putString("station",station.text.toString());out.putString("count",count.text.toString());out.putString("export",exportFolder)
     }
@@ -207,10 +228,10 @@ class MainActivity: Activity() {
         Thread {
             val msg=try {
                 ZipOutputStream(checkNotNull(contentResolver.openOutputStream(uri)).buffered()).use { zip ->
-                    for (f in dir.walkTopDown().filter { it.isFile && it.extension in listOf("jpg","json") }) {
+                    for (f in dir.walkTopDown().filter { it.isFile && it.name in setOf("result.json","receipt.json") }) {
                         zip.putNextEntry(ZipEntry(f.relativeTo(dir).invariantSeparatorsPath));f.inputStream().use {it.copyTo(zip)};zip.closeEntry()
                     }
-                };"结果和步骤截图已导出"
+                };"采集结果已导出"
             } catch(e:Exception) { "导出失败：${e.message}" }
             main.post { exporting=false;toast(msg) }
         }.start()

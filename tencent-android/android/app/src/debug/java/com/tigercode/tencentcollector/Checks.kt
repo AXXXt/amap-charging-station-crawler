@@ -29,6 +29,14 @@ object Checks {
         val gx=station(1);val yp=station(2);val hs=station(3);val xs=station(4)
         val gxTitle="云快充(示例甲园重卡充电站)"
         val good="$gxTitle,浏览过,充电站,商丘市-睢阳区-示例西路"
+        val controls=StopWindow("collector")
+        expect("switch via recents", controls.waiting("com.miui.home",100))
+        expect("stop available on collector", controls.waiting("collector",1100) && controls.waiting("collector",25000))
+        expect("controls time out", !controls.waiting("collector",31100))
+        expect("no stale map action", !controls.waiting(MAP,31200))
+        expect("other app stops", !StopWindow("collector").waiting("other.app",0))
+        val recents=StopWindow("collector")
+        expect("recents bounded", recents.waiting(null,0) && !recents.waiting("com.android.systemui",5000))
         expect("catalog", rows.size==5)
         expect("operator alias", Names.score(gx.name,gxTitle)==990)
         expect("station suffix", Names.score(station(5).name,gxTitle)==0)
@@ -36,6 +44,22 @@ object Checks {
         expect("generic operator", Names.score(gx.name,"云快充充电站")==0)
         expect("wrong brand", Names.score(gx.name,gxTitle.replace("云快充","特来电"))==0)
         expect("wrong branch", Names.score(gx.name,gxTitle.replace("站)","站西区)"))==0)
+        val affordable=Station(fixture("云快充超级充电站(示例重卡平价桩)","商丘市","睢阳区"))
+        val alias="云快充(示例重卡充电站)"
+        val renamed="$alias,充电站,商丘市-睢阳区-示例饭庄旁"
+        expect("affordable alias", Names.score(affordable.name,alias)==Names.AFFORDABLE_ALIAS)
+        expect("reverse alias", Names.score(alias,affordable.name)==Names.AFFORDABLE_ALIAS)
+        expect("renamed suggestion", Names.best(screen(renamed),affordable,true)?.name==alias)
+        expect("renamed result", Names.best(screen(renamed.replace(',', '，')),affordable,false)?.name==alias)
+        expect("renamed wrong county", Names.best(screen(renamed.replace("睢阳区","金水区")),affordable,true)==null)
+        expect("renamed city alone", Names.best(screen(renamed.replace("-睢阳区","")),affordable,true)==null)
+        expect("renamed tied", Names.best(screen(renamed,renamed.replace("饭庄","宾馆")),affordable,true)==null)
+        expect("exact beats alias",Names.best(screen(renamed,renamed.replace(alias,affordable.name)),affordable,true)?.name==affordable.name)
+        for (bad in listOf("特来电(示例重卡充电站)","云快充(示例重卡东充电站)","云快充(示例重卡充电站)2号站",
+            "云快充(示例重卡二期充电站)","云快充(示例重卡600kW充电站)","云快充(示例重卡充电站2号站)","云快充(示例重卡…充电站)")) {
+            expect("unrelated alias: $bad", Names.score(affordable.name,bad)==0)
+        }
+        expect("generic alias", Names.score("云快充(重卡平价桩)","云快充(重卡充电站)")==0)
         expect("generic", Names.genericTarget("充电站"))
         expect("cross city", !gx.locationOK("郑州市睢阳区示例西路"))
         expect("cross province", !gx.locationOK("山东省商丘市睢阳区示例西路"))

@@ -14,9 +14,9 @@ object GunCard {
     }
 }
 
-class Widgets(val s: Screen, private val bitmap: Bitmap, private val reader: Reader) {
+class Widgets(val s: Screen, private val bitmap: () -> Bitmap, private val reader: Reader) {
     private val memo = mutableMapOf<Node,Reader.Read>()
-    private fun read(n: Node) = memo.getOrPut(n) { reader.line(bitmap,n.rect) }
+    private fun read(n: Node) = memo.getOrPut(n) { reader.line(bitmap(),n.rect) }
     private fun text(n: Node) = read(n).let { if (it.confidence>=.80f) it.value else "" }
     private val w=s.width; private val h=s.height
     private val horizontal = s.nodes.filter { it.recycler && it.w>w*.74 && it.h in (w*.11).toInt()..(w*.36).toInt() }

@@ -6,6 +6,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.os.Build
+import android.os.SystemClock
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -28,6 +29,7 @@ class CollectorService : AccessibilityService(), Phone {
         @Volatile var current: CollectorService? = null
             private set
         val running = AtomicBoolean(false)
+        @Volatile var controlsVisible=false
         @Volatile var stopped=false
         @Volatile var progress=""
         fun stop() { stopped=true }
@@ -42,12 +44,37 @@ class CollectorService : AccessibilityService(), Phone {
         remote?.renewIfDue()
         if (stopped || current!==this) throw Halt("STOPPED","已停止任务")
     }
+    // Never interact with another app. Once the user leaves the map, only the collector's
+    // own Stop button is available; returning to the map cannot replay a stale tap.
+    override fun foreground(): AccessibilityNodeInfo {
+        checkRunning()
+        val node=root()
+        if (!controlsVisible && node?.packageName?.toString()==MAP) return node
+        val gate=StopWindow(packageName)
+        var owner=node?.packageName?.toString()
+        while (gate.waiting(if (controlsVisible) packageName else owner,SystemClock.elapsedRealtime())) {
+            log("地图操作已暂停，请点“停止采集”。超时将自动结束。")
+            Thread.sleep(150)
+            checkRunning()
+            owner=root()?.packageName?.toString()
+        }
+        throw Halt("INTERRUPTED","腾讯地图已离开前台，采集已停止")
+    }
+    private fun awaitMap() {
+        val deadline=SystemClock.elapsedRealtime()+12000
+        while (controlsVisible || root()?.packageName?.toString()!=MAP) {
+            checkRunning()
+            if (SystemClock.elapsedRealtime()>=deadline) throw Halt("INTERRUPTED","腾讯地图未打开，已停止")
+            Thread.sleep(250)
+        }
+        foreground();pause(1800)
+    }
     override fun root(): AccessibilityNodeInfo? {
         if (Build.VERSION.SDK_INT>=33) clearCache()
         return rootInActiveWindow
     }
     override fun capture(): Bitmap {
-        checkRunning()
+        foreground()
         val pending=CompletableFuture<Bitmap>()
         takeScreenshot(Display.DEFAULT_DISPLAY,mainExecutor,object: TakeScreenshotCallback {
             override fun onFailure(errorCode: Int) { pending.completeExceptionally(Halt("INTERRUPTED","系统截屏失败：$errorCode")) }
@@ -55,13 +82,20 @@ class CollectorService : AccessibilityService(), Phone {
                 try {
                     screenshot.hardwareBuffer.use { buf ->
                         val raw=checkNotNull(Bitmap.wrapHardwareBuffer(buf,screenshot.colorSpace))
-                        try { pending.complete(checkNotNull(raw.copy(Bitmap.Config.ARGB_8888,false))) }
+                        try {
+                            val frame=checkNotNull(raw.copy(Bitmap.Config.ARGB_8888,false))
+                            if (!pending.complete(frame)) frame.recycle()
+                        }
                         finally { raw.recycle() }
                     }
                 } catch (e:Exception) { pending.completeExceptionally(e) }
             }
         })
-        return pending.get(6,TimeUnit.SECONDS)
+        return try { pending.get(6,TimeUnit.SECONDS) }
+        catch (e:Exception) {
+            if (!pending.cancel(false)) pending.thenAccept { it.recycle() }
+            throw e.cause as? Halt ?: Halt("INTERRUPTED","无法临时读取电站画面")
+        }
     }
     override fun gesture(x: Int, y: Int, endY: Int, ms: Long) {
         foreground()
@@ -111,6 +145,7 @@ class CollectorService : AccessibilityService(), Phone {
             val batch="tasks-"+LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS"))
             val folder=File(store(),batch)
             try {
+                checkRunning()
                 client.retryPending()
                 checkRunning()
                 var task=client.claim() ?: throw Halt("EMPTY","暂无待补采站点，未打开地图")
@@ -122,14 +157,13 @@ class CollectorService : AccessibilityService(), Phone {
                     else opened.complete(runCatching { activity.startActivity(intent) }.isSuccess)
                 }
                 if (!opened.get(5,TimeUnit.SECONDS)) throw Halt("INTERRUPTED","请保持采集应用在前台再开始")
-                val deadline=System.currentTimeMillis()+12000
-                while (root()?.packageName?.toString()!=MAP && System.currentTimeMillis()<deadline) { checkRunning(); Thread.sleep(250) }
-                foreground();pause(1800)
+                awaitMap()
                 check(folder.mkdirs())
                 prefs().edit().putString("last",batch).apply()
                 Names.loadCatalog(catalog())
                 Reader(assets.open("rec.onnx").use { it.readBytes() }).use { reader ->
                     while (true) {
+                        checkRunning()
                         val fields=task.getInt("missing")
                         val label=when(fields) { TARIFF -> "分时电价"; PILES -> "电桩状态"; else -> "分时电价和电桩状态" }
                         val station=Station(task.getJSONObject("station"))
@@ -142,12 +176,14 @@ class CollectorService : AccessibilityService(), Phone {
                         if (status !in setOf("OK","PARTIAL","NO_MATCH","SKIP_GENERIC","RETRY_EXHAUSTED")) {
                             throw Halt(status,result.getJSONArray("issues").optString(0,status))
                         }
+                        foreground()
                         log("正在回传补采结果")
                         val receipt=client.submit(result)
                         finished++
                         if (receipt.getInt("remaining")==0 && receipt.getString("status")!="FAILED") complete++
                         File(folder,"task-${task.getLong("id")}/receipt.json").writeText(receipt.toString())
                         pause(Random.nextLong(2500,4500));foreground()
+                        checkRunning()
                         task=client.claim() ?: break
                     }
                 }
@@ -166,7 +202,7 @@ class CollectorService : AccessibilityService(), Phone {
     fun startBatch(activity: android.app.Activity, start: Int, count: Int) {
         val intent=packageManager.getLaunchIntentForPackage(MAP) ?: error("找不到腾讯地图")
         if (!running.compareAndSet(false,true)) return
-        stopped=false;progress="等待腾讯地图打开"
+        stopped=false;prefix="";progress="等待腾讯地图打开"
         try { activity.startActivity(intent) } catch (e:Exception) { running.set(false);throw e }
         Thread({
             val batch=LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS"))
@@ -176,11 +212,10 @@ class CollectorService : AccessibilityService(), Phone {
                 require(start>=1 && count>=1 && count<=rows.size-start+1)
                 val folder=File(store(),batch).apply { check(mkdirs()) }
                 prefs().edit().putString("last",batch).putInt("next",start).apply()
-                val waitUntil=System.currentTimeMillis()+12000
-                while (root()?.packageName?.toString()!=MAP && System.currentTimeMillis()<waitUntil) { checkRunning(); Thread.sleep(250) }
-                foreground();pause(1800)
+                awaitMap()
                 Reader(assets.open("rec.onnx").use { it.readBytes() }).use { reader ->
                     for (i in start until start+count) {
+                        checkRunning()
                         prefix="第 $i 站  ·  ${i-start+1}/$count\n"
                         if (folder.usableSpace < 300L*1024*1024) throw Halt("DISK_FULL","剩余空间不足 300 MB")
                         pace();foreground()
@@ -192,6 +227,7 @@ class CollectorService : AccessibilityService(), Phone {
                         if (status !in setOf("OK","PARTIAL","NO_MATCH","SKIP_GENERIC","RETRY_EXHAUSTED")) {
                             throw Halt(status,issues.optString(0,status))
                         }
+                        checkRunning()
                         finished++
                         prefs().edit().putInt("next",i+1).apply()
                         if (i<start+count-1) pause(Random.nextLong(2500,4500))
@@ -204,5 +240,20 @@ class CollectorService : AccessibilityService(), Phone {
                 prefs().edit().putString("summary",progress).apply();running.set(false)
             }
         },"tencent-collector").start()
+    }
+}
+
+/** Allow a short trip through Recents/Home, then at most 30 seconds on our own controls. */
+internal class StopWindow(private val app: String) {
+    private var until: Long?=null
+    private var atControls=false
+    fun waiting(owner: String?, now: Long): Boolean {
+        if (owner==app) {
+            if (!atControls) { atControls=true;until=now+30_000 }
+        } else {
+            if (atControls || owner !in setOf(null,"com.android.systemui","com.miui.home","com.android.launcher3")) return false
+            if (until==null) until=now+5_000
+        }
+        return now < checkNotNull(until)
     }
 }

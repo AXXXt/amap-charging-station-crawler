@@ -9,11 +9,22 @@ import java.io.File
 import java.time.OffsetDateTime
 import kotlin.random.Random
 
-/** All actions are serial. Each transition commits its screenshot before another action is allowed. */
+/** All actions are serial. The step trace contains text only. */
 class Collector(private val phone: Phone, private val reader: Reader, private val dir: File) {
     private lateinit var page: Screen
     private var image: Bitmap?=null
-    private val widgets get()=Widgets(page,checkNotNull(image),reader)
+    private val widgets get()=Widgets(page,::ocrFrame,reader)
+    // Only Kuikly widgets without readable labels need a frame. Never write or export it.
+    private fun ocrFrame(): Bitmap {
+        phone.checkRunning()
+        image?.let { return it }
+        guard()
+        val frame=phone.capture()
+        image=frame
+        guard()
+        if (frame.width!=page.width || frame.height<page.height) throw Halt("INTERRUPTED","窗口尺寸发生变化")
+        return frame
+    }
     private var sequence=0
     private var attempt=0
     private lateinit var station: Station
@@ -37,6 +48,7 @@ class Collector(private val phone: Phone, private val reader: Reader, private va
     }
     private fun inspect()=Screen.read(phone.foreground())
     private fun step(label: String, delay: Long=1050, timeout: Long=0, ready: (Screen)->Boolean={true}): Boolean {
+        image?.recycle(); image=null
         waitMs(delay)
         val deadline=SystemClock.elapsedRealtime()+timeout
         while (true) {
@@ -45,24 +57,17 @@ class Collector(private val phone: Phone, private val reader: Reader, private va
             waitMs(420)
         }
         phone.foreground()
-        image?.recycle(); image=null
-        val shot=phone.capture()
-        image=shot
-        phone.foreground()
-        if (shot.width!=page.width || shot.height < page.height) throw Halt("INTERRUPTED","窗口尺寸发生变化")
-        val name="%03d_%s.jpg".format(java.util.Locale.ROOT,++sequence,label)
-        val file=File(dir,name)
-        file.outputStream().buffered().use { check(shot.compress(Bitmap.CompressFormat.JPEG,94,it)) }
+        val stepNumber=++sequence
         if (phone.debugNodes) {
             val dump=JSONArray()
             page.all.forEach { n -> dump.put(JSONObject().put("parent",page.all.indexOf(n.parent)).put("id",n.id)
                 .put("cls",n.cls).put("flags",n.flags).put("t",n.text).put("d",n.desc)
                 .put("b",JSONArray(listOf(n.rect.left,n.rect.top,n.rect.right,n.rect.bottom)))) }
-            File(dir,name.removeSuffix(".jpg")+".json").writeText(dump.toString())
+            File(dir,"nodes-$stepNumber.json").writeText(dump.toString())
         }
-        val log=JSONObject().put("at",now).put("attempt",attempt).put("file",name).put("title",page.title)
+        val log=JSONObject().put("at",now).put("attempt",attempt).put("step",stepNumber).put("label",label).put("title",page.title)
             .put("query",page.editor?.text).put("loaded",ready(page))
-        trace.put(log); persist(); phone.log("$name ${page.title}")
+        trace.put(log); persist(); phone.log("$stepNumber · $label ${page.title}")
         page.safe()
         return ready(page)
     }
@@ -84,6 +89,7 @@ class Collector(private val phone: Phone, private val reader: Reader, private va
             live.getBoundsInScreen(bounds)
             if (!bounds.contains(n.x,n.y) || live.contentDescription?.toString().orEmpty()!=n.desc) throw Retry("目标位置或文字已改变")
         }
+        phone.checkRunning()
         if (n===page.home && live?.performAction(AccessibilityNodeInfo.ACTION_CLICK)==true) return
         phone.gesture(n.x,n.y)
     }
@@ -107,7 +113,7 @@ class Collector(private val phone: Phone, private val reader: Reader, private va
     }
     private fun edit(q: String, label: String, suggestions: Boolean): Boolean {
         val editor=page.editor ?: throw Retry("INPUT_NOT_OPENED")
-        guard(); editor.edit(q)
+        guard(); phone.checkRunning(); editor.edit(q)
         val ok=step(label,1350,if (suggestions) 20000 else 4500) {
             it.editor?.text==q && if (suggestions) suggestionsLoaded(it) else it.search!=null
         }
@@ -126,7 +132,7 @@ class Collector(private val phone: Phone, private val reader: Reader, private va
         if (match!=null && Names.normalize(match.name)!=Names.normalize(page.title) &&
             !match.name.contains("…") && !match.name.contains("...")) return false
         val addr=page.address.ifBlank { match?.addr.orEmpty() }
-        if (!station.locationOK(addr)) return false
+        if (!station.locationOK(addr,Names.score(station.name,page.title))) return false
         result.put("tencent_name",page.title).put("name_changed",station.name!=page.title).put("tencent_address",addr)
             .put("matched_by",via).put("match_score",Names.score(station.name,page.title)).put("address_hits",station.hits(addr))
         return true

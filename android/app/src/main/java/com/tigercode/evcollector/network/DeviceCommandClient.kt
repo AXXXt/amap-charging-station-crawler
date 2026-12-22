@@ -20,6 +20,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /** Lives with accessibility, so stopping collection does not stop command reception or heartbeat. */
 object DeviceCommandClient {
+    @Volatile internal var lastReceipt: HeartbeatReceipt? = null
+        private set
+
     private val wake = Channel<Unit>(Channel.CONFLATED)
     fun pollNow() { wake.trySend(Unit) }
 
@@ -134,6 +137,7 @@ object DeviceCommandClient {
                 if (apiServer != configuredServer) {
                     api = FleetControlClient.api(app)
                     apiServer = configuredServer
+                    lastReceipt = null
                     lastStop = null
                     lastRunning = null
                     lastGlobalStop = -1L
@@ -163,7 +167,7 @@ object DeviceCommandClient {
                 val now = SystemClock.elapsedRealtime()
                 val running = AppPreferences.isScanning(app)
                 if (running != lastRunning || now - lastHeartbeat >= 15_000L) {
-                    api.heartbeat(HeartbeatRequest(
+                    val response = api.heartbeat(HeartbeatRequest(
                         status = if (running) "RUNNING" else "STOPPED",
                         lastError = AppPreferences.remoteError(app),
                         appVersion = CollectorVersions.APP_VERSION,
@@ -171,6 +175,12 @@ object DeviceCommandClient {
                         targetAppVersion = "",
                         capabilities = collectorCapabilities(app),
                     ))
+                    val receipt = HeartbeatReceipt.from(response, SystemClock.elapsedRealtime())
+                    lastReceipt = receipt
+                    if (com.tigercode.evcollector.BuildConfig.DEBUG && receipt != null) {
+                        android.util.Log.d("CollectorHeartbeat", "server=${receipt.serverTime} sentElapsedMs=$now " +
+                            "shizukuReady=${receipt.shizukuReady} accessibility=${receipt.accessibilityConnected} running=$running")
+                    }
                     if (!running && !AppPreferences.isScanning(app) && !CollectorKeepAliveService.isCollectingServiceRunning()) {
                         if (AmapSliderRecoveryStore.pendingLease(app) != null) {
                             com.tigercode.evcollector.engine.AmapSliderRecoveryController(app) {}.releasePendingLease()

@@ -1,318 +1,174 @@
 <?xml version="1.0" encoding="utf-8"?>
-<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
-    android:layout_width="match_parent"
-    android:layout_height="match_parent"
-    android:fillViewport="true">
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:background="@color/console_ground" android:orientation="vertical">
 
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="vertical"
-        android:padding="20dp">
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="高德充电站无障碍采集终端"
-            android:textColor="#102A20"
-            android:textSize="24sp"
-            android:textStyle="bold" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:text="通过无障碍服务按区县扫描高德地图充电站，读取详情与分时电价，再经服务端接口上报。"
-            android:textColor="#496158"
-            android:textSize="14sp" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="20dp"
-            android:text="服务端配置"
-            android:textColor="#102A20"
-            android:textSize="16sp"
-            android:textStyle="bold" />
-
-        <EditText
-            android:id="@+id/server_url_input"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:hint="服务端地址，例如 https://collect.example.com/"
-            android:importantForAutofill="no"
-            android:inputType="textUri"
-            android:singleLine="true" />
-
-        <EditText
-            android:id="@+id/activation_code_input"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:hint="设备激活码"
-            android:importantForAutofill="no"
-            android:inputType="text"
-            android:singleLine="true" />
-
-        <EditText
-            android:id="@+id/device_name_input"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:hint="设备名称"
-            android:importantForAutofill="no"
-            android:inputType="text"
-            android:singleLine="true" />
-
-        <Button
-            android:id="@+id/save_config_button"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:text="保存配置" />
-
-        <TextView
-            android:id="@+id/service_status_text"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="14dp"
-            android:background="#E8F3ED"
-            android:padding="12dp"
-            android:textColor="#173D2C"
-            android:textIsSelectable="true"
-            android:textSize="14sp" />
-
-        <Button
-            android:id="@+id/open_accessibility_button"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:text="打开无障碍设置" />
-
-        <Button
-            android:id="@+id/open_amap_button"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:text="打开高德地图" />
-
-        <CheckBox
-            android:id="@+id/allow_window_capture"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:saveEnabled="false"
-            android:text="允许管理员查看地图窗口及异常留图（Android 14+，仅 HTTPS，最长保留 24 小时）" />
-
-        <TextView
-            android:id="@+id/shizuku_status_text"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:background="#E8F3ED"
-            android:padding="12dp"
-            android:textColor="#173D2C"
-            android:textSize="14sp" />
-
-        <Button
-            android:id="@+id/shizuku_authorize_button"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:text="授权 Shizuku" />
-
-        <Button
-            android:id="@+id/shizuku_stop_map_button"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:enabled="false"
-            android:text="关闭地图后台" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="20dp"
-            android:text="设备调度"
-            android:textColor="#102A20"
-            android:textSize="16sp"
-            android:textStyle="bold" />
-
-        <Button
-            android:id="@+id/start_collect_button"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:text="开始设备调度" />
-
-        <Button
-            android:id="@+id/start_high_frequency_button"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:text="高频采集 · 5公里竞品（高德兜底）" />
-
-        <Button
-            android:id="@+id/start_nonformal_collect_button"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:text="补采名单外站点（仅接百度转入）" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="独立补采队列；进入电桩详情列表，读取本次完整电桩编号与状态。"
-            android:textSize="12sp"
-            android:padding="4dp" />
-
-        <Button
-            android:id="@+id/stop_collect_button"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:text="停止设备调度" />
-
-        <Button
-            android:id="@+id/sync_now_button"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:text="立即同步一次" />
-
-        <Button
-            android:id="@+id/import_henan_poi_button"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:text="导入河南全省POI任务" />
-
-        <Button
-            android:id="@+id/start_henan_collect_button"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:enabled="false"
-            android:text="开始采集河南省重卡站点" />
-
-        <Button
-            android:id="@+id/start_monitor_collect_button"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:text="开始重点站点小时监控" />
-
-        <Button
-            android:id="@+id/start_monitor_detail_button"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:text="开始重点站点详情采集" />
-
-        <Button
-            android:id="@+id/reset_henan_tasks_button"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:text="重置任务表" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="20dp"
-            android:text="本机扫描"
-            android:textColor="#102A20"
-            android:textSize="16sp"
-            android:textStyle="bold" />
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:orientation="horizontal">
-
-            <EditText
-                android:id="@+id/city_input"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:hint="城市"
-                android:importantForAutofill="no"
-                android:inputType="text"
-                android:singleLine="true" />
-
-            <EditText
-                android:id="@+id/district_input"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="8dp"
-                android:layout_weight="1"
-                android:hint="区县"
-                android:importantForAutofill="no"
-                android:inputType="text"
-                android:singleLine="true" />
-        </LinearLayout>
-
-        <EditText
-            android:id="@+id/keyword_input"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:hint="搜索关键词，留空使用 重卡充电站"
-            android:importantForAutofill="no"
-            android:inputType="text"
-            android:singleLine="true" />
-
-        <Button
-            android:id="@+id/local_scan_button"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:text="开始本机扫描" />
-
-        <Button
-            android:id="@+id/stop_run_button"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:text="停止运行" />
-
-        <TextView
-            android:id="@+id/status_text"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="20dp"
-            android:background="#E8F3ED"
-            android:padding="12dp"
-            android:textColor="#173D2C"
-            android:textIsSelectable="true"
-            android:textSize="14sp" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
-            android:text="运行日志"
-            android:textColor="#102A20"
-            android:textSize="16sp"
-            android:textStyle="bold" />
-
-        <Button
-            android:id="@+id/clear_log_button"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:text="清空日志" />
-        <TextView
-            android:id="@+id/log_text"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:background="#F1F3F2"
-            android:padding="12dp"
-            android:paddingBottom="32dp"
-            android:textColor="#263B33"
-            android:textIsSelectable="true"
-            android:textSize="13sp" />
+    <LinearLayout style="@style/ConsoleRow" android:minHeight="58dp" android:paddingHorizontal="18dp">
+        <ImageView android:layout_width="28dp" android:layout_height="28dp"
+            android:importantForAccessibility="no" android:src="@drawable/console_pin" />
+        <TextView style="@style/ConsoleHeading" android:layout_marginStart="8dp"
+            android:text="高德采集" android:textSize="22sp" />
+        <TextView android:id="@+id/version_text" style="@style/ConsoleText" android:layout_width="wrap_content" />
     </LinearLayout>
-</ScrollView>
+
+    <com.google.android.material.tabs.TabLayout
+        android:id="@+id/console_tabs" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:background="@color/console_ground" app:tabMode="fixed" app:tabGravity="fill"
+        app:tabIndicatorFullWidth="false" app:tabIndicatorColor="@color/console_accent"
+        app:tabTextColor="@color/console_muted" app:tabSelectedTextColor="@color/console_accent">
+        <com.google.android.material.tabs.TabItem android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="采集" />
+        <com.google.android.material.tabs.TabItem android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="工具" />
+        <com.google.android.material.tabs.TabItem android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="日志" />
+        <com.google.android.material.tabs.TabItem android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="设置" />
+    </com.google.android.material.tabs.TabLayout>
+
+    <FrameLayout android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1"
+        android:layout_margin="10dp" android:background="@drawable/console_sheet" android:clipToOutline="true">
+
+        <ScrollView android:id="@+id/collect_page" style="@style/ConsolePage">
+            <LinearLayout style="@style/ConsoleBody">
+                <LinearLayout style="@style/ConsoleRow">
+                    <TextView android:id="@+id/run_state" style="@style/ConsoleHeading" android:textSize="21sp" />
+                    <TextView android:id="@+id/heartbeat_text" style="@style/ConsoleText" android:layout_width="wrap_content" />
+                </LinearLayout>
+                <LinearLayout style="@style/ConsoleRow" android:layout_marginTop="16dp">
+                    <LinearLayout style="@style/ConsoleFlex">
+                        <TextView style="@style/ConsoleText" android:text="无障碍服务" />
+                        <TextView android:id="@+id/accessibility_summary" style="@style/ConsoleInfo" android:textSize="16sp" />
+                    </LinearLayout>
+                    <View android:layout_width="1dp" android:layout_height="36dp" android:background="@color/console_edge" />
+                    <LinearLayout style="@style/ConsoleFlex" android:paddingStart="20dp">
+                        <TextView style="@style/ConsoleText" android:text="Shizuku" />
+                        <TextView android:id="@+id/shizuku_summary" style="@style/ConsoleInfo" android:textSize="16sp" />
+                    </LinearLayout>
+                </LinearLayout>
+                <Button android:id="@+id/fix_permissions_button" style="@style/ConsoleButton" android:visibility="gone" android:text="检查设备权限" />
+                <TextView android:id="@+id/current_mode" style="@style/ConsoleLabel" android:visibility="gone" />
+                <TextView android:id="@+id/service_status_text" style="@style/ConsoleInfo"
+                    android:maxLines="3" android:ellipsize="end" android:visibility="gone" android:textIsSelectable="true" />
+                <TextView android:id="@+id/remote_error" style="@style/ConsoleInfo"
+                    android:maxLines="3" android:ellipsize="end" android:textColor="@color/console_error"
+                    android:visibility="gone" android:textIsSelectable="true" />
+                <Button android:id="@+id/stop_collect_button" style="@style/ConsoleDanger" android:visibility="gone" android:text="停止本机采集" />
+                <Button android:id="@+id/stop_run_button" style="@style/ConsoleDanger" android:visibility="gone" android:text="停止本机运行" />
+
+                <View style="@style/ConsoleRule" />
+                <LinearLayout style="@style/ConsoleRow">
+                    <TextView style="@style/ConsoleHeading" android:text="5 公里竞品" />
+                    <TextView style="@style/ConsoleText" android:layout_width="wrap_content" android:text="每 30 分钟一轮" />
+                </LinearLayout>
+                <TextView style="@style/ConsoleInfo" android:text="采集电桩状态和分时电价，缺项时依次补采。" />
+                <LinearLayout style="@style/ConsoleRow" android:layout_marginTop="20dp">
+                    <TextView style="@style/ConsoleStep" android:text="百度首采" />
+                    <ImageView style="@style/ConsoleArrow" />
+                    <TextView style="@style/ConsoleStep" android:text="腾讯补采" />
+                    <ImageView style="@style/ConsoleArrow" />
+                    <TextView style="@style/ConsoleCurrentStep" android:text="高德兜底" />
+                </LinearLayout>
+                <Button android:id="@+id/start_high_frequency_button" style="@style/ConsolePrimary" android:text="开始高频采集" />
+
+                <View style="@style/ConsoleRule" />
+                <LinearLayout style="@style/ConsoleRow">
+                    <LinearLayout style="@style/ConsoleFlex">
+                        <TextView style="@style/ConsoleTitle" android:text="普通采集" />
+                        <TextView style="@style/ConsoleInfo" android:text="按服务端分配的任务采集" />
+                    </LinearLayout>
+                    <Button android:id="@+id/start_collect_button" style="@style/ConsoleRowButton"
+                        android:text="开始" android:contentDescription="开始普通采集" />
+                </LinearLayout>
+                <View style="@style/ConsoleRule" />
+                <LinearLayout style="@style/ConsoleRow">
+                    <LinearLayout style="@style/ConsoleFlex">
+                        <TextView style="@style/ConsoleTitle" android:text="名单外站点" />
+                        <TextView style="@style/ConsoleInfo" android:text="仅补采百度转入的站点" />
+                    </LinearLayout>
+                    <Button android:id="@+id/start_nonformal_collect_button" style="@style/ConsoleRowButton"
+                        android:text="补采" android:contentDescription="开始名单外站点补采" />
+                </LinearLayout>
+                <View style="@style/ConsoleRule" />
+                <TextView style="@style/ConsoleText" android:text="同一台手机请只运行一个采集端。切换模式前，请先停止当前采集。" />
+            </LinearLayout>
+        </ScrollView>
+
+        <ScrollView android:id="@+id/tools_page" style="@style/ConsolePage" android:visibility="gone">
+            <LinearLayout style="@style/ConsoleBody">
+                <TextView style="@style/ConsoleTitle" android:text="地图与同步" />
+                <TextView style="@style/ConsoleInfo" android:text="单次同步可能会领取并执行采集任务。" />
+                <LinearLayout style="@style/ConsoleButtonRow">
+                    <Button android:id="@+id/open_amap_button" style="@style/ConsoleHalfButton" android:text="打开高德地图" />
+                    <Button android:id="@+id/sync_now_button" style="@style/ConsoleHalfButton" android:layout_marginStart="12dp" android:text="同步一次" />
+                </LinearLayout>
+
+                <View style="@style/ConsoleRule" />
+                <TextView style="@style/ConsoleTitle" android:text="专项采集" />
+                <Button android:id="@+id/start_henan_collect_button" style="@style/ConsoleButton" android:text="采集河南重卡站点" />
+                <Button android:id="@+id/start_monitor_collect_button" style="@style/ConsoleButton" android:text="重点站点小时监控" />
+                <Button android:id="@+id/start_monitor_detail_button" style="@style/ConsoleButton" android:text="采集重点站点详情" />
+
+                <View style="@style/ConsoleRule" />
+                <TextView style="@style/ConsoleTitle" android:text="本机扫描" />
+                <LinearLayout style="@style/ConsoleRow" android:baselineAligned="false">
+                    <LinearLayout style="@style/ConsoleFlex">
+                        <TextView style="@style/ConsoleLabel" android:labelFor="@id/city_input" android:text="城市" />
+                        <EditText android:id="@+id/city_input" style="@style/ConsoleField" android:inputType="text" />
+                    </LinearLayout>
+                    <LinearLayout style="@style/ConsoleFlex" android:layout_marginStart="12dp">
+                        <TextView style="@style/ConsoleLabel" android:labelFor="@id/district_input" android:text="区县" />
+                        <EditText android:id="@+id/district_input" style="@style/ConsoleField" android:inputType="text" />
+                    </LinearLayout>
+                </LinearLayout>
+                <TextView style="@style/ConsoleLabel" android:labelFor="@id/keyword_input" android:text="搜索关键词" />
+                <EditText android:id="@+id/keyword_input" style="@style/ConsoleField" android:inputType="text" android:hint="留空使用“重卡充电站”" />
+                <Button android:id="@+id/local_scan_button" style="@style/ConsoleButton" android:text="开始本机扫描" />
+
+                <View style="@style/ConsoleRule" />
+                <TextView style="@style/ConsoleTitle" android:text="河南任务管理" />
+                <Button android:id="@+id/import_henan_poi_button" style="@style/ConsoleButton" android:text="导入全省 POI 任务" />
+                <TextView style="@style/ConsoleInfo" android:layout_marginTop="16dp" android:text="重置将清空全部河南任务的进度、租约和尝试次数。" />
+                <Button android:id="@+id/reset_henan_tasks_button" style="@style/ConsoleDanger" android:text="重置河南任务表" />
+            </LinearLayout>
+        </ScrollView>
+
+        <ScrollView android:id="@+id/log_page" style="@style/ConsolePage" android:visibility="gone">
+            <LinearLayout style="@style/ConsoleBody">
+                <TextView style="@style/ConsoleTitle" android:text="任务状态" />
+                <TextView android:id="@+id/dispatch_detail" style="@style/ConsoleInfo" android:textIsSelectable="true" />
+                <TextView android:id="@+id/status_text" style="@style/ConsoleInfo" android:textIsSelectable="true" />
+                <View style="@style/ConsoleRule" />
+                <LinearLayout style="@style/ConsoleRow">
+                    <TextView style="@style/ConsoleHeading" android:text="运行日志" />
+                    <Button android:id="@+id/clear_log_button" style="@style/ConsoleRowButton" android:text="清空" android:textColor="@color/console_error" />
+                </LinearLayout>
+                <TextView style="@style/ConsoleText" android:text="最近 40 条，最新记录在前" />
+                <TextView android:id="@+id/log_text" style="@style/ConsoleInfo" android:layout_marginTop="16dp"
+                    android:textIsSelectable="true" android:textColor="@color/console_ink" />
+            </LinearLayout>
+        </ScrollView>
+
+        <ScrollView android:id="@+id/settings_page" style="@style/ConsolePage" android:visibility="gone">
+            <LinearLayout style="@style/ConsoleBody">
+                <TextView android:id="@+id/permissions_heading" style="@style/ConsoleTitle" android:text="设备权限" />
+                <TextView android:id="@+id/accessibility_detail" style="@style/ConsoleInfo" />
+                <TextView android:id="@+id/shizuku_status_text" style="@style/ConsoleInfo" />
+                <LinearLayout style="@style/ConsoleButtonRow">
+                    <Button android:id="@+id/open_accessibility_button" style="@style/ConsoleHalfButton" android:text="无障碍设置" />
+                    <Button android:id="@+id/shizuku_authorize_button" style="@style/ConsoleHalfButton" android:layout_marginStart="12dp" android:text="授权 Shizuku" />
+                </LinearLayout>
+                <Button android:id="@+id/shizuku_stop_map_button" style="@style/ConsoleButton" android:enabled="false" android:text="关闭地图后台" />
+                <CheckBox android:id="@+id/allow_window_capture" style="@style/ConsoleLabel" android:saveEnabled="false"
+                    android:minHeight="48dp" android:text="允许管理员查看地图窗口及异常留图（Android 14 以上，仅 HTTPS，最长保留 24 小时）" />
+
+                <View style="@style/ConsoleRule" />
+                <TextView style="@style/ConsoleTitle" android:text="服务端配置" />
+                <TextView style="@style/ConsoleLabel" android:text="服务端地址" android:labelFor="@id/server_url_input" />
+                <EditText android:id="@+id/server_url_input" style="@style/ConsoleField" android:inputType="textUri" />
+                <TextView style="@style/ConsoleLabel" android:text="设备激活码" android:labelFor="@id/activation_code_input" />
+                <EditText android:id="@+id/activation_code_input" style="@style/ConsoleField" android:inputType="textPassword" android:saveEnabled="false" />
+                <TextView style="@style/ConsoleLabel" android:text="设备名称" android:labelFor="@id/device_name_input" />
+                <EditText android:id="@+id/device_name_input" style="@style/ConsoleField" android:inputType="text" />
+                <Button android:id="@+id/save_config_button" style="@style/ConsolePrimary" android:text="保存配置" />
+            </LinearLayout>
+        </ScrollView>
+    </FrameLayout>
+</LinearLayout>

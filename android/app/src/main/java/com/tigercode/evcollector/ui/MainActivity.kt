@@ -40,6 +40,7 @@ import kotlinx.coroutines.launch
 
 class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
+    private lateinit var console: CollectorConsole
     private lateinit var shizukuControls: ShizukuControls
     private lateinit var repository: CollectorRepository
     private lateinit var engine: CollectionEngine
@@ -77,6 +78,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        console = CollectorConsole(this, binding, savedInstanceState)
         binding.allowWindowCapture.apply {
             isChecked = DeviceHealth.allowed(this@MainActivity)
             isEnabled = android.os.Build.VERSION.SDK_INT >= 34
@@ -108,7 +110,9 @@ class MainActivity : AppCompatActivity() {
         binding.districtInput.setText("")
         binding.keywordInput.setText("")
 
-        binding.saveConfigButton.setOnClickListener { saveConfig() }
+        binding.saveConfigButton.setOnClickListener {
+            if (saveConfig(explicit = true)) Toast.makeText(this, "配置已保存", Toast.LENGTH_SHORT).show()
+        }
         binding.openAccessibilityButton.setOnClickListener { openAccessibilitySettings() }
         binding.openAmapButton.setOnClickListener { openAmap() }
         shizukuControls = ShizukuControls(
@@ -127,7 +131,12 @@ class MainActivity : AppCompatActivity() {
         binding.resetHenanTasksButton.setOnClickListener { confirmResetHenanTasks() }
         binding.localScanButton.setOnClickListener { startWithFleetPermission { startLocalScan() } }
         binding.stopRunButton.setOnClickListener { stopRunning(); reportManualStop() }
-        binding.clearLogButton.setOnClickListener { clearLogs() }
+        binding.clearLogButton.setOnClickListener {
+            AlertDialog.Builder(this).setTitle("清空本机运行日志？")
+                .setMessage("将删除本机的全部运行日志，不影响采集结果。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("清空日志") { _, _ -> clearLogs() }.show()
+        }
 
         // 升级安装/系统回收后，只要用户仍处于“设备调度”状态，打开 App 就自动恢复服务。
         if (AppPreferences.isScanning(this)) {
@@ -150,15 +159,32 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    private fun saveConfig(): Boolean {
+    override fun onSaveInstanceState(outState: Bundle) {
+        console.saveState(outState)
+        super.onSaveInstanceState(outState)
+    }
+
+    private fun saveConfig(explicit: Boolean = false): Boolean {
         val serverUrl = binding.serverUrlInput.text?.toString()?.trim().orEmpty()
         val normalizedServerUrl = AppPreferences.normalizeServerUrl(serverUrl)
         if (normalizedServerUrl == null) {
+            console.showSettings()
             Toast.makeText(this, "服务端地址必须以 http:// 或 https:// 开头", Toast.LENGTH_LONG).show()
             AppPreferences.appendLog(this, "配置保存失败：服务端地址格式错误")
             binding.serverUrlInput.setText(AppPreferences.serverUrl(this))
             refreshUi()
             return false
+        }
+        // A task action must not silently save edits made on a different tab.
+        if (!explicit) {
+            val changed = normalizedServerUrl != AppPreferences.serverUrl(this) ||
+                binding.activationCodeInput.text.toString().trim() != AppPreferences.activationCode(this) ||
+                binding.deviceNameInput.text.toString().trim() != AppPreferences.deviceName(this)
+            if (changed) {
+                console.showSettings()
+                Toast.makeText(this, "配置有改动，请先保存", Toast.LENGTH_SHORT).show()
+            }
+            return !changed
         }
         if (normalizedServerUrl != AppPreferences.serverUrl(this)) binding.allowWindowCapture.isChecked = false
         AppPreferences.saveServerUrl(
@@ -199,6 +225,8 @@ class MainActivity : AppCompatActivity() {
         }
         if (!saveConfig()) return
         fleetStartInProgress = true
+        console.showCollection()
+        refreshUi()
         startJob = lifecycleScope.launch {
             try {
                 manualStopJob?.join()
@@ -636,56 +664,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshUi() {
-        if (!::binding.isInitialized) return
-        if (::shizukuControls.isInitialized) shizukuControls.refresh()
-        val accessibilityConnected = ChargingAccessibilityService.isConnected()
-        val accessibilityEnabled = ChargingAccessibilityService.isEnabled(this)
+        if (!::console.isInitialized || !::shizukuControls.isInitialized) return
         val scanning = AppPreferences.isScanning(this)
-        binding.startHighFrequencyButton.isEnabled = !scanning
-        binding.startNonformalCollectButton.isEnabled = !scanning
-        binding.startHenanCollectButton.isEnabled = !scanning
-        binding.startMonitorCollectButton.isEnabled = !scanning
-        binding.startMonitorDetailButton.isEnabled = !scanning
-        binding.serviceStatusText.text = buildString {
-            append("无障碍服务: ")
-            append(
-                when {
-                    accessibilityConnected -> "已连接"
-                    accessibilityEnabled -> "已开启，等待系统连接"
-                    else -> "未开启"
-                }
-            )
-            append("\n设备调度: ")
-            append(if (scanning) "运行中" else "已停止")
-            append("\n采集模式: ")
-            append(when {
-                AppPreferences.isHighFrequency(this@MainActivity) -> "5公里高频 · 高德兜底"
-                AppPreferences.isNonformalMode(this@MainActivity) -> "名单外补采（仅接百度转入）"
-                AppPreferences.isMonitorMode(this@MainActivity) -> "重点站点小时监控"
-                else -> "普通任务调度"
-            })
-            append("\n远程状态: ")
-            append(AppPreferences.remoteStatus(this@MainActivity).ifBlank { "未同步" })
-            if (AppPreferences.remoteError(this@MainActivity).isNotBlank()) {
-                append("\n错误: ")
-                append(AppPreferences.remoteError(this@MainActivity))
-            }
-        }
+        console.render(scanning, fleetStartInProgress, collectionJob?.isActive == true,
+            engine.isRunning(), shizukuControls.refresh())
         binding.statusText.text = buildString {
-            append("当前状态: ")
-            append(currentState.label)
-            append("\n")
-            append(currentMessage)
-            append("\n已采集站点: ")
-            append(stationCount)
-            if (currentStation.isNotBlank()) {
-                append("\n当前站点: ")
-                append(currentStation)
-            }
+            append("本机扫描：${currentState.label}，已采集 $stationCount 站")
+            if (currentMessage.isNotBlank() && currentMessage != currentState.label) append("\n$currentMessage")
+            if (currentStation.isNotBlank()) append("\n当前站点：$currentStation")
         }
-        binding.logText.text = AppPreferences.logs(this)
-            .takeLast(40)
-            .joinToString("\n")
-            .ifBlank { "暂无日志" }
     }
 }

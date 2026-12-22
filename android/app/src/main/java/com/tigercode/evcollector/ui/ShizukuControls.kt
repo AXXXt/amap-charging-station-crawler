@@ -56,7 +56,7 @@ class ShizukuControls(
         refresh()
     }
 
-    override fun onResume(owner: LifecycleOwner) = refresh()
+    override fun onResume(owner: LifecycleOwner) { refresh() }
 
     override fun onDestroy(owner: LifecycleOwner) {
         Shizuku.removeBinderReceivedListener(binderReceived)
@@ -64,7 +64,7 @@ class ShizukuControls(
         Shizuku.removeRequestPermissionResultListener(permissionResult)
     }
 
-    fun refresh() {
+    fun refresh(): Availability {
         val state = ShizukuMapController.availability(activity)
         val busy = ShizukuMapController.isBusy
         val collecting = collectionIsActive()
@@ -90,6 +90,7 @@ class ShizukuControls(
         authorize.text = if (state == Availability.NEEDS_PERMISSION) "授权 Shizuku" else "打开 Shizuku"
         authorize.isEnabled = !busy
         stop.isEnabled = state == Availability.READY && !busy && !collecting
+        return state
     }
 
     private fun authorizeOrOpenManager() {

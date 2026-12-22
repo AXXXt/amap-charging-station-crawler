@@ -6,6 +6,8 @@ import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.projection.MediaProjectionManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -40,6 +42,8 @@ class MainActivity: Activity() {
     private lateinit var connect: Button
     private var exportFolder:String?=null
     private var exporting=false
+    // Do not restore an outstanding screen-consent request after activity/process recreation.
+    private var afterConsent: (() -> Unit)?=null
     private fun dp(i:Int)=(resources.displayMetrics.density*i+.5f).toInt()
     private fun label(t:String,size:Int=14,color:Int=muted,bold:Boolean=false)=TextView(this).apply {
         setTextColor(color);text=t;textSize=size.toFloat();setLineSpacing(dp(3).toFloat(),1f)
@@ -65,7 +69,7 @@ class MainActivity: Activity() {
         exportFolder=state?.getString("export")
         val scroll=ScrollView(this).apply { setBackgroundColor(bg);isFillViewport=true }
         content=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(dp(22),dp(20),dp(22),dp(36));isFocusableInTouchMode=true }
-        scroll.setOnApplyWindowInsetsListener { v,ins ->
+        if (Build.VERSION.SDK_INT>=30) scroll.setOnApplyWindowInsetsListener { v,ins ->
             val inset=ins.getInsets(android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.displayCutout())
             v.setPadding(inset.left,inset.top,inset.right,inset.bottom);ins
         }
@@ -77,6 +81,7 @@ class MainActivity: Activity() {
         add(header,4)
         connect=button("") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
         connect.setTextColor(blue);add(connect,20)
+        if (Build.VERSION.SDK_INT==29) add(label("Android 10：每次开始前需确认系统屏幕共享。仅按需识别腾讯地图，不保存图片。可从通知栏停止采集。",13),8)
         rule();add(label("任务站点补采",16,ink,true),18)
         add(label("高德、百度已采到的数据先入库，这里只补缺少的分时电价或电桩状态。请勿与同机其他采集同时运行。",13),5)
         tasks=button("开始任务站点采集") {
@@ -146,8 +151,21 @@ class MainActivity: Activity() {
         add(label("本地采集不上传数据。两个模式均不会启动高德或百度任务。",13),12)
     }
     private fun launchTasks(high: Boolean=false) {
+        withScreenAccess { it.startTasks(this,high) }
+    }
+    private fun withScreenAccess(startRun: (CollectorService) -> Unit) {
+        if (CollectorService.running.get() || afterConsent!=null) return
         val service=CollectorService.current ?: return toast("请先开启腾讯站点采集无障碍服务")
-        try { service.startTasks(this,high);updateControls() } catch (e:Exception) { toast(e.message ?: "无法启动补采") }
+        val action: () -> Unit = {
+            if (!isFinishing && !isDestroyed && CollectorService.current===service) {
+                try { startRun(service);updateControls() } catch (e:Exception) { toast(e.message ?: "启动失败") }
+            }
+        }
+        if (Build.VERSION.SDK_INT>=30) return action()
+        try {
+            afterConsent=action
+            startActivityForResult(getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent(),43)
+        } catch (_:Exception) { afterConsent=null;toast("无法申请屏幕共享，未开始采集") }
     }
     private fun configure(startAfter: Boolean,high: Boolean=false) {
         val oldRoot=prefs().getString("apiRoot","").orEmpty()
@@ -180,14 +198,14 @@ class MainActivity: Activity() {
         }
     }
     private fun confirm() {
-        val service=CollectorService.current ?: return toast("请先在无障碍设置中开启腾讯站点采集")
+        if (CollectorService.current==null) return toast("请先在无障碍设置中开启腾讯站点采集")
         val i=index() ?: return toast("请先点选站点或输入有效序号")
         val n=count.text.toString().toIntOrNull() ?: 0
         if (n !in 1..(catalog.size-i+1)) return toast("站数应为 1 至 ${catalog.size-i+1}")
         AlertDialog.Builder(this).setTitle("采集第 $i 至 ${i+n-1} 站？")
             .setMessage("${describe(i)}\n\n即将在腾讯地图中搜索站点、点击和滑动。仅在本机识别，不保存图片。切回本应用可停止采集。")
             .setNegativeButton("取消",null).setPositiveButton("打开腾讯地图") { _,_->
-                try { service.startBatch(this,i,n);updateControls() } catch (e:Exception) { toast(e.message ?: "启动失败") }
+                withScreenAccess { it.startBatch(this,i,n) }
             }.show()
     }
     private fun updateControls() {
@@ -227,6 +245,14 @@ class MainActivity: Activity() {
     }
     override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?) {
         super.onActivityResult(requestCode,resultCode,data)
+        if (requestCode==43 && Build.VERSION.SDK_INT==29) {
+            val action=afterConsent ?: return
+            afterConsent=null
+            if (resultCode!=RESULT_OK || data==null) return toast("未授权屏幕共享，未开始采集")
+            try { Android10Capture.open(this,data,action) }
+            catch (_:Exception) { toast("无法启动屏幕共享，未开始采集") }
+            return
+        }
         if (requestCode!=42 || resultCode!=RESULT_OK) return
         val uri=data?.data ?: return
         val dir=File(store(),exportFolder ?: return);exporting=true

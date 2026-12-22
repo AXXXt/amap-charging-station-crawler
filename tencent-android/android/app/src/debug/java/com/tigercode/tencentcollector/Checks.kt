@@ -1,6 +1,8 @@
 package com.tigercode.tencentcollector
 
+import android.graphics.Color
 import android.graphics.Rect
+import java.nio.ByteBuffer
 import org.json.JSONObject
 
 /** Replays the two distinct text formats observed on Tencent without connecting to a window. */
@@ -17,6 +19,17 @@ object Checks {
         Names.loadCatalog(rows)
         var n=0
         fun expect(label: String, ok: Boolean) { check(ok) { label }; n++ }
+        expect("idle before start", !CollectorService.running.get() && Android10Capture.current==null)
+        // RGBA_8888 rows: red, green. Include a nonzero offset and no trailing padding on the last row.
+        for (stride in listOf(4,8)) {
+            val pixels=ByteBuffer.allocateDirect(1+stride+4).apply {
+                put(0);putInt(0xff0000ff.toInt());position(1+stride);putInt(0x00ff00ff);position(1)
+            }
+            val bitmap=rgbaFrame(pixels,1,2,stride)
+            expect("RGBA stride $stride", bitmap.getPixel(0,0)==Color.RED && bitmap.getPixel(0,1)==Color.GREEN)
+            bitmap.recycle()
+        }
+        expect("reject truncated frame", runCatching { rgbaFrame(ByteBuffer.allocate(11),1,2,8) }.isFailure)
         fun station(index: Int) = Station(rows[index-1])
         fun node(desc:String="", text:String="", parent:Node?=null): Node {
             val bounds=if (parent==null) Rect(0,0,1080,2400) else Rect(115,439,776,542)

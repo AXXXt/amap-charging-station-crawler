@@ -1,0 +1,3 @@
+<resources>
+    <bool name="use_android10_capture">false</bool>
+</resources>

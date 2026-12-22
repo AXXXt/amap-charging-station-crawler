@@ -32,7 +32,7 @@ class CollectorService : AccessibilityService(), Phone {
         @Volatile var controlsVisible=false
         @Volatile var stopped=false
         @Volatile var progress=""
-        fun stop() { stopped=true }
+        fun stop() { stopped=true; Android10Capture.current?.close() }
     }
     override fun onAccessibilityEvent(event: AccessibilityEvent?) { /* Idle until an explicit Start. */ }
     override fun onServiceConnected() { current=this }
@@ -75,6 +75,12 @@ class CollectorService : AccessibilityService(), Phone {
     }
     override fun capture(): Bitmap {
         foreground()
+        if (Build.VERSION.SDK_INT>=30) return accessibilityFrame()
+        val session=Android10Capture.current ?: throw Halt("INTERRUPTED","屏幕共享已停止")
+        return session.frame(this)
+    }
+    @android.annotation.TargetApi(30)
+    private fun accessibilityFrame(): Bitmap {
         val pending=CompletableFuture<Bitmap>()
         takeScreenshot(Display.DEFAULT_DISPLAY,mainExecutor,object: TakeScreenshotCallback {
             override fun onFailure(errorCode: Int) { pending.completeExceptionally(Halt("INTERRUPTED","系统截屏失败：$errorCode")) }
@@ -208,6 +214,7 @@ class CollectorService : AccessibilityService(), Phone {
                 progress="${prefix}${if(e is Halt) e.message else "补采中断，请检查设备或网络"}\n已处理 $finished 站，齐全 $complete 站"
             } finally {
                 remote=null
+                Android10Capture.current?.close()
                 client.releaseIfUnsubmitted()
                 prefs().edit().putString("summary",progress).apply()
                 running.set(false)
@@ -253,6 +260,7 @@ class CollectorService : AccessibilityService(), Phone {
             } catch(e:Exception) {
                 progress="${prefix}${e.message ?: e.javaClass.simpleName}\n已检查 $finished 站，完整 $ok 站"
             } finally {
+                Android10Capture.current?.close()
                 prefs().edit().putString("summary",progress).apply();running.set(false)
             }
         },"tencent-collector").start()

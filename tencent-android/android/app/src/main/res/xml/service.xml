@@ -3,4 +3,4 @@
     android:accessibilityFeedbackType="feedbackGeneric" android:notificationTimeout="100"
     android:accessibilityFlags="flagReportViewIds|flagIncludeNotImportantViews"
     android:packageNames="com.tencent.map" android:description="@string/disclosure"
-    android:canRetrieveWindowContent="true" android:canPerformGestures="true" android:canTakeScreenshot="true"/>
+    android:canRetrieveWindowContent="true" android:canPerformGestures="true"/>

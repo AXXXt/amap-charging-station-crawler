@@ -11,10 +11,10 @@ android {
     compileSdk = 35
     defaultConfig {
         applicationId = "com.tigercode.tencentcollector"
-        minSdk = 30
+        minSdk = 29
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.2.2"
+        versionCode = 5
+        versionName = "0.2.3"
         ndk { abiFilters += "arm64-v8a" }
     }
     sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("stationAssets"))

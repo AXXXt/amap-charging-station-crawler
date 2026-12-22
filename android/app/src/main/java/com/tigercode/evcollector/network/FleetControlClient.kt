@@ -33,7 +33,9 @@ internal fun collectorCapabilities(context: Context): Map<String, Any> = mapOf(
     "nonformalPileDetails" to 1,
     "nonformalMode" to AppPreferences.isNonformalMode(context),
     "collectionRunning" to AppPreferences.isScanning(context),
+    "highFrequency" to 1,
     "collectionMode" to when {
+        AppPreferences.isHighFrequency(context) -> "HIGH_FREQUENCY"
         AppPreferences.isNonformalMode(context) -> "NONFORMAL_DETAIL"
         AppPreferences.isMonitorMode(context) && AppPreferences.isPriorityStationMode(context) -> "PRIORITY_DETAIL"
         else -> "OTHER"

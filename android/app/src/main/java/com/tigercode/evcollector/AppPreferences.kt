@@ -85,12 +85,21 @@ object AppPreferences {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getBoolean(KEY_HENAN_IMPORT_READY, false)
 
+    // RESTART pauses scanning before it resumes the same mode. A stopped client must
+    // never claim a round via one-off sync; explicit starts reset the mode below.
+    fun isHighFrequency(context: Context): Boolean = isScanning(context) &&
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("high_frequency", false)
+
+    fun setHighFrequency(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean("high_frequency", enabled).apply()
+    }
+
     fun isNonformalMode(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("nonformal_collection_mode", false)
 
     fun setNonformalMode(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putBoolean("nonformal_collection_mode", enabled).apply()
+            .putBoolean("nonformal_collection_mode", enabled).remove("high_frequency").apply()
     }
 
     fun isMonitorMode(context: Context): Boolean =

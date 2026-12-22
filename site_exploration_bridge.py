@@ -640,7 +640,7 @@ class SiteExplorationBridge:
         )
         received_ts = unix_timestamp(received_at) or captured_ts
         # Keep cross-end and Tencent observations distinct from a same-second primary.
-        suffix = f":{task_id}" if collection_source == "TENCENT" or str(task_id).startswith("XPL-") else ""
+        suffix = f":{task_id}" if collection_source == "TENCENT" or str(task_id).startswith(("XPL-", "HF-")) else ""
         snapshot_key = hashlib.sha256(
             f"{source_key}:{captured_ts}{suffix}".encode("utf-8")
         ).hexdigest()
@@ -922,8 +922,9 @@ class SiteExplorationBridge:
                 else now_value
             )
             origin = (task.get("cross_platform") or {}).get("originTaskId", task["id"]) if formal_key else None
+            dynamic_only = bool(recovery_key) or str(task["id"]).startswith("HF-")
             merged_payload = self._merge_latest_result_payload(
-                conn, source_key, payload, recovery=bool(recovery_key), formal_origin=origin,
+                conn, source_key, payload, recovery=dynamic_only, formal_origin=origin,
             )
             values = {
                 "source_key": source_key,
@@ -986,9 +987,9 @@ class SiteExplorationBridge:
             for column in columns:
                 if column in {"source_key", "created_at", "captured_at", "updated_at"}:
                     continue
-                if recovery_key and column in {"matched_station_name", "collected_address", "source_address",
-                                                "requested_name", "source_latitude", "source_longitude"}:
-                    # Keep original identity and metadata even if Tencent uses an alias.
+                if dynamic_only and column in {"matched_station_name", "collected_address", "source_address",
+                                               "requested_name", "source_latitude", "source_longitude"}:
+                    # A lookup alias or missing roster coordinates must not replace station metadata.
                     continue
                 incoming = f"VALUES({column})"
                 if column in preserve_if_blank:

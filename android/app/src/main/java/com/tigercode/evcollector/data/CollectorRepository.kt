@@ -46,6 +46,7 @@ class CollectorRepository(context: Context) {
         task: ScanTaskEntity,
         resultJson: String,
         markLocalTaskSucceeded: Boolean = false,
+        remoteTaskId: String = "",
     ) {
         withContext(Dispatchers.IO) {
             database.withTransaction {
@@ -55,7 +56,9 @@ class CollectorRepository(context: Context) {
                 // of creating an unbounded list of lease-token variants.
                 resultDao.upsert(
                     StationResultEntity(
-                        idempotencyKey = "station:${task.stationId}",
+                        idempotencyKey = if (remoteTaskId.startsWith("HF-")) {
+                            "hf:${task.stationId}"
+                        } else "station:${task.stationId}",
                         stationId = task.stationId,
                         resultJson = resultJson,
                         uploaded = false,

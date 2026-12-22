@@ -1,0 +1,136 @@
+{
+  "version": "2026-12-22",
+  "coordinateSystem": "GCJ-02",
+  "radiusMeters": 5000,
+  "centers": [
+    {
+      "id": "yuzhou-yaoxin",
+      "name": "禹州垚鑫重卡充电站",
+      "longitude": 113.432909,
+      "latitude": 34.131517,
+      "competitors": [
+        {
+          "poiId": "B0LA11FNJZ",
+          "name": "星星充电·禹州中联汽车重卡快速充电站",
+          "distanceMeters": 510,
+          "searchName": "星星充电汽车充电站(星星充电-禹州中联汽车重卡快速充电站)",
+          "address": "梁北镇陕汽商用车禹州中联服务站东风商用车禹州金顺达4s店",
+          "latitude": 34.13304,
+          "longitude": 113.42766,
+          "city": "许昌市",
+          "district": "禹州市"
+        },
+        {
+          "poiId": "B0LUNH56E5",
+          "name": "旭涛新能源超级充电站",
+          "distanceMeters": 900,
+          "searchName": "旭涛新能源超级充电站(禹州市旭涛新能源有限公司场站)",
+          "address": "南四环梁北生态园停车场旭涛充电站",
+          "latitude": 34.129368,
+          "longitude": 113.4423,
+          "city": "许昌市",
+          "district": "禹州市"
+        },
+        {
+          "poiId": "B0MRD59QS2",
+          "name": "长江产业禹州翰达重卡充电站",
+          "distanceMeters": 3380,
+          "review": "与合一站相距约 80 米，可能是同一站",
+          "searchName": "长江产业禹州翰达重卡充电站",
+          "address": "夏都街道南四环罗坡村平安停车场旁",
+          "latitude": 34.124097,
+          "longitude": 113.468518,
+          "city": "许昌市",
+          "district": "禹州市"
+        },
+        {
+          "poiId": "B0MAMU5ZKZ",
+          "name": "云快充·禹州市合一重卡充电站",
+          "distanceMeters": 3460,
+          "aliases": [
+            "B0MAM459K5",
+            "B0MAOOJ112"
+          ],
+          "searchName": "禹州市合一重卡超充站",
+          "address": "禹州市103省道与禹襄路交叉口向西320米路北场院内",
+          "latitude": 34.123858,
+          "longitude": 113.469389,
+          "city": "许昌市",
+          "district": "禹州市"
+        },
+        {
+          "poiId": "B0K0Y1IWMW",
+          "name": "星星充电·禹州市坤亿集中式快速充电站",
+          "distanceMeters": 3950,
+          "searchName": "星星充电汽车充电站(禹州市坤亿集中式快速充电站有限公司)",
+          "address": "夏都街道103省道",
+          "latitude": 34.12191,
+          "longitude": 113.47422,
+          "city": "许昌市",
+          "district": "禹州市"
+        },
+        {
+          "poiId": "B0MB1PVSX9",
+          "name": "星星充电·禹州南环路智能重卡充电站",
+          "distanceMeters": 4290,
+          "searchName": "星星充电汽车充电站(星星充电-禹州南环路智能重卡充电站)",
+          "address": "夏都街道银都汽车维修站",
+          "latitude": 34.1203,
+          "longitude": 113.47754,
+          "city": "许昌市",
+          "district": "禹州市"
+        },
+        {
+          "poiId": "B0M2CKGGGD",
+          "name": "金冠智充·鑫创重卡充电站",
+          "distanceMeters": 4300,
+          "review": "与南环路智能站相距约 31 米，可能是同一站",
+          "searchName": "金冠智充·鑫创重卡充电站",
+          "address": "",
+          "latitude": null,
+          "longitude": null,
+          "city": "许昌市",
+          "district": "禹州市"
+        }
+      ]
+    },
+    {
+      "id": "g328-longquanhu",
+      "name": "驻马店G328国道龙泉湖服务区",
+      "longitude": 113.891218,
+      "latitude": 32.93524,
+      "competitors": [
+        {
+          "poiId": "B0M6UUQO82",
+          "name": "特来电·驻马店大海商砼充电站",
+          "distanceMeters": 4210,
+          "searchName": "特来电汽车充电站(特来电驻马店大海商砼充电站)",
+          "address": "段庄大海商品混凝土有限公司院内",
+          "latitude": 32.972942,
+          "longitude": 113.887695,
+          "city": "驻马店市",
+          "district": "驿城区"
+        }
+      ]
+    },
+    {
+      "id": "g107-suiping",
+      "name": "107国道驻马店遂平服务区",
+      "longitude": 113.988248,
+      "latitude": 33.160238,
+      "competitors": [
+        {
+          "poiId": "B0K0LZL4EY",
+          "name": "云快充·建能科技遂平县华龙上河城新能源充电站",
+          "distanceMeters": 3090,
+          "searchName": "云快充超级充电站(建能科技遂平县华龙上河城新能源充电站)",
+          "address": "南华龙上河城小区东侧停车场",
+          "latitude": 33.132815,
+          "longitude": 113.984652,
+          "city": "驻马店市",
+          "district": "遂平县"
+        }
+      ]
+    }
+  ]
+}

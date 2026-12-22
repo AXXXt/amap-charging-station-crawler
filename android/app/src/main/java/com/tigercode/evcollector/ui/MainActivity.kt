@@ -115,6 +115,7 @@ class MainActivity : AppCompatActivity() {
             this, binding.shizukuStatusText, binding.shizukuAuthorizeButton,
             binding.shizukuStopMapButton,
         ) { AppPreferences.isScanning(this) || engine.isRunning() || fleetStartInProgress || collectionJob?.isActive == true }
+        binding.startHighFrequencyButton.setOnClickListener { startWithFleetPermission { startHighFrequency() } }
         binding.startNonformalCollectButton.setOnClickListener { startWithFleetPermission { startNonformalCollect() } }
         binding.startCollectButton.setOnClickListener { startWithFleetPermission("AMAP_DISPATCH") { startCollector() } }
         binding.stopCollectButton.setOnClickListener { stopCollector(); reportManualStop() }
@@ -382,6 +383,23 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun startHighFrequency() {
+        if (!ChargingAccessibilityService.isConnected()) {
+            Toast.makeText(this, "请先开启无障碍服务", Toast.LENGTH_SHORT).show()
+            openAccessibilitySettings()
+            return
+        }
+        requestNotificationPermissionIfNeeded()
+        AppPreferences.setNonformalMode(this, false)
+        AppPreferences.setPriorityStationMode(this, false)
+        AppPreferences.setMonitorMode(this, true)
+        AppPreferences.setHighFrequency(this, true)
+        AppPreferences.setRemoteStatus(this, "5公里竞品高频采集 · 高德兜底（30分钟一轮）")
+        AppPreferences.setScanning(this, true)
+        CollectorKeepAliveService.start(this)
+        refreshUi()
+    }
+
     private suspend fun startNonformalCollect() {
         if (!ChargingAccessibilityService.isConnected()) {
             Toast.makeText(this, "请先开启无障碍服务", Toast.LENGTH_SHORT).show()
@@ -623,6 +641,7 @@ class MainActivity : AppCompatActivity() {
         val accessibilityConnected = ChargingAccessibilityService.isConnected()
         val accessibilityEnabled = ChargingAccessibilityService.isEnabled(this)
         val scanning = AppPreferences.isScanning(this)
+        binding.startHighFrequencyButton.isEnabled = !scanning
         binding.startNonformalCollectButton.isEnabled = !scanning
         binding.startHenanCollectButton.isEnabled = !scanning
         binding.startMonitorCollectButton.isEnabled = !scanning
@@ -640,6 +659,7 @@ class MainActivity : AppCompatActivity() {
             append(if (scanning) "运行中" else "已停止")
             append("\n采集模式: ")
             append(when {
+                AppPreferences.isHighFrequency(this@MainActivity) -> "5公里高频 · 高德兜底"
                 AppPreferences.isNonformalMode(this@MainActivity) -> "名单外补采（仅接百度转入）"
                 AppPreferences.isMonitorMode(this@MainActivity) -> "重点站点小时监控"
                 else -> "普通任务调度"

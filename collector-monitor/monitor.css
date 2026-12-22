@@ -384,11 +384,9 @@ dialog .form-error { color: var(--danger); }
   .recovery-jump { display: inline-flex; align-items: center; gap: 4px; min-height: 30px; }
 }
 @media (max-width: 620px) {
-  .topbar-inner { gap: 6px; min-height: 54px; }
+  .topbar-inner { flex-wrap: wrap; gap: 0 8px; padding-top: 8px; }
   .brand { gap: 5px; font-size: 13px; }
-  .main-nav { gap: 10px; margin-left: auto; }
-  .main-nav a { font-size: 12px; }
-  .toolbar { margin-left: 0; }
+  .main-nav { order: 1; flex-basis: 100%; gap: 24px; margin-left: 0; }
   .toolbar { gap: 2px; }
   .toolbar button { padding-inline: 8px; font-size: 12px; }
   .workspace { padding-top: 18px; }
@@ -529,4 +527,51 @@ dialog .form-error { color: var(--danger); }
   #tx-counts { grid-template-columns: repeat(3,1fr); }
   #tx-counts div { padding: 8px 12px; }
   #tx-rows tr { grid-template-columns: repeat(2,minmax(0,1fr)); padding-inline: 12px; }
+}
+
+#hf-round { margin-bottom: var(--gap); padding: 14px 20px; }
+.hf-summary, #hf-workers { display: flex; align-items: baseline; gap: 6px 20px; flex-wrap: wrap; }
+.hf-summary { justify-content: space-between; }
+#hf-workers { margin-top: 6px; color: var(--muted); font-size: 13px; }
+#hf-timer { color: var(--accent); font-weight: 550; }
+.hf-good { color: var(--success); }
+#competitor-list { display: grid; gap: var(--gap); }
+#competitor-list .panel-head { align-items: baseline; flex-wrap: wrap; gap: 4px 16px; }
+#competitor-list .quiet { margin: 0; font-size: 13px; }
+#high-frequency-view:not([hidden]) ~ #data-note { font-size: 13px; }
+.competitor-table { table-layout: fixed; }
+.competitor-table th { background: var(--accent-tint); font-size: 13px; }
+.competitor-table :is(th, td):nth-child(2) { width: 9%; }
+.competitor-table :is(th, td):nth-child(3) { width: 13%; padding-right: 14px; }
+.competitor-table :is(th, td):nth-child(4) { width: 12%; }
+.competitor-table :is(th, td):nth-child(5) { width: 17%; }
+.competitor-table :is(th, td):nth-child(6) { width: 15%; }
+.competitor-table :is(th, td):last-child { width: 78px; text-align: right; }
+.competitor-table td { padding-block: 6px; border-top-color: var(--rule); font-size: 14px; }
+.competitor-table td:first-child { overflow-wrap: anywhere; font-weight: 550; }
+.competitor-table tr:hover { background: var(--accent-tint); }
+.competitor-table small { display: block; margin-top: 3px; font-size: 13px; font-weight: 400; color: var(--warning); }
+.competitor-table .hf-source { color: var(--muted); line-height: 1.35; }
+.competitor-gap { color: var(--warning); }
+#competitor-list button { min-width: 44px; margin-right: -8px; padding: 0 8px; border: 0; font-size: 13px; }
+.competitor-remove { color: var(--danger); }
+button.competitor-remove:hover:not(:disabled) { background: var(--danger-tint); }
+.competitor-restore, #competitor-list summary { color: var(--accent); }
+#competitor-list summary { cursor: pointer; width: fit-content; }
+.competitor-excluded { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 4px; font-size: 13px; }
+@media (max-width: 940px) {
+  .competitor-table, .competitor-table tbody { display: block; }
+  .competitor-table thead { display: none; }
+  .competitor-table tr { display: grid; grid-template-columns: 1fr 1fr 1fr 1fr 1.5fr; gap: 4px 8px; align-items: center; padding: 6px 18px 12px; border-top: 1px solid var(--border); }
+  #competitor-list .competitor-table td { width: auto; padding: 0; border: 0; text-align: left; }
+  .competitor-table td:first-child { grid-column: 1 / -2; }
+  .competitor-table td:last-child { grid-row: 1; grid-column: -2; justify-self: end; }
+  #competitor-list button { min-height: 44px; margin-right: 0; }
+  .competitor-table td:not(:first-child):not(:last-child)::before { content: attr(data-label); display: block; color: var(--muted); font-size: 13px; }
+}
+@media (max-width: 620px) {
+  .competitor-table tr { grid-template-columns: 1fr 1.25fr 1fr; padding: 10px 12px 14px; gap: 8px 6px; }
+  .competitor-table td:first-child { grid-column: 1 / -1; }
+  .competitor-table td:last-child { grid-row: 3; }
+  .competitor-table td:nth-child(6) { grid-column: 2 / -1; grid-row: 3; margin-right: 46px; }
 }

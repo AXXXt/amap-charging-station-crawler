@@ -32,6 +32,7 @@ class MainActivity: Activity() {
     private lateinit var station: AutoCompleteTextView
     private lateinit var count: EditText
     private lateinit var start: Button
+    private lateinit var highFrequency: Button
     private lateinit var tasks: Button
     private lateinit var stop: Button
     private lateinit var settings: Button
@@ -86,6 +87,10 @@ class MainActivity: Activity() {
             }
         }
         tasks.setTextColor(bg);tasks.backgroundTintList=android.content.res.ColorStateList.valueOf(blue);add(tasks,12)
+        highFrequency=button("高频采集 · 5公里竞品（腾讯补缺）") {
+            if (CollectorService.running.get()) return@button
+            if (!prefs().contains("apiToken")) configure(true,true) else launchTasks(true)
+        };add(highFrequency,6)
         stop=button("停止采集") {
             if (CollectorService.running.get()) {
                 CollectorService.stop()
@@ -140,11 +145,11 @@ class MainActivity: Activity() {
         };add(export,16)
         add(label("本地采集不上传数据。两个模式均不会启动高德或百度任务。",13),12)
     }
-    private fun launchTasks() {
+    private fun launchTasks(high: Boolean=false) {
         val service=CollectorService.current ?: return toast("请先开启腾讯站点采集无障碍服务")
-        try { service.startTasks(this);updateControls() } catch (e:Exception) { toast(e.message ?: "无法启动补采") }
+        try { service.startTasks(this,high);updateControls() } catch (e:Exception) { toast(e.message ?: "无法启动补采") }
     }
-    private fun configure(startAfter: Boolean) {
+    private fun configure(startAfter: Boolean,high: Boolean=false) {
         val oldRoot=prefs().getString("apiRoot","").orEmpty()
         val body=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL;setPadding(dp(22),dp(12),dp(22),0) }
         val address=EditText(this).apply {
@@ -165,11 +170,11 @@ class MainActivity: Activity() {
             val token=secret.text.toString().trim().ifBlank { if(root==oldRoot) prefs().getString("apiToken",null).orEmpty() else "" }
             when {
                 !TaskClient.validRoot(root) -> address.error="请输入 HTTPS 根地址，不含查询参数"
-                root!=oldRoot && prefs().contains("pending") -> address.error="请先用原地址回传暂存结果"
+                root!=oldRoot && (prefs().contains("pending") || prefs().contains("highPending")) -> address.error="请先用原地址回传暂存结果"
                 !token.matches(Regex("[!-~]{32,512}")) -> secret.error="请填写至少 32 位的专用令牌"
                 else -> {
                     prefs().edit().putString("apiRoot",root).putString("apiToken",token).apply()
-                    dialog.dismiss();if(startAfter) launchTasks() else toast("任务服务已保存")
+                    dialog.dismiss();if(startAfter) launchTasks(high) else toast("任务服务已保存")
                 }
             }
         }
@@ -189,7 +194,7 @@ class MainActivity: Activity() {
         val busy=CollectorService.running.get()
         val stopping=busy && CollectorService.stopped
         connect.text=if (CollectorService.current!=null) "无障碍已连接  ·  管理权限" else "开启腾讯站点采集无障碍服务"
-        connect.isEnabled=!busy;settings.isEnabled=!busy;tasks.isEnabled=!busy
+        connect.isEnabled=!busy;settings.isEnabled=!busy;tasks.isEnabled=!busy;highFrequency.isEnabled=!busy
         stop.isEnabled=busy && !stopping
         stop.text=if (stopping) "正在停止…" else "停止采集"
         settings.text=if (prefs().contains("apiToken")) "任务服务已配置  ·  修改" else "任务服务设置"
@@ -202,7 +207,7 @@ class MainActivity: Activity() {
             else -> prefs().getString("summary","尚未运行")
         }
         export.isEnabled=!busy && !exporting && prefs().contains("last")
-        for (control in listOf(connect,tasks,stop,settings,start,export)) control.alpha=if (control.isEnabled) 1f else .45f
+        for (control in listOf(connect,tasks,highFrequency,stop,settings,start,export)) control.alpha=if (control.isEnabled) 1f else .45f
     }
     private val refresh=object:Runnable {
         override fun run() { updateControls();main.postDelayed(this,500) }

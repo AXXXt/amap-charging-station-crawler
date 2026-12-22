@@ -682,7 +682,8 @@ def device_diagnostic(device, ingestion, now):
     track = device.pop('_track', {})
     if not device['online'] or device['stopRequired'] or device['runRequested'] is not True or not track.get('enabled_at'):
         return None
-    if device.get('collectionMode') == 'OTHER':
+    # High-frequency standby deliberately ignores the formal backlog for up to 30 min.
+    if device.get('collectionMode') in ('OTHER', 'HIGH_FREQUENCY'):
         return None
     platform = device['platform']
     rest = track.get('rest_until', 0)
@@ -720,7 +721,7 @@ def attach_diagnostics(ingestion, operations):
     for platform, report in queues.items():
         if not report or not report['remaining']:
             continue
-        clients = [d for d in devices if d['platform'] == platform and d.get('collectionMode') != 'OTHER']
+        clients = [d for d in devices if d['platform'] == platform and d.get('collectionMode') not in ('OTHER', 'HIGH_FREQUENCY')]
         active = [d for d in clients if d['online'] and not d['stopRequired'] and d['runRequested'] is True]
         active_states = {(d['diagnostic'] or {}).get('state') for d in active}
         if active and None in active_states:

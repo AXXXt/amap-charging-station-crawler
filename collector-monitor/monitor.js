@@ -172,7 +172,7 @@ $('tx-filter').addEventListener('change', () => loadTencent(1));
 $('tx-prev').addEventListener('click', () => loadTencent(txPage - 1));
 $('tx-next').addEventListener('click', () => loadTencent(txPage + 1));
 
-function apply(result) {
+function apply(result, automatic = false) {
   const lastCheck = snapshot?.operations?.checkedAt;
   const currentCheck = result.operations?.checkedAt;
   if ($('days-filter').value === '1' && at(lastCheck, date) !== at(currentCheck, date)) olderEvents = [];
@@ -182,18 +182,19 @@ function apply(result) {
   render();
   loadTencent(txPage, true);
   if (isOutstandingPage()) loadOutstanding();
+  if (isCompetitorPage()) loadCompetitors(automatic);
   checkSubmittedReview();
   if (stationList?.kind === 'changed' && stationList.page && !document.hidden) loadStationList(stationList.page, true);
 }
 
-async function refresh({ resetLogs = false, force = false } = {}) {
+async function refresh({ resetLogs = false, force = false, automatic = false } = {}) {
   if (!connected || ($('refresh').disabled && !force)) return;
   const number = ++fetchNumber;
   $('refresh').disabled = true;
   if (resetLogs) olderEvents = [];
   try {
     const result = await request(eventParams());
-    if (number === fetchNumber) apply(result);
+    if (number === fetchNumber) apply(result, automatic);
   } catch (error) {
     if (number !== fetchNumber) return;
     snapshot = null;
@@ -425,6 +426,240 @@ function renderOverview(ingestion) {
 const currentRoute = () => (location.hash || '').split('?')[0];
 const isOutstandingPage = () => currentRoute() === '#outstanding';
 const isDevicesPage = () => currentRoute() === '#devices';
+const isCompetitorPage = () => currentRoute() === '#high-frequency';
+const hfNames = { BAIDU: '百度', TENCENT: '腾讯', AMAP: '高德' };
+let hfCheckedMs = 0;
+const competitorColumns = ['竞品站点', '距离', '空闲 / 总枪数', '分时电价', '采集端', '最近采集时间', '操作'];
+let competitorData = null, competitorSelection = null, competitorError = '';
+let competitorSerial = 0, competitorBusy = false, nextCompetitorCheck = 0;
+
+function clearCompetitors() {
+  competitorSerial++;
+  competitorBusy = false;
+  competitorData = competitorSelection = null;
+  competitorError = '';
+  nextCompetitorCheck = 0;
+  if ($('competitor-dialog').open) $('competitor-dialog').close();
+  setText('competitor-description', '');
+  $('hf-round').hidden = true;
+  for (const id of ['hf-progress', 'hf-timer', 'hf-workers']) setText(id, '');
+  $('competitor-list').replaceChildren();
+  $('competitor-list').inert = false;
+  message('competitor-status', '');
+}
+
+function competitorAction(center, station, remove) {
+  const label = remove ? '删除' : '恢复';
+  const button = element('button', label, remove ? 'competitor-remove' : 'competitor-restore');
+  button.type = 'button';
+  button.setAttribute('aria-label', `${label}「${center.name}」名单中的「${station.name}」`);
+  button.disabled = previewMode || Boolean(snapshot?.preview);
+  if (button.disabled) button.title = '只读预览';
+  const change = { centerId: center.id, poiId: station.poiId, excluded: remove };
+  button.addEventListener('click', () => {
+    if (!remove) return changeCompetitor(change);
+    competitorSelection = change;
+    setText('competitor-description', `将「${station.name}」从「${center.name}」的竞品名单中删除？`);
+    $('competitor-dialog').showModal();
+  });
+  return button;
+}
+
+function competitorRow(center, station, available, round) {
+  const row = element('tr');
+  const sample = station.snapshot;
+  const live = Boolean(round?.number);
+  const job = round?.jobs?.[station.poiId];
+  const cell = (value, className = '') => {
+    const td = element('td', value, className);
+    const index = row.children.length;
+    td.dataset.label = (live && { 4: '本轮进度', 5: '最近更新' }[index]) || competitorColumns[index];
+    row.append(td);
+    return td;
+  };
+  const name = cell(station.name);
+  if (station.review) name.append(element('small', '待核实：' + station.review));
+  cell((station.distanceMeters / 1000).toFixed(2) + ' km', 'number');
+  if (live) {
+    const { piles, tariff, stage, status, attempts = [] } = job || {};
+    const missing = !job || (stage === 'BAIDU' && !attempts.length) ? '—' : '缺失';
+    const filled = (label, field, numeric = false) => {
+      const gap = !field && missing !== '—' ? 'competitor-gap' : '';
+      const td = cell(field ? label : missing, numeric ? `number ${gap}` : gap);
+      if (field) td.append(element('small', `${hfNames[field.platform]} ${at(field.at, minutes)}`, 'hf-source'));
+    };
+    filled(piles && `${digits(piles.idle)} / ${digits(piles.total)}`, piles, true);
+    filled(tariff?.reused ? '当日复用' : '已采集', tariff);
+    const terminal = { COMPLETE: '两项齐全', PARTIAL: '仍缺一项', FAILED: '两项均缺', STOPPED: '已停止' };
+    const action = stage === 'BAIDU' ? '首采' : stage === 'TENCENT' ? '补采' : '兜底';
+    const progress = stage ? `${status === 'PENDING' ? '待' : ''}${hfNames[stage]}${action}` : terminal[status] || '下轮加入';
+    const td = cell(progress, status === 'COMPLETE' ? 'hf-good' : status === 'FAILED' || status === 'PARTIAL' ? 'competitor-gap' : '');
+    const reasons = { OFFLINE: '未响应', TIMEOUT: '超时', RELEASE: '归还', FAIL: '失败' };
+    const route = attempts.map(a => hfNames[a.platform] + (reasons[a.outcome] || ''));
+    if (route.length) td.append(element('small', route.join(' → '), 'hf-source'));
+    const last = Math.max(0, piles?.at || 0, tariff?.at || 0, ...attempts.map(a => a.at));
+    cell(last ? at(last, roundTime) : '—');
+    cell().append(competitorAction(center, station, true));
+    return row;
+  }
+  const missing = sample ? '缺失' : '—';
+  cell(sample?.total ? `${digits(sample.idle)} / ${digits(sample.total)}` : missing,
+    sample && !sample.total ? 'number competitor-gap' : 'number');
+  cell(sample?.hasTariff ? '有记录' : missing, sample && !sample.hasTariff ? 'competitor-gap' : '');
+  const source = sample?.platform === 'TENCENT' ? '腾讯' : platformNames[sample?.platform];
+  cell(sample ? source || '未识别' : '—');
+  cell(sample ? `${at(sample.capturedAt, date)} ${at(sample.capturedAt, minutes)}` : available ? '暂无记录' : '暂不可用');
+  cell().append(competitorAction(center, station, true));
+  return row;
+}
+
+function competitorGroup(center, available, round) {
+  const group = element('section', null, 'panel');
+  group.dataset.center = center.id;
+  const heading = element('div', null, 'panel-head');
+  const stations = center.competitors;
+  const complete = stations.filter(s => round?.number ? round.jobs[s.poiId]?.status === 'COMPLETE' : s.snapshot?.hasTariff && s.snapshot.total).length;
+  let summary = `竞品 ${digits(stations.length)} 站`;
+  if (available && stations.length) summary += ` · 两项齐全 ${digits(complete)} 站`;
+  heading.append(element('h2', center.name), element('span', summary, 'quiet digits'));
+  group.append(heading);
+  if (stations.length) {
+    const table = element('table', null, 'competitor-table digits');
+    table.setAttribute('aria-label', center.name + '周边竞品站点');
+    const head = element('thead');
+    const labels = element('tr');
+    const columns = round?.number ? [...competitorColumns.slice(0, 4), '本轮进度', '最近更新', '操作'] : competitorColumns;
+    columns.forEach((label, i) => labels.append(element('th', label, i === 1 || i === 2 ? 'number' : '')));
+    head.append(labels);
+    const body = element('tbody');
+    for (const station of stations) body.append(competitorRow(center, station, available, round));
+    table.append(head, body);
+    group.append(table);
+  } else group.append(element('p', '名单中暂无竞品站点。', 'panel-foot'));
+  if (center.excluded.length) {
+    const removed = element('details', null, 'panel-foot');
+    removed.append(element('summary', `已删除 ${digits(center.excluded.length)} 站`));
+    for (const station of center.excluded) {
+      const line = element('div', null, 'competitor-excluded');
+      line.append(element('span', station.name), competitorAction(center, station, false));
+      removed.append(line);
+    }
+    group.append(removed);
+  }
+  return group;
+}
+
+function updateRoundTimer() {
+  const round = competitorData?.round;
+  if (!round || !isCompetitorPage()) return;
+  let text = '在百度采集端点击「高频采集」开启首轮';
+  if (round.stopped) text = '已停止，等待百度端手动开启';
+  else if (round.number) {
+    const now = competitorData.checkedAt + Math.floor((Date.now() - hfCheckedMs) / 1000);
+    const target = round.nextAt || round.startedAt + round.intervalSeconds;
+    const left = Math.max(0, target - now);
+    const remaining = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`;
+    text = `${at(round.startedAt)} 开始 · ` + (round.finishedAt
+      ? left ? `距下一轮 ${remaining}` : round.online.BAIDU ? '已到时间，等待百度领取' : '已到时间，请检查百度端高频采集是否开启'
+      : left ? `最早 ${at(target)} 开始下一轮` : '本轮结束后立即开始下一轮');
+  }
+  setText('hf-timer', text);
+}
+
+function renderRound(round) {
+  $('hf-round').hidden = !round;
+  if (!round) return;
+  const jobs = Object.values(round.jobs);
+  const finished = jobs.filter(j => !j.stage && j.status !== 'STOPPED').length;
+  const good = jobs.filter(j => j.status === 'COMPLETE').length;
+  setText('hf-progress', round.number
+    ? `第 ${round.number} 轮 · 已处理 ${finished} / ${jobs.length} 站 · 两项齐全 ${good} 站` : '尚未开始首轮');
+  const workers = Object.entries(hfNames).map(([key, label]) => {
+    const online = round.online[key];
+    return element('span', `${label} ${online ? '在线' : '未连接'}`, online ? 'hf-good' : '');
+  });
+  if (round.pendingWrites) workers.push(element('span', `${digits(round.pendingWrites)} 条回传待入库`, 'competitor-gap'));
+  $('hf-workers').replaceChildren(...workers);
+  updateRoundTimer();
+}
+
+function renderCompetitorStatus() {
+  const data = competitorData;
+  const count = new Set(data?.centers.flatMap(center => center.competitors.map(s => s.poiId))).size;
+  renderRound(data?.round);
+  const explanation = data?.round?.number ? '每 30 分钟一轮，百度首采，腾讯补缺，高德兜底。' : '首轮前显示最近入库记录。';
+  setText('finding', data ? `${digits(data.centers.length)} 个自营站，${data.radiusMeters / 1000} 公里内共 ${digits(count)} 个竞品站。${explanation}`
+    : '查看自营站周边 5 公里内的重卡竞品站点及采集情况。');
+  if (!connected || failure) return;
+  setText('sync-state', data ? `查询时间 ${at(data.checkedAt)} · 北京时间` : competitorError ? '读取失败' : '正在读取名单…');
+  $('sync-state').dataset.tone = competitorError || (data && !data.historyAvailable) ? 'warn' : data ? 'good' : 'neutral';
+  message('competitor-status', $('competitor-list').inert ? '正在保存名单…' : competitorError || (data && !data.historyAvailable
+    ? demoMode ? '演示模式仅展示竞品名单，不读取采集记录。' : '采集记录暂不可用，当前仅显示竞品名单。' : ''));
+}
+
+async function loadCompetitors(automatic = false) {
+  if (!connected || !isCompetitorPage() || competitorBusy || (automatic && Date.now() < nextCompetitorCheck)) return;
+  const serial = ++competitorSerial;
+  competitorBusy = true;
+  try {
+    const data = await request('/high-frequency');
+    if (serial !== competitorSerial) return;
+    // Avoid closing the removed list or losing keyboard focus on unchanged polls.
+    if (competitorData?.historyAvailable !== data.historyAvailable || competitorData?.round?.number !== data.round?.number ||
+        JSON.stringify(competitorData?.round?.jobs) !== JSON.stringify(data.round?.jobs) ||
+        JSON.stringify(competitorData?.centers) !== JSON.stringify(data.centers)) {
+      const expanded = new Set([...$('competitor-list').querySelectorAll('section')].filter(g => g.querySelector('details')?.open).map(g => g.dataset.center));
+      const groups = data.centers.map(center => competitorGroup(center, data.historyAvailable, data.round));
+      for (const group of groups) {
+        const details = group.querySelector('details');
+        if (details && expanded.has(group.dataset.center)) details.open = true;
+      }
+      $('competitor-list').replaceChildren(...groups);
+    }
+    hfCheckedMs = Date.now();
+    competitorData = data;
+    competitorError = '';
+    nextCompetitorCheck = Date.now() + (data.round ? 5000 : 25000);
+  } catch (error) {
+    if (serial !== competitorSerial) return;
+    clearCompetitors();
+    if (error.status === 401) { logout(); showAuth(); return; }
+    competitorError = '竞品名单读取失败，请刷新重试。';
+  } finally {
+    if (serial === competitorSerial) competitorBusy = $('competitor-list').inert = false;
+    if (isCompetitorPage()) renderCompetitorStatus();
+  }
+}
+
+async function changeCompetitor(change) {
+  const list = $('competitor-list');
+  if (!change || list.inert || !connected || !isCompetitorPage() || previewMode || snapshot?.preview) return;
+  const serial = ++competitorSerial; // An earlier GET must not put a removed row back.
+  competitorBusy = list.inert = true;
+  message('competitor-status', '正在保存名单…');
+  try {
+    await request('/high-frequency/exclusion', { method: 'POST', body: change });
+  } catch (error) {
+    if (serial !== competitorSerial) return;
+    competitorBusy = list.inert = false;
+    if (error.status === 401) { logout(); showAuth(); return; }
+    competitorError = '未能确认保存结果，请刷新核对名单。';
+    renderCompetitorStatus();
+    return;
+  }
+  if (serial !== competitorSerial) return;
+  competitorBusy = false;
+  await loadCompetitors();
+}
+
+$('competitor-cancel').addEventListener('click', () => $('competitor-dialog').close());
+$('competitor-dialog').addEventListener('close', () => { competitorSelection = null; });
+$('competitor-confirm').addEventListener('click', () => {
+  const change = competitorSelection;
+  $('competitor-dialog').close();
+  return changeCompetitor(change);
+});
+
 let outstandingSnapshot = null;
 let outstandingLoading = false;
 let outstandingError = '';
@@ -632,8 +867,8 @@ function renderOutstanding() {
   const threeDays = threeDayList();
   const quality = qualityList();
   const title = quality ? '今日入库完整度' : threeDays ? '近三天未入库站点' : '今日未入库站点';
-  setText('page-title', active ? title : '采集监控台');
   if (!active) return;
+  setText('page-title', title);
   const data = outstandingSnapshot;
   const available = data && connected;
   setText('outstanding-title', quality ? '完整与缺项名单' : threeDays ? '近三天未入库名单' : '今日未入库名单');
@@ -711,6 +946,7 @@ function navigateOutstanding(params) {
 }
 
 function routeChanged() {
+  clearCompetitors();
   if ($('review-dialog').open) $('review-dialog').close();
   confirmation = null;
   review = null;
@@ -732,6 +968,7 @@ function routeChanged() {
     window.scrollTo(0, 0);
   }
   if (isOutstandingPage()) loadOutstanding();
+  if (isCompetitorPage()) loadCompetitors();
 }
 
 function heartbeatSeconds(value) {
@@ -751,6 +988,9 @@ function statusOf(device) {
   if (device.runRequested === false) return ['已停止', 'neutral'];
   if (device.diagnostic?.state === 'STALLED') return ['在线 · 进度停滞', 'warn'];
   if (device.diagnostic?.state === 'RESTING') return ['计划休息中', 'neutral'];
+  if (device.collectionMode === 'HIGH_FREQUENCY' && device.runRequested === true) {
+    return [device.currentTaskId ? '高频采集中' : '高频采集 · 待命', 'good'];
+  }
   if (device.currentTaskId) return ['正在执行任务', 'good'];
   if (device.runRequested === true) return ['采集中 · 等待任务', 'good'];
   return ({ RUNNING: ['采集中', 'good'], IDLE: ['空闲', 'neutral'], PAUSED: ['已暂停', 'warn'],
@@ -1227,6 +1467,7 @@ function stopReady(fleet) {
 }
 
 function render() {
+  if (!connected) clearCompetitors();
   if (!snapshot) {
     clearTencent(connected ? '等待监控刷新' : '登录后查看腾讯补采任务');
     if (!connected) { txPage = 1; $('tx-filter').value = ''; }
@@ -1237,7 +1478,7 @@ function render() {
   const preview = snapshot?.preview;
   $('preview-banner').hidden = !preview;
   setText('preview-note', preview || '');
-  message('notice', interactionNotice || (failure ? '刷新失败，当前数据暂不可用。'
+  message('notice', interactionNotice || (failure ? '刷新失败，当前数据暂不可用。' : isCompetitorPage() ? ''
     : connected && !ingestion ? '暂未取得真实入库数据，速度和覆盖率显示为 —。'
       : connected && !operations ? '暂未取得设备与恢复日志，停采按钮暂不可用。' : ''));
   if (failure) setText('sync-state', '刷新失败');
@@ -1273,12 +1514,15 @@ function render() {
   }
   const today = ingestion?.total?.today;
   const devicesPage = isDevicesPage();
-  const overviewPage = !devicesPage && !isOutstandingPage();
+  const competitorPage = isCompetitorPage();
+  const overviewPage = !devicesPage && !isOutstandingPage() && !competitorPage;
   $('overview-view').hidden = !overviewPage;
   $('devices-view').hidden = !devicesPage;
+  $('high-frequency-view').hidden = !competitorPage;
   $('nav-overview').setAttribute('aria-current', overviewPage ? 'page' : 'false');
   $('nav-devices').setAttribute('aria-current', devicesPage ? 'page' : 'false');
-  setText('page-title', devicesPage ? '采集设备' : '采集监控台');
+  $('nav-high-frequency').setAttribute('aria-current', competitorPage ? 'page' : 'false');
+  setText('page-title', competitorPage ? '高频采集' : devicesPage ? '采集设备' : '采集监控台');
   setText('finding', devicesPage ? '查看设备速度、心跳与运行状态，逐台启停采集。'
     : today ? `今日 ${digits(today.stations)} 个站点已有新数据，${digits(today.outstanding)} 个站点尚未入库。`
       : '百度与高德采集的今日覆盖、轮次和跨端补采情况。');
@@ -1299,6 +1543,10 @@ function render() {
   }
   if (ingestion?.unassignedStations) note += ` ${digits(ingestion.unassignedStations)} 个站点归属待核实，今日收到 ${digits(ingestion.unassigned.today.snapshots)} 条快照。`;
   if (ingestion && !ingestion.total) note += ' 未能核实两个平台均有唯一活动批次。';
+  if (competitorPage) {
+    renderCompetitorStatus();
+    note = '电桩状态每轮重采，分时电价可复用当日有效记录，仅有当前价格不计入。三端分开运行，在线表示近 3 分钟内连接过高频队列。';
+  }
   setText('data-note', note);
 }
 
@@ -1354,8 +1602,7 @@ $('auth-form').addEventListener('submit', async event => {
 });
 $('auth-dialog').addEventListener('close', () => { $('monitor-key').value = ''; });
 $('auth-cancel').addEventListener('click', () => $('auth-dialog').close());
-$('operator').addEventListener('click', () => {
-  if (!connected) return showAuth();
+function logout() {
   fetchNumber++;
   clearReviewSession();
   key = '';
@@ -1373,7 +1620,8 @@ $('operator').addEventListener('click', () => {
   interactionNotice = '';
   stopRequestId = null;
   render();
-});
+}
+$('operator').addEventListener('click', () => connected ? logout() : showAuth());
 $('refresh').addEventListener('click', () => refresh());
 $('review-start').addEventListener('click', () => {
   if ($('review-start').disabled || !outstandingSnapshot) return;
@@ -1540,5 +1788,6 @@ if (previewMode) request('').then(apply).catch(() => {
   render();
 });
 setInterval(updateHeartbeatAges, 1_000);
-setInterval(() => { if (!document.hidden) refresh(); }, 5_000);
+setInterval(updateRoundTimer, 1_000);
+setInterval(() => { if (!document.hidden) refresh({ automatic: true }); }, 5_000);
 if (!previewMode) showAuth();

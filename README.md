@@ -2,6 +2,8 @@
 
 通过 ADB + uiautomator2 自动化采集高德地图 App 中河南省重卡充电站的详情数据，并提供 RESTful API 供其他平台调用。
 
+**5 公里竞品高频采集**：[两仓取码、服务端部署、三端构建及验收说明](dev-docs/releases/20261222-high-frequency/README.md)。
+
 ## 功能概览
 
 ### 1. 数据采集 (`crawler.py`)

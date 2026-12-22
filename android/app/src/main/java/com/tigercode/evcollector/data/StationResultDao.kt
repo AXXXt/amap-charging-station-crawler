@@ -12,7 +12,7 @@ interface StationResultDao {
 
     @Query(
         """SELECT * FROM station_results
-           WHERE uploaded = 0 AND syncEligible = 1
+           WHERE uploaded = 0 AND syncEligible = 1 AND idempotencyKey NOT LIKE 'hf:%'
            ORDER BY createdAt ASC LIMIT 50"""
     )
     suspend fun pendingUploads(): List<StationResultEntity>
@@ -27,14 +27,14 @@ interface StationResultDao {
 
     @Query(
         """SELECT * FROM station_results
-           WHERE uploaded = 0 AND syncEligible = 1 AND createdAt >= :startedAt
+           WHERE uploaded = 0 AND syncEligible = 1 AND idempotencyKey NOT LIKE 'hf:%' AND createdAt >= :startedAt
            ORDER BY createdAt ASC LIMIT 50"""
     )
     suspend fun pendingUploadsSince(startedAt: Long): List<StationResultEntity>
 
     @Query(
         """SELECT * FROM station_results
-           WHERE uploaded = 0 AND syncEligible = 1
+           WHERE uploaded = 0 AND syncEligible = 1 AND idempotencyKey NOT LIKE 'hf:%'
              AND resultJson LIKE '%"remoteTaskId"%'
            ORDER BY createdAt ASC LIMIT 50"""
     )

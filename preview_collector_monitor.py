@@ -12,6 +12,7 @@ from fastapi.responses import RedirectResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 import api_server
+import collector_competitors
 import collector_monitor as monitor
 import collector_health
 import fleet_control
@@ -236,6 +237,15 @@ def snapshot(response: Response, demo: bool = False, outcome: Optional[str] = Qu
     monitor.attach_diagnostics(public_ingestion, operations)
     return {"ingestion": public_ingestion, "operations": operations, "deviceView": device_view,
             "preview": description, "stopDisabled": True}
+
+
+@app.get("/api/v1/collector-monitor/high-frequency")
+def competitors(response: Response, demo: bool = False):
+    response.headers["Cache-Control"] = "no-store"
+    if not demo:
+        return api_server._competitor_view()
+    # Demo mode never reads production history or writes operator exclusions.
+    return {**collector_competitors.grouped_stations({}), 'historyAvailable': False, 'checkedAt': int(time.time())}
 
 
 @app.get("/api/v1/collector-monitor/outstanding-stations")

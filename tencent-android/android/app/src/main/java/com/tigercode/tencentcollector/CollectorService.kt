@@ -135,9 +135,9 @@ class CollectorService : AccessibilityService(), Phone {
         }.apply()
     }
     /** No polling on startup. An empty remote queue must never fall back to a local batch. */
-    fun startTasks(activity: android.app.Activity) {
+    fun startTasks(activity: android.app.Activity, high: Boolean=false) {
         val intent=packageManager.getLaunchIntentForPackage(MAP) ?: error("找不到腾讯地图")
-        val client=TaskClient(this)
+        val client=TaskClient(this,high)
         if (!running.compareAndSet(false,true)) return
         stopped=false; prefix=""; progress="正在领取待补采站点…"
         Thread({
@@ -148,7 +148,23 @@ class CollectorService : AccessibilityService(), Phone {
                 checkRunning()
                 client.retryPending()
                 checkRunning()
-                var task=client.claim() ?: throw Halt("EMPTY","暂无待补采站点，未打开地图")
+                // Do not foreground a map just to poll. Stop and fleet fencing apply while idle too.
+                fun nextTask(): org.json.JSONObject? {
+                    while (true) {
+                        checkRunning()
+                        val next=try { client.claim() } catch (e:Halt) {
+                            if (!client.canRetryPoll() || e.status!="NETWORK") throw e
+                            progress="高频采集 · 网络异常，稍后重试"
+                            repeat(30) { checkRunning();Thread.sleep(500) }
+                            continue
+                        }
+                        if (!high || next!=null) return next
+                        prefix=""
+                        progress="高频采集 · 等待百度转入缺项，已处理 $finished 站"
+                        repeat(24) { checkRunning();Thread.sleep(500) }
+                    }
+                }
+                var task=nextTask() ?: throw Halt("EMPTY","暂无待补采站点，未打开地图")
                 remote=client
                 checkRunning()
                 val opened=CompletableFuture<Boolean>()
@@ -184,7 +200,7 @@ class CollectorService : AccessibilityService(), Phone {
                         File(folder,"task-${task.getLong("id")}/receipt.json").writeText(receipt.toString())
                         pause(Random.nextLong(2500,4500));foreground()
                         checkRunning()
-                        task=client.claim() ?: break
+                        task=nextTask() ?: break
                     }
                 }
                 progress="本次补采结束：处理 $finished 站，已齐全 $complete 站，仍缺 ${finished-complete} 站"

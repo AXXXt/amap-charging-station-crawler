@@ -314,3 +314,86 @@ test('Tencent recovery shows distinct names, missing fields, filters and clears 
   await app.ids.get('operator').dispatch('click');
   assert.equal(body.textContent, ''); assert.equal(filter.disabled, true);
 });
+
+test('high-frequency list: confirm the specific pair, exclude and restore, with no device commands', async () => {
+  const changes = [];
+  const station = { name: '重卡站乙', poiId: 'poi-b', distanceMeters: 910, review: '可能同站',
+    snapshot: { capturedAt: 1800000000, idle: 0, total: 16, platform: 'TENCENT', hasTariff: false } };
+  const app = createHarness({ hash: '#high-frequency', extraRoute(target, options, response) {
+    if (options.method === 'POST') {
+      assert.equal(target.pathname, '/api/v1/collector-monitor/high-frequency/exclusion');
+      changes.push(JSON.parse(options.body));
+      return response(200, changes.at(-1));
+    }
+    assert.equal(target.pathname, '/api/v1/collector-monitor/high-frequency');
+    const excluded = changes.at(-1)?.excluded;
+    return response(200, { radiusMeters: 5000, historyAvailable: true, checkedAt: 1800000001,
+      centers: [{ id: 'center-a', name: '自营站甲', competitors: excluded ? [] : [station], excluded: excluded ? [station] : [] }] });
+  } });
+  await app.login(); await new Promise(resolve => setImmediate(resolve));
+  const list = app.ids.get('competitor-list');
+  const remove = () => list.querySelector('.competitor-remove');
+  assert.equal(app.ids.get('overview-view').hidden, true);
+  assert.equal(app.ids.get('high-frequency-view').hidden, false);
+  assert.match(list.textContent, /自营站甲.*重卡站乙.*待核实.*0\.91 km.*0 \/ 16.*缺失.*腾讯/);
+  const firstButton = remove();
+  await app.refresh(); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(remove(), firstButton, 'Unchanged polls keep the focusable row');
+  await remove().dispatch('click');
+  assert.match(app.ids.get('competitor-description').textContent, /重卡站乙.*自营站甲/);
+  await app.ids.get('competitor-cancel').dispatch('click');
+  assert.equal(changes.length, 0);
+  await remove().dispatch('click');
+  await app.ids.get('competitor-confirm').dispatch('click');
+  assert.equal(remove(), null);
+  assert.match(list.textContent, /暂无竞品站点.*已删除 1 站/);
+  await list.querySelector('.competitor-restore').dispatch('click');
+  assert.deepEqual(changes, [true, false].map(excluded => ({ centerId: 'center-a', poiId: 'poi-b', excluded })));
+  assert.ok(remove());
+  await remove().dispatch('click');
+  await app.ids.get('operator').dispatch('click');
+  assert.equal(app.ids.get('competitor-dialog').open, false);
+  assert.equal(list.textContent, '');
+  assert.equal(app.posts.length, 0);
+});
+
+test('high-frequency list: expired login clears the roster and reopens login', async () => {
+  let expired = false;
+  const app = createHarness({ hash: '#high-frequency', extraRoute(target, options, response) {
+    return expired ? response(401, {}) : response(200, { radiusMeters: 5000, historyAvailable: false,
+      centers: [{ id: 'center-a', name: '自营站甲', competitors: [], excluded: [] }] });
+  } });
+  await app.login(); await new Promise(resolve => setImmediate(resolve));
+  assert.match(app.ids.get('competitor-status').textContent, /采集记录暂不可用/);
+  expired = true;
+  await app.refresh(); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(app.ids.get('auth-dialog').open, true);
+  assert.equal(app.ids.get('competitor-list').textContent, '');
+  assert.equal(app.ids.get('refresh').disabled, true);
+});
+
+test('high-frequency round: per-field sources, active handoff, timer, and no previous pile count', async () => {
+  const app = createHarness({ hash: '#high-frequency', extraRoute(target, options, response) {
+    const checkedAt = 1800000000;
+    return response(200, { checkedAt, radiusMeters: 5000, historyAvailable: true,
+      centers: [{ id: 'base', name: '自营站', excluded: [], competitors: [
+        { poiId: 'a', name: '第一站', distanceMeters: 700 },
+        { poiId: 'b', name: '第二站', distanceMeters: 800, snapshot: { idle: 91, total: 92 } },
+      ] }], round: { number: 6, startedAt: checkedAt - 600, nextAt: null, intervalSeconds: 1800,
+        online: { BAIDU: true, TENCENT: false, AMAP: true }, pendingWrites: 2,
+        jobs: { a: { status: 'COMPLETE', stage: null, piles: { idle: 0, total: 16, platform: 'TENCENT', at: checkedAt },
+          tariff: { reused: true, platform: 'BAIDU', at: checkedAt - 1000 },
+          attempts: [{ platform: 'BAIDU', at: checkedAt }, { platform: 'TENCENT', at: checkedAt }] },
+          b: { status: 'PENDING', stage: 'AMAP', attempts: [{ platform: 'TENCENT', outcome: 'OFFLINE', at: checkedAt }] } } } });
+  } });
+  await app.login(); await new Promise(resolve => setImmediate(resolve));
+  assert.match(app.ids.get('hf-progress').textContent, /第 6 轮.*已处理 1 \/ 2 站.*两项齐全 1 站/);
+  assert.match(app.ids.get('hf-workers').textContent, /百度 在线.*腾讯 未连接.*2 条回传待入库/);
+  assert.match(app.ids.get('hf-timer').textContent, /最早.*开始下一轮/);
+  const table = app.ids.get('competitor-list').textContent;
+  assert.match(table, /0 \/ 16.*腾讯.*当日复用.*百度.*两项齐全.*第二站.*待高德兜底.*腾讯未响应/);
+  assert.doesNotMatch(table, /91 \/ 92/);
+  await app.ids.get('operator').dispatch('click');
+  assert.equal(app.ids.get('hf-round').hidden, true);
+  assert.equal(app.ids.get('hf-progress').textContent, '');
+});

@@ -60,11 +60,13 @@ class SyncManager(
     private suspend fun runOnceAllowed(): SyncOutcome {
         return withContext(Dispatchers.IO) {
             val deviceCode = AppPreferences.deviceCode(context)
+            val highFrequency = AppPreferences.isHighFrequency(context)
             val nonformalMode = AppPreferences.isNonformalMode(context)
             val activationCode = AppPreferences.activationCode(context)
-            val priorityStationMode = !nonformalMode && AppPreferences.isMonitorMode(context) &&
+            val priorityStationMode = !highFrequency && !nonformalMode && AppPreferences.isMonitorMode(context) &&
                 AppPreferences.isPriorityStationMode(context)
             val collectionMode = when {
+                highFrequency -> "MONITOR_AMAP_HIGH_FREQUENCY"
                 nonformalMode -> "MONITOR_AMAP_NONFORMAL"
                 priorityStationMode -> "MONITOR_AMAP_MIN240_647"
                 AppPreferences.isMonitorMode(context) -> "MONITOR"
@@ -97,6 +99,10 @@ class SyncManager(
                     (registerResponse.priorityStationScopes?.get("AMAP_MIN240_647") ?: 0) <= 0
                 ) {
                     throw IllegalStateException("服务器尚未提供高德重点站点循环范围，请先更新服务器")
+                }
+                if (highFrequency && registerResponse.features?.get("highFrequency") != 1) {
+                    AppPreferences.setScanning(context, false)
+                    error("服务器未启用高频采集，请先升级服务端")
                 }
                 if (nonformalMode && registerResponse.features?.get("nonformalPileDetails") != 1) {
                     AppPreferences.setScanning(context, false)
@@ -135,7 +141,7 @@ class SyncManager(
                     }
                 }
                 failureTitle = "页面恢复失败"
-                engine.prepareForRemoteTask()
+                if (!highFrequency) engine.prepareForRemoteTask()
                 failureTitle = "同步失败"
                 // A stop racing the claim must still receive the token before cancellation.
                 currentCoroutineContext().ensureActive()
@@ -163,6 +169,14 @@ class SyncManager(
                 }
                 val task = claim.task
                 if (task == null) {
+                    if (highFrequency) {
+                        val reason = when (claim.reason) {
+                            "HF_PEER_BUSY" -> "同机另一采集端运行中，请先停止冲突端"
+                            "HF_EMPTY" -> "没有启用的竞品站点"
+                            else -> "高频采集 · 等待百度、腾讯转入的缺项"
+                        }
+                        return@withContext SyncOutcome.NoTask(reason)
+                    }
                     uploadPendingResults(
                         api = activeApi,
                         deviceCode = deviceCode,
@@ -196,6 +210,7 @@ class SyncManager(
                 )
                 leaseRenewJob = startLeaseRenewal(activeApi, deviceCode, collectionMode, task, leaseLost)
                 try {
+                    if (highFrequency) engine.prepareForRemoteTask()
                     failureTitle = "采集失败"
                     val taskStartedAt = System.currentTimeMillis()
                     // The fixed station entry always uses the existing detail flow,
@@ -527,7 +542,7 @@ class SyncManager(
                 } else {
                     val resultTaskId = embeddedTaskId(item.resultJson)
                     resultTaskId == taskId ||
-                        (resultTaskId.isBlank() &&
+                        (!taskId.startsWith("HF-") && resultTaskId.isBlank() &&
                             taskStartedAt != null && item.createdAt >= taskStartedAt)
                 }
             }

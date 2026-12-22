@@ -174,6 +174,11 @@ class AmapSliderRecoveryController(
     private var switchId: String? = null
 
     private suspend fun switchToBaidu() {
+        if (AppPreferences.isHighFrequency(context)) {
+            status("高德限频，高频采集已停止，不切换到普通采集", log = true)
+            AppPreferences.setScanning(context, false)
+            return
+        }
         val api = FleetControlClient.api(context)
         val control = FleetControlClient.control(context, api)
         if (!running()) return

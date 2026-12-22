@@ -29,7 +29,10 @@ fun recoveryPayload(result: JSONObject): JSONObject {
 }
 
 /** Single worker, single lease and a private one-entry outbox outside the export directory. */
-class TaskClient(context: Context) {
+class TaskClient(context: Context, private val high: Boolean=false) {
+    private val endpoint=if (high) "tencent/high-frequency" else "tencent"
+    private val pendingKey=if (high) "highPending" else "pending"
+    private val rootKey=pendingKey+"Root"
     companion object {
         fun validRoot(value: String) = runCatching {
             val u=URI(value)
@@ -50,7 +53,7 @@ class TaskClient(context: Context) {
     init { require(validRoot(root) && token.length>=32) { "请先配置任务服务" } }
 
     private fun post(op: String, body: JSONObject): JSONObject {
-        val conn=URI("$root/api/v1/tencent/$op").toURL().openConnection() as HttpsURLConnection
+        val conn=URI("$root/api/v1/$endpoint/$op").toURL().openConnection() as HttpsURLConnection
         try {
             conn.instanceFollowRedirects=false; conn.useCaches=false
             conn.connectTimeout=10000; conn.readTimeout=20000; conn.requestMethod="POST"; conn.doOutput=true
@@ -69,10 +72,16 @@ class TaskClient(context: Context) {
           catch (_: Exception) { throw Halt("NETWORK","连接任务服务失败，请检查地址及网络") }
         finally { conn.disconnect() }
     }
+    // Never automatically retry a manual (generation-less) start after a fleet stop.
+    fun canRetryPoll(): Boolean = high && generation != null
+
     fun claim(): JSONObject? {
         val response=post("claim",JSONObject().put("deviceId",deviceId).put("generation",generation))
         generation=response.getLong("generation")
         active=response.optJSONObject("task")
+        // Mark this lease in use before opening the map. A lost claim response is
+        // replayable, but a phone restart must not inspect an acknowledged task twice.
+        if (high && active!=null) post("renew",withLease())
         nextRenew=SystemClock.elapsedRealtime()+45000
         return active
     }
@@ -89,23 +98,25 @@ class TaskClient(context: Context) {
     }
     fun submit(result: JSONObject): JSONObject {
         val receipt=withLease(recoveryPayload(result))
-        check(prefs.edit().putString("pending",receipt.toString()).putString("pendingRoot",root).commit())
+        check(prefs.edit().putString(pendingKey,receipt.toString()).putString(rootKey,root).commit())
         active=null // only acknowledgement or a permanent rejection clears the outbox
         return checkNotNull(retryPending())
     }
     fun retryPending(): JSONObject? {
-        val pending=prefs.getString("pending",null) ?: return null
-        if (root!=prefs.getString("pendingRoot",null)) throw Halt("HOST","有待回传结果，请先恢复原服务地址")
+        val pending=prefs.getString(pendingKey,null) ?: return null
+        if (root!=prefs.getString(rootKey,null)) throw Halt("HOST","有待回传结果，请先恢复原服务地址")
         val ack=try { post("result", JSONObject(pending)) } catch (e: Halt) {
             if (e.status=="EXPIRED" || e.status=="INVALID") {
-                clearPending(); throw e
+                clearPending()
+                if (high && e.status=="EXPIRED" && generation==null) return null
+                throw e
             }
             throw Halt(e.status,"${e.message}。结果已暂存，下次开始时先重传")
         }
         clearPending()
         return ack
     }
-    private fun clearPending() { check(prefs.edit().remove("pending").remove("pendingRoot").commit()) }
+    private fun clearPending() { check(prefs.edit().remove(pendingKey).remove(rootKey).commit()) }
     fun releaseIfUnsubmitted() {
         if (active!=null) runCatching { post("release",withLease()) } // Server expiry also requeues a lost release.
     }

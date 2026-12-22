@@ -32,6 +32,8 @@ import priority_station_scopes
 import fleet_control
 import tencent_recovery
 import collector_monitor
+import collector_competitors
+import high_frequency
 import collector_health
 import collector_name_review
 import device_control
@@ -1310,6 +1312,8 @@ def init_mobile_db():
     conn.commit()
     fleet_control.init_schema(conn)
     collector_monitor.init_schema(conn)
+    collector_competitors.init_schema(conn)
+    high_frequency.init_schema(conn)
     collector_health.init_schema(conn)
     conn.commit()
     conn.close()
@@ -2037,6 +2041,13 @@ def _lease_reaper_loop():
                 _henan_mysql_reap_expired()
             except Exception as e:
                 print(f"  Henan MySQL lease reaper error: {e}", file=sys.stderr)
+        try:
+            with closing(mobile_conn()) as conn:
+                high_frequency.tick(conn, int(time.time()))
+                if high_frequency.flush(conn, site_exploration_bridge, int(time.time())):
+                    _expire_monitor_ingestion()
+        except Exception as error:
+            print(f"  High frequency queue retry: {type(error).__name__}", file=sys.stderr)
         time.sleep(MOBILE_LEASE_RECLAIM_SECONDS)
 
 
@@ -2099,7 +2110,7 @@ def mobile_register(request: MobileRegisterRequest):
         "heartbeatIntervalSeconds": 15,
         "taskPollIntervalSeconds": 5,
         "priorityStationScopes": priority_station_scopes.scope_counts(),
-        "features": {nonformal_collection.CAPABILITY: 1},
+        "features": {nonformal_collection.CAPABILITY: 1, "highFrequency": int(bool(site_exploration_bridge.enabled))},
     }
 
 
@@ -2213,6 +2224,9 @@ def _stop_collection_fleet(request_id, operator):
                         mysql.close()
                 if site_exploration_bridge.enabled and tencent_recovery.configured():
                     mysql_counts["tencent"] = tencent_recovery.release_all(site_exploration_bridge, int(time.time()))
+                released = high_frequency.stop(conn, int(time.time()))
+                if released:
+                    mysql_counts['highFrequency'] = released
                 return fleet_control.finish_stop(conn, request_id, mysql_counts, _mobile_utc())
             finally:
                 conn.close()
@@ -2226,6 +2240,10 @@ _monitor_ingestion_cache = None
 _monitor_cache_until = 0.0
 
 
+def _monitor_mysql_conn():
+    return pymysql.connect(**{**DB_CONFIG, "read_timeout": 8}, cursorclass=pymysql.cursors.DictCursor)
+
+
 def _monitor_ingestion():
     global _monitor_ingestion_cache, _monitor_cache_until
     with _monitor_ingestion_lock:
@@ -2234,7 +2252,7 @@ def _monitor_ingestion():
             if not _mysql_configured():
                 raise RuntimeError("MONITOR_MYSQL_NOT_CONFIGURED")
             _monitor_ingestion_cache = collector_monitor.read_ingestion(
-                lambda: pymysql.connect(**{**DB_CONFIG, "read_timeout": 8}, cursorclass=pymysql.cursors.DictCursor),
+                _monitor_mysql_conn,
                 site_exploration_bridge.dynamic_history_table, site_exploration_bridge.result_table,
             )
             _monitor_cache_until = time.monotonic() + 25
@@ -2299,6 +2317,44 @@ def collector_monitor_overview(
             "deviceView": collector_monitor.read_device_view(ingestion, operations, MOBILE_DB_PATH)}
 
 
+def _competitor_view():
+    try:
+        with closing(mobile_conn()) as conn:
+            current = high_frequency.view(conn, int(time.time()))
+        # Once started, show this round only. No MySQL lookups or old data in the live panel.
+        if current['number']:
+            return dict(collector_competitors.roster(MOBILE_DB_PATH), round=current,
+                        historyAvailable=True, checkedAt=int(time.time()))
+        data = collector_competitors.monitor_view(
+            MOBILE_DB_PATH, _monitor_mysql_conn if _mysql_configured() else None,
+            site_exploration_bridge.dynamic_history_table,
+        )
+        return dict(data, round=current)
+    except (OSError, sqlite3.Error, ValueError):
+        raise HTTPException(503, "COMPETITOR_ROSTER_UNAVAILABLE")
+
+
+@app.get("/api/v1/collector-monitor/high-frequency")
+def collector_monitor_competitors(response: Response, x_collector_monitor_key: Optional[str] = Header(None)):
+    _require_collector_monitor_key(x_collector_monitor_key)
+    response.headers["Cache-Control"] = "no-store"
+    return _competitor_view()
+
+
+@app.post("/api/v1/collector-monitor/high-frequency/exclusion")
+def collector_monitor_exclusion(request: collector_competitors.Exclusion, response: Response,
+                                x_collector_monitor_key: Optional[str] = Header(None)):
+    _require_collector_monitor_key(x_collector_monitor_key)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        with closing(mobile_conn()) as conn:
+            if not collector_competitors.set_exclusion(conn, request, high_frequency.roster_changed):
+                raise HTTPException(404, "COMPETITOR_PAIR_NOT_FOUND")
+    except (OSError, sqlite3.Error, ValueError):
+        raise HTTPException(503, "COMPETITOR_ROSTER_UNAVAILABLE")
+    return request
+
+
 @app.get("/api/v1/collector-monitor/tencent")
 def tencent_monitor(response: Response, x_collector_monitor_key: Optional[str] = Header(None),
                     status: Literal["", "PENDING", "RUNNING", "COMPLETE", "PARTIAL", "FAILED", "COVERED"] = Query(""),
@@ -2311,6 +2367,30 @@ def tencent_monitor(response: Response, x_collector_monitor_key: Optional[str] =
         return tencent_recovery.report(site_exploration_bridge, int(time.time()), status, page)
     except pymysql.MySQLError:
         raise HTTPException(503, "TENCENT_QUEUE_UNAVAILABLE")
+
+
+@app.post("/api/v1/tencent/high-frequency/{op}")
+def tencent_high_frequency(op: Literal["claim", "renew", "release", "result"], request: tencent_recovery.Request,
+                           response: Response, authorization: Optional[str] = Header(None)):
+    tencent_recovery.authorize(authorization)
+    response.headers["Cache-Control"] = "no-store"
+    if not site_exploration_bridge.enabled:
+        raise HTTPException(503, 'TENCENT_DISABLED')
+    try:
+        with fleet_control.dispatch_guard(MOBILE_DB_PATH), closing(mobile_conn()) as conn:
+            generation, released = conn.execute('SELECT generation,release_complete FROM fleet_control WHERE id=1').fetchone()
+            manual = op == 'claim' and request.generation is None
+            if not released or not manual and request.generation != generation:
+                raise HTTPException(409, 'FLEET_STOPPED')
+            now = int(time.time())
+            if op == 'claim':
+                reply = high_frequency.claim(conn, 'TENCENT', request.deviceId, now)
+            else:
+                reply = high_frequency.action(conn, 'TENCENT', request.deviceId, request.taskId,
+                                              request.leaseToken, op, now, request)
+            return dict(reply, generation=generation)
+    except sqlite3.Error:
+        raise HTTPException(503, 'HF_QUEUE_UNAVAILABLE')
 
 
 @app.post("/api/v1/tencent/{op}")
@@ -2565,6 +2645,7 @@ def collector_monitor_device_command(device_id: str, request: MonitorDeviceComma
 
 
 def _release_device_tasks(conn, command):
+    high_frequency.stop(conn, int(time.time()), command['device_id'])
     if _mysql_configured():
         with closing(_henan_mysql_conn()) as mysql:
             counts = device_control.release_mysql_leases(
@@ -2913,6 +2994,18 @@ def mobile_claim_task(
 
 def _mobile_claim_allowed(request, device):
     mode = request.mode.strip().upper()
+    if mode in high_frequency.MODES:
+        if not site_exploration_bridge.enabled:
+            raise HTTPException(503, 'HF_DISABLED')
+        platform = high_frequency.MODES[mode]
+        if collector_monitor.device_platform(device) != platform:
+            raise HTTPException(403, 'HF_PLATFORM_MISMATCH')
+        with closing(mobile_conn()) as conn:
+            result = high_frequency.claim(conn, platform, device['id'], int(time.time()))
+        if result['task']:
+            _update_monitor_device_task(device['id'], result['task']['id'], 'RUNNING', 'CLAIMED')
+            result['task'] = _with_daily_tariff(result['task'], platform)
+        return result
     if mode.startswith("MONITOR"):
         scope_key = nonformal_collection.MODES.get(mode) or priority_station_scopes.SCOPE_MODES.get(mode, "")
         if mode != "MONITOR" and not scope_key:
@@ -3127,6 +3220,14 @@ def _mobile_claim_allowed(request, device):
     return {"task": _with_daily_tariff(_mobile_task_payload(claimed), collector), "reason": claim_reason}
 
 
+def _hf_mobile_action(device, request, task_id, op):
+    platform = collector_monitor.device_platform(device)
+    if high_frequency.MODES.get(request.mode.strip().upper()) != platform or not platform:
+        raise HTTPException(403, 'HF_PLATFORM_MISMATCH')
+    with closing(mobile_conn()) as conn:
+        return high_frequency.action(conn, platform, device['id'], task_id, request.leaseToken, op, int(time.time()))
+
+
 @app.post("/api/v1/device-tasks/{task_id}/ack")
 def mobile_ack_task(
     task_id: str,
@@ -3135,6 +3236,8 @@ def mobile_ack_task(
 ):
     device = _require_mobile_device(authorization)
     _validate_device_code(device, request.deviceCode)
+    if task_id.startswith('HF-'):
+        return _hf_mobile_action(device, request, task_id, 'ack')
     if request.mode.strip().upper().startswith("MONITOR"):
         try:
             task = monitor_scheduler.ack(DB_CONFIG, task_id, device["id"], request.leaseToken)
@@ -3233,6 +3336,8 @@ def mobile_progress_task(
 ):
     device = _require_mobile_device(authorization)
     _validate_device_code(device, request.deviceCode)
+    if task_id.startswith('HF-'):
+        return _hf_mobile_action(device, request, task_id, 'progress')
     if request.mode.strip().upper().startswith("MONITOR"):
         try:
             task = monitor_scheduler.progress(
@@ -3320,6 +3425,8 @@ def mobile_complete_task(
 ):
     device = _require_mobile_device(authorization)
     _validate_device_code(device, request.deviceCode)
+    if task_id.startswith('HF-'):
+        return _hf_mobile_action(device, request, task_id, 'complete')
     if request.mode.strip().upper().startswith("MONITOR"):
         try:
             task = monitor_scheduler.complete(
@@ -3429,6 +3536,8 @@ def mobile_release_task(
 ):
     device = _require_mobile_device(authorization)
     _validate_device_code(device, request.deviceCode)
+    if task_id.startswith('HF-'):
+        return _hf_mobile_action(device, request, task_id, 'release')
     if not request.mode.strip().upper().startswith("MONITOR"):
         raise HTTPException(400, detail="TASK_RELEASE_MODE_UNSUPPORTED")
     try:
@@ -3449,6 +3558,8 @@ def mobile_fail_task(
 ):
     device = _require_mobile_device(authorization)
     _validate_device_code(device, request.deviceCode)
+    if task_id.startswith('HF-'):
+        return _hf_mobile_action(device, request, task_id, 'fail')
     if request.mode.strip().upper().startswith("MONITOR"):
         try:
             task = monitor_scheduler.fail(
@@ -3671,6 +3782,15 @@ def mobile_upload_observations(
 ):
     device = _require_mobile_device(authorization)
     _validate_device_code(device, request.deviceCode)
+    if any(str(item.get('taskId') or device['current_task_id'] or '').startswith('HF-') for item in request.observations):
+        if len(request.observations) != 1:
+            raise HTTPException(422, 'HF_SINGLE_STATION_ONLY')
+        item = request.observations[0]
+        if item.get('deviceId') not in (device['device_code'], device['id']):
+            raise HTTPException(403, 'HF_DEVICE_MISMATCH')
+        with closing(mobile_conn()) as conn:
+            return high_frequency.upload(conn, collector_monitor.device_platform(device), device['id'],
+                                         request.leaseToken, item, _normalize_payload(item.get('payload')), int(time.time()))
     now = _mobile_utc()
     now_value = datetime.now(timezone.utc)
     conn = mobile_conn()

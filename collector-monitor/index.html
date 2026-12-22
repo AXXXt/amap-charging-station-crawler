@@ -16,6 +16,7 @@
       <nav class="main-nav" aria-label="监控台导航">
         <a id="nav-overview" href="#overview" aria-current="page">采集总览</a>
         <a id="nav-devices" href="#devices">采集设备<span id="alert-count" hidden></span></a>
+        <a id="nav-high-frequency" href="#high-frequency">高频采集</a>
       </nav>
       <div class="toolbar">
         <button class="operator-button" id="operator" type="button">监控登录</button>
@@ -225,6 +226,15 @@
         <div id="device-foot" class="panel-foot">百度开始设备调度，高德开始重点站点详情采集。速度按实际入库快照折算。</div>
       </div>
     </section>
+    <section id="high-frequency-view" hidden aria-labelledby="page-title">
+      <p id="competitor-status" class="notice" role="status" hidden></p>
+      <section id="hf-round" class="panel digits" aria-label="高频轮次" hidden>
+        <div class="hf-summary"><h2 id="hf-progress"></h2><span id="hf-timer"></span></div>
+        <div id="hf-workers"></div>
+      </section>
+      <div id="competitor-list"></div>
+    </section>
+
     <section id="outstanding-view" hidden aria-labelledby="outstanding-title">
       <a class="back-link text-link" href="#overview">← 返回采集总览</a>
       <div class="panel outstanding-panel">
@@ -297,6 +307,13 @@
       <p class="form-error" id="auth-error" role="alert" hidden></p>
       <div class="dialog-actions"><button id="auth-cancel" type="button">取消</button><button type="submit" id="auth-submit" class="primary-button">登录</button></div>
     </form>
+  </dialog>
+
+  <dialog id="competitor-dialog" aria-labelledby="competitor-title" aria-describedby="competitor-description competitor-impact">
+    <h2 id="competitor-title">删除竞品站点？</h2>
+    <p id="competitor-description"></p>
+    <p id="competitor-impact">只从当前自营站的名单中删除，不影响其他自营站、普通采集或历史记录。已领取的任务允许完成，未领取的不再派发。可在「已删除」中恢复，下一轮生效。</p>
+    <div class="dialog-actions"><button id="competitor-cancel" type="button" autofocus>取消</button><button id="competitor-confirm" class="stop-button" type="button">确认删除</button></div>
   </dialog>
 
   <dialog id="review-dialog" aria-labelledby="review-title" aria-describedby="review-description">

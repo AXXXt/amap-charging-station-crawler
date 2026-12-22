@@ -12,6 +12,7 @@ __pycache__/
 *.json
 !batch_test_result.json
 !config/priority_station_scopes.json
+!config/high_frequency_stations.json
 data/*.db
 data/*.pid
 logs/

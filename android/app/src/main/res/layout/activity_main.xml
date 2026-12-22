@@ -146,6 +146,13 @@
             android:text="开始设备调度" />
 
         <Button
+            android:id="@+id/start_high_frequency_button"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="高频采集 · 5公里竞品（高德兜底）" />
+
+        <Button
             android:id="@+id/start_nonformal_collect_button"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

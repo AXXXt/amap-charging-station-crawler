@@ -1787,7 +1787,7 @@ class CollectionEngine(
         // The engine builds a durable outbox record here. The authoritative
         // task lease lives on the server, so this synthetic local entity must
         // not be treated as a locally claimed task.
-        repository.saveResult(task, resultJson, markLocalTaskSucceeded = false)
+        repository.saveResult(task, resultJson, markLocalTaskSucceeded = false, remoteTaskId = remoteTaskId)
     }
 
     private suspend fun collectNonformalPileDetails(

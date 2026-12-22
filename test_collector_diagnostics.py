@@ -134,6 +134,13 @@ class DeviceProgress(unittest.TestCase):
         monitor.record_task_step(self.conn,'d','t','PRICE',NOW-1)
         self.assertIsNone(monitor.device_diagnostic(device(),self.ingestion(),NOW))
 
+    def test_high_frequency_standby_does_not_trigger_formal_stall_or_restart(self):
+        d = self.device(collectionMode='HIGH_FREQUENCY')
+        data = {**self.ingestion(), 'queues': {'BAIDU': {'remaining': 3, 'estimate': 4}}}
+        monitor.attach_diagnostics(data, {'devices': [d], 'checkedAt': NOW})
+        self.assertIsNone(d['diagnostic'])
+        self.assertEqual('UNKNOWN', data['queues']['BAIDU']['estimateState'])
+
     def test_waiting_needs_eight_minutes_and_unavailable_devices_suppress_eta(self):
         self.assertIsNone(monitor.device_diagnostic(self.device(),self.ingestion(ready=NOW-479),NOW))
         self.assertEqual('WAIT_CLAIM',monitor.device_diagnostic(self.device(),self.ingestion(ready=NOW-480),NOW)['step'])

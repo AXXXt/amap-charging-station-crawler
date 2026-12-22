@@ -3,6 +3,7 @@ package com.tigercode.evcollector.core
 import com.tigercode.evcollector.core.engine.StationCardCapturePolicy
 import com.tigercode.evcollector.core.engine.StationMatcher
 import com.tigercode.evcollector.core.model.NodeSnapshot
+import com.tigercode.evcollector.core.parser.StationDetailScope
 import com.tigercode.evcollector.core.parser.XmlSnapshotParser
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -28,6 +29,49 @@ class StationNameAliasMatchingTest {
     private fun snapshot(vararg cards: String): NodeSnapshot =
         root("""<hierarchy bounds="[0,0][1080,2280]">${cards.joinToString("")}</hierarchy>""")
     private fun captured(): NodeSnapshot = root(checkNotNull(javaClass.getResource("/amap/jinrong-tower-search.xml")).readText())
+
+    private val truckTask = "金冠智充·鑫创重卡充电站"
+    private val truckTitle = "金冠智充充电站(鑫创重卡充电站)"
+    private val truckArea = "许昌市禹州市"
+    private val truckAddress = "河南省 许昌市 禹州市 南环路东段"
+
+    @Test fun truckAliasWorksInBothListsAndFollowsTheSiteNotItsRank() {
+        val valid = card(truckTitle, truckAddress, 850)
+        val rows = snapshot(card(truckTitle.replace("鑫创", "鑫程瑞"), truckAddress), valid)
+        for (match in listOf(StationMatcher.bestMatch(rows, truckTask, truckArea),
+            StationMatcher.bestSuggestionMatch(rows, truckTask, truckArea))) {
+            assertEquals(1050, checkNotNull(match).centerY)
+            assertTrue(match.isNameAlias)
+            assertEquals(truckTitle, match.detailStationName(truckTask))
+        }
+        val exact = snapshot(card(truckTitle, truckAddress), card(truckTask, truckAddress, 850))
+        assertEquals(truckTask, StationMatcher.bestMatch(exact, truckTask, truckArea)?.description)
+        assertEquals(truckTask, StationMatcher.bestSuggestionMatch(exact, truckTask, truckArea)?.description)
+    }
+
+    @Test fun truckAliasRejectsAmbiguityAndCannotBorrowTheNextRowsCounty() {
+        val other = card(truckTitle.replace("鑫创", "鑫程瑞"), truckAddress, 850)
+        for (rows in listOf(
+            snapshot(card(truckTitle, ""), other),
+            snapshot(card(truckTitle, truckAddress.replace("禹州市", "长葛市")), other),
+            snapshot(card(truckTitle, truckAddress), card(truckTitle, truckAddress, 850)),
+        )) {
+            assertNull(StationMatcher.bestMatch(rows, truckTask, truckArea))
+            assertNull(StationMatcher.bestSuggestionMatch(rows, truckTask, truckArea))
+        }
+        assertNull(StationMatcher.bestMatch(snapshot(card(truckTitle, truckAddress)), truckTask))
+    }
+
+    @Test fun truckDetailMayReturnToFlatTitleButRecommendationsCannotProveTheSite() {
+        val info = """<node text="电站信息" /><node text="营业时间" /><node text="24小时营业" /><node text="1.10元/度" />"""
+        val actual = """<node text="$truckTask" />"""
+        assertNotNull(StationCardCapturePolicy.read(snapshot(actual, info), truckTitle))
+        assertTrue(StationDetailScope.hasSiteTitle(snapshot(actual, info), truckTitle, truckArea))
+        val otherCounty = """<node text="河南省许昌市长葛市南环路东段" />"""
+        assertFalse(StationDetailScope.hasSiteTitle(snapshot(actual, otherCounty, info), truckTitle, truckArea))
+        assertNull(StationCardCapturePolicy.read(snapshot(info, """<node text="相似服务推荐" />""", actual), truckTitle))
+        assertNull(StationCardCapturePolicy.read(snapshot(actual.replace("鑫创", "鑫程瑞"), info), truckTitle))
+    }
 
     @Test
     fun capturedPhoneScreenMatchesFirstCardWithAddressBackedAlias() {

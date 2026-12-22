@@ -31,6 +31,8 @@ import com.tigercode.evcollector.core.parser.PageAssessor
 import com.tigercode.evcollector.core.parser.PriceDetailParser
 import com.tigercode.evcollector.core.parser.ResultMerger
 import com.tigercode.evcollector.core.parser.SearchListSnapshotParser
+import com.tigercode.evcollector.core.parser.ChargingStationAlias
+import com.tigercode.evcollector.core.parser.StationDetailScope
 import com.tigercode.evcollector.core.parser.StationNameNormalizer
 import com.tigercode.evcollector.data.CollectorRepository
 import com.tigercode.evcollector.data.ScanTaskEntity
@@ -438,11 +440,14 @@ class CollectionEngine(
         remoteTaskId: String = "",
         dailyTariff: DailyTariffCache? = null,
         requirePileDetails: Boolean = false,
+        city: String = "",
+        district: String = "",
     ): StationDetail? = runMutex.withLock {
         withContext(Dispatchers.Main.immediate) {
             stopRequested = false
             collectedCount = 0
             val requestedName = stationName.trim()
+            val matchAddress = ChargingStationAlias.matchAddress(address, city, district)
             beginVerificationStation(requestedName)
             require(requestedName.isNotBlank()) { "站点名称不能为空" }
             awaitReadyForNextTask()
@@ -462,7 +467,7 @@ class CollectionEngine(
             if (!openSearchViaSearchBar(service, requestedName)) {
                 service.openAmapSearch(requestedName)
             }
-            val initialSnapshot = waitForSearchResults(service, requestedName)
+            val initialSnapshot = waitForSearchResults(service, requestedName, matchAddress)
             if (initialSnapshot == null) {
                 if (stopRequested) {
                     emit(CollectionState.STOPPED, "搜索未完成，停止本次采集", 0, requestedName)
@@ -489,7 +494,7 @@ class CollectionEngine(
                 checkPageRisk(snapshot)
                 if (stopRequested) break
 
-                val match = StationMatcher.bestMatch(snapshot, requestedName, address)
+                val match = StationMatcher.bestMatch(snapshot, requestedName, matchAddress)
                 if (match != null) {
                     if (match.isNameAlias) {
                         AppPreferences.appendLog(context, "站名兼容匹配（行政区与站点标识一致）: $requestedName → ${match.description}")
@@ -516,6 +521,7 @@ class CollectionEngine(
                         dailyTariff = if (requirePileDetails) null else dailyTariff,
                         requirePileDetails = requirePileDetails,
                         detailStationName = match.detailStationName(requestedName),
+                        matchAddress = matchAddress,
                     )
                     break
                 }
@@ -548,12 +554,12 @@ class CollectionEngine(
                 )
                 if (!scrolled) {
                     recoverSearchResults(service, requestedName)
-                    snapshot = waitForSearchResults(service, requestedName) ?: break
+                    snapshot = waitForSearchResults(service, requestedName, matchAddress) ?: break
                     continue
                 }
                 scrollAttempts += 1
                 snapshot = waitForPage(7000, 600) { root ->
-                    isConfirmedSearchResults(root, requestedName) ||
+                    isConfirmedSearchResults(root, requestedName, matchAddress) ||
                         PageAssessor.assess(root).kind == PageKind.POPUP
                 } ?: break
             }
@@ -568,6 +574,7 @@ class CollectionEngine(
                 // 原站名，不清空重输；联想列表命中后进入详情采集桩详情）。
                 val fallbackDetail = runSuggestionFallback(
                     service = service,
+                    matchAddress = matchAddress,
                     requestedName = requestedName,
                     stationId = stationId,
                     address = address,
@@ -607,11 +614,14 @@ class CollectionEngine(
         latitude: Double?,
         longitude: Double?,
         remoteTaskId: String = "",
+        city: String = "",
+        district: String = "",
     ): StationDetail? = runMutex.withLock {
         withContext(Dispatchers.Main.immediate) {
             stopRequested = false
             collectedCount = 0
             val requestedName = stationName.trim()
+            val matchAddress = ChargingStationAlias.matchAddress(address, city, district)
             beginVerificationStation(requestedName)
             require(requestedName.isNotBlank()) { "站点名称不能为空" }
             if (StationNameNormalizer.isGenericStationName(requestedName)) {
@@ -630,7 +640,7 @@ class CollectionEngine(
             if (!openSearchViaSearchBar(service, requestedName)) {
                 service.openAmapSearch(requestedName)
             }
-            var snapshot = waitForSearchResults(service, requestedName) ?: throw IllegalStateException(
+            var snapshot = waitForSearchResults(service, requestedName, matchAddress) ?: throw IllegalStateException(
                 "高德地图搜索页打开失败: $requestedName"
             )
             var matched = false
@@ -649,7 +659,7 @@ class CollectionEngine(
                 checkPageRisk(snapshot)
                 if (stopRequested) break
 
-                val match = StationMatcher.bestMatch(snapshot, requestedName, address)
+                val match = StationMatcher.bestMatch(snapshot, requestedName, matchAddress)
                 if (match != null) {
                     matched = true
                     val card = StationCandidate(
@@ -699,7 +709,7 @@ class CollectionEngine(
                 if (!scrollResultsDown(service, snapshot, requestedName, conservative = false)) break
                 scrollAttempts += 1
                 snapshot = waitForPage(7000, 600) { root ->
-                    isConfirmedSearchResults(root, requestedName) ||
+                    isConfirmedSearchResults(root, requestedName, matchAddress) ||
                         PageAssessor.assess(root).kind == PageKind.POPUP
                 } ?: break
             }
@@ -711,6 +721,7 @@ class CollectionEngine(
             } else {
                 val fallbackDetail = runSuggestionFallback(
                     service = service,
+                    matchAddress = matchAddress,
                     requestedName = requestedName,
                     stationId = stationId,
                     address = address,
@@ -732,6 +743,7 @@ class CollectionEngine(
 
     private suspend fun runSuggestionFallback(
         service: ChargingAccessibilityService,
+        matchAddress: String,
         requestedName: String,
         stationId: String,
         address: String,
@@ -754,14 +766,14 @@ class CollectionEngine(
         }
 
         AppPreferences.appendLog(context, "等待联想列表(最多20秒): $requestedName")
-        val suggestionSnapshot = waitForSuggestionList(service, requestedName, expectedAddress = address) ?: run {
+        val suggestionSnapshot = waitForSuggestionList(service, requestedName, expectedAddress = matchAddress) ?: run {
             AppPreferences.appendLog(
                 context,
                 "联想搜索已输入但联想列表未出现，释放任务重试: $requestedName",
             )
             throw SuggestionSearchNotStartedException(requestedName, "SUGGESTION_LIST_MISSING")
         }
-        val suggestionMatch = StationMatcher.bestSuggestionMatch(suggestionSnapshot, requestedName, address)
+        val suggestionMatch = StationMatcher.bestSuggestionMatch(suggestionSnapshot, requestedName, matchAddress)
         if (suggestionMatch == null) {
             AppPreferences.appendLog(context, "联想列表已出现但没有匹配项，确认 NO_MATCH: $requestedName")
             return null
@@ -772,7 +784,7 @@ class CollectionEngine(
         }
         var detailSnapshot = try {
             openMatchedStationDetail(
-                service, detailName, address, requestedName, allowSuggestions = true,
+                service, detailName, matchAddress, requestedName, allowSuggestions = true, entryName = requestedName,
             ) ?: run {
                 AppPreferences.appendLog(context, "联想入口补点后仍未确认详情: $requestedName")
                 return null
@@ -979,7 +991,7 @@ class CollectionEngine(
         val target = StationNameNormalizer.normalize(requestedName)
         if (target.isEmpty()) return false
         val page = StationNameNormalizer.normalize(collectPageText(root))
-        if (target in page) return true
+        if (target in page || StationDetailScope.hasSiteTitle(root, requestedName)) return true
         val prefix = target.take(minOf(12, target.length))
         return prefix.length >= 6 && prefix in page
     }
@@ -1003,7 +1015,7 @@ class CollectionEngine(
         listQuery: String,
         allowSuggestions: Boolean,
     ): StationDetailEntryTarget? {
-        if (isConfirmedSearchResults(root, listQuery)) {
+        if (isConfirmedSearchResults(root, listQuery, address)) {
             return StationMatcher.bestMatch(root, stationName, address)?.let {
                 StationDetailEntryTarget(it, isSuggestion = false)
             }
@@ -1161,9 +1173,11 @@ class CollectionEngine(
         address: String,
         listQuery: String,
         allowSuggestions: Boolean = false,
+        entryName: String = stationName,
     ): NodeSnapshot? {
+        val verifiedAddress = address.takeIf { entryName != stationName && ChargingStationAlias.sameSite(entryName, stationName) }
         emit(CollectionState.SCANNING_RESULTS, "等待搜索列表及目标站点加载: $stationName", collectedCount, stationName)
-        if (waitForStableStationList(service, stationName, address, listQuery, allowSuggestions, 15000L) == null) {
+        if (waitForStableStationList(service, entryName, address, listQuery, allowSuggestions, 15000L) == null) {
             if (!stopRequested) {
                 AppPreferences.appendLog(context, "未确认列表中的匹配站点，取消详情点击: $stationName")
             }
@@ -1174,15 +1188,17 @@ class CollectionEngine(
         for (attempt in 0..2) {
             if (stopRequested || !awaitDetailEntryPermit(stationName)) return null
             val target = waitForStableStationList(
-                service, stationName, address, listQuery, allowSuggestions, 4000L,
+                service, entryName, address, listQuery, allowSuggestions, 4000L,
             )
             if (target == null) {
                 // The page may have changed during the pacing wait. Do not
                 // dispatch a list click onto a loading detail page.
                 val changed = waitForFreshStationDetail(service, stationName, 10000L)
-                return finishStationDetailEntry(service, stationName, changed)
+                return finishStationDetailEntry(service, stationName, changed, verifiedAddress)
             }
             if (stopRequested) return null
+            // Recheck the task identity and location, not just the previous row's now-exact label.
+            if (target.match.detailStationName(entryName) != stationName) return null
             val action = if (attempt == 0) "列表已确认，点击进入详情" else "仍在列表，重新匹配后补点第${attempt}次"
             emit(CollectionState.OPENING_DETAIL, "$action: $stationName", collectedCount, stationName)
             val clicked = service.clickAt(target.match.centerX, target.match.centerY)
@@ -1191,19 +1207,19 @@ class CollectionEngine(
                 "$action，派发=$clicked，联想=${target.isSuggestion}，坐标=${target.match.centerX},${target.match.centerY}: $stationName",
             )
             var opened = waitForFreshStationDetail(service, stationName, if (attempt == 2) 14000L else 6000L)
-            if (opened != null) return finishStationDetailEntry(service, stationName, opened)
+            if (opened != null) return finishStationDetailEntry(service, stationName, opened, verifiedAddress)
             if (stopRequested) return null
 
             val latest = service.freshSnapshot()
             if (latest != null) checkPageRisk(latest)
             if (stopRequested) return null
             val stillOnList = latest != null &&
-                matchStationDetailEntry(latest, stationName, address, listQuery, allowSuggestions) != null
+                matchStationDetailEntry(latest, entryName, address, listQuery, allowSuggestions) != null
             if (!stillOnList) {
                 // No list is visible: give the detail time to render, with no
                 // extra click that could hit an unrelated control.
                 opened = waitForFreshStationDetail(service, stationName, 8000L)
-                return finishStationDetailEntry(service, stationName, opened)
+                return finishStationDetailEntry(service, stationName, opened, verifiedAddress)
             }
             if (attempt < 2) {
                 AppPreferences.appendLog(context, "点击后确认仍在列表，准备重新定位补点: $stationName")
@@ -1217,6 +1233,7 @@ class CollectionEngine(
         service: ChargingAccessibilityService,
         stationName: String,
         snapshot: NodeSnapshot?,
+        verifiedAddress: String?,
     ): NodeSnapshot? {
         if (snapshot == null || stopRequested) return null
         val detail = if (isNetworkErrorPage(snapshot)) {
@@ -1225,6 +1242,7 @@ class CollectionEngine(
             snapshot
         }
         if (detail == null || stopRequested || !isConfirmedStationDetail(detail, stationName)) return null
+        if (verifiedAddress != null && !StationDetailScope.hasSiteTitle(detail, stationName, verifiedAddress)) return null
         AppPreferences.appendLog(context, "已确认进入目标详情页: $stationName")
         return detail
     }
@@ -1238,10 +1256,11 @@ class CollectionEngine(
         remoteTaskId: String = "",
         dailyTariff: DailyTariffCache? = null,
         detailStationName: String = card.name,
+        matchAddress: String = card.address,
         requirePileDetails: Boolean = false,
     ): StationDetail? {
         if (verificationStation != card.name) beginVerificationStation(card.name)
-        var detailSnapshot = openMatchedStationDetail(service, detailStationName, card.address, query) ?: run {
+        var detailSnapshot = openMatchedStationDetail(service, detailStationName, matchAddress, query, entryName = card.name) ?: run {
             if (!stopRequested) {
                 emit(CollectionState.ERROR, "未能确认目标站点详情: ${card.name}", collectedCount, card.name)
             }
@@ -2124,6 +2143,7 @@ class CollectionEngine(
     private suspend fun waitForSearchResults(
         service: ChargingAccessibilityService,
         query: String,
+        expectedAddress: String = "",
     ): NodeSnapshot? {
         repeat(2) { attempt ->
             if (attempt > 0) {
@@ -2133,13 +2153,13 @@ class CollectionEngine(
                 recoverSearchResults(service, query)
             }
             var snapshot = waitForPage(15000, 850) { root ->
-                isConfirmedSearchResults(root, query) ||
+                isConfirmedSearchResults(root, query, expectedAddress) ||
                     PageAssessor.assess(root).kind == PageKind.POPUP
             }
             if (snapshot != null && PageAssessor.assess(snapshot).kind == PageKind.POPUP) {
                 dismissPopup(service)
                 snapshot = waitForPage(12000, 800) { root ->
-                    isConfirmedSearchResults(root, query)
+                    isConfirmedSearchResults(root, query, expectedAddress)
                 }
             }
             if (snapshot != null) return snapshot
@@ -2389,8 +2409,8 @@ class CollectionEngine(
                 "actual=${root?.let(::searchBoxQuery)} expected=$query")
     }
 
-    private fun isConfirmedSearchResults(root: NodeSnapshot, query: String): Boolean =
-        SearchEntryPolicy.isConfirmedSearchResults(root, query)
+    private fun isConfirmedSearchResults(root: NodeSnapshot, query: String, expectedAddress: String = ""): Boolean =
+        SearchEntryPolicy.isConfirmedSearchResults(root, query, expectedAddress)
 
     private fun hasFocusedSearchInput(root: NodeSnapshot): Boolean =
         SearchEntryPolicy.hasFocusedSearchInput(root)

@@ -37,7 +37,7 @@ object PageAssessor {
                 val normalized = StationNameNormalizer.normalize(value)
                 expectedName.isNotEmpty() && normalized.length >= 4 &&
                     (expectedName in normalized || normalized in expectedName)
-            }
+            } || StationDetailScope.hasSiteTitle(root, expectedStation)
         } else {
             false
         }

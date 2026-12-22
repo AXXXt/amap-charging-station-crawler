@@ -75,8 +75,8 @@ object SearchEntryPolicy {
     fun hasQueryEditor(root: NodeSnapshot, query: String): Boolean =
         searchEditor(root) != null && queryMatches(root, query)
 
-    fun isConfirmedSearchResults(root: NodeSnapshot, query: String): Boolean =
+    fun isConfirmedSearchResults(root: NodeSnapshot, query: String, expectedAddress: String = ""): Boolean =
         PageAssessor.assess(root).kind == PageKind.SEARCH_RESULTS &&
             !hasFocusedSearchInput(root) &&
-            (queryMatches(root, query) || StationMatcher.bestMatch(root, query) != null)
+            (queryMatches(root, query) || StationMatcher.bestMatch(root, query, expectedAddress) != null)
 }

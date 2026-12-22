@@ -2,6 +2,7 @@ package com.tigercode.evcollector.core.engine
 
 import com.tigercode.evcollector.core.model.NodeSnapshot
 import com.tigercode.evcollector.core.model.StationCandidate
+import com.tigercode.evcollector.core.parser.ChargingStationAlias
 import com.tigercode.evcollector.core.parser.StationNameNormalizer
 
 data class StationMatch(
@@ -40,6 +41,7 @@ object StationMatcher {
 
     private const val MIN_PARTIAL_MATCH_LENGTH = 6
     private const val NAME_ALIAS_SCORE = 600
+    private const val SITE_ALIAS_SCORE = 960
 
     fun listViewport(root: NodeSnapshot): com.tigercode.evcollector.core.model.Rect? {
         var best: NodeSnapshot? = null
@@ -132,6 +134,7 @@ object StationMatcher {
         val addressShingles = addressShingles(expectedAddress)
         var best: StationMatch? = null
         var bestRank = Long.MIN_VALUE
+        val aliasRows = mutableSetOf<Pair<Int, Int>>()
 
         fun walk(node: NodeSnapshot) {
             if (node.clickable) {
@@ -148,8 +151,9 @@ object StationMatcher {
                             centerY = node.bounds.centerY,
                             description = label,
                             values = listOf(values),
-                            isNameAlias = score == NAME_ALIAS_SCORE,
+                            isNameAlias = score == NAME_ALIAS_SCORE || score == SITE_ALIAS_SCORE,
                         )
+                        if (score == SITE_ALIAS_SCORE) aliasRows += candidate.centerX to candidate.centerY
                         val rank = candidateRank(score, addressShingles, values)
                         if (best == null || rank > bestRank) {
                             best = candidate
@@ -162,7 +166,8 @@ object StationMatcher {
         }
 
         walk(root)
-        return best
+        // Price, pile counts and list order cannot resolve two equally valid branches.
+        return best?.takeUnless { it.score == SITE_ALIAS_SCORE && aliasRows.size > 1 }
     }
 
     /**
@@ -245,7 +250,7 @@ object StationMatcher {
                                         centerY = node.bounds.centerY,
                                         description = label,
                                         values = listOf(values),
-                                        isNameAlias = score == NAME_ALIAS_SCORE,
+                                        isNameAlias = score == NAME_ALIAS_SCORE || score == SITE_ALIAS_SCORE,
                                     ),
                                     poiLike = poiLike,
                                     height = node.bounds.height,
@@ -263,12 +268,17 @@ object StationMatcher {
         // the POI row (taller and/or paired with 打车/路线); only fall back to a
         // plain row when no POI-like candidate exists.
         val preferred = candidates.filter { it.poiLike }.ifEmpty { candidates }
-        return preferred.maxWithOrNull(
+        val best = preferred.maxWithOrNull(
             compareBy<Candidate> { it.match.score }
                 .thenBy { it.poiLike }
                 .thenBy { it.height }
                 .thenBy { -it.match.centerY },
-        )?.match
+        )?.match ?: return null
+        if (best.score == SITE_ALIAS_SCORE && candidates.any {
+                it.match.score == SITE_ALIAS_SCORE &&
+                    (it.match.centerX != best.centerX || it.match.centerY != best.centerY)
+            }) return null
+        return best
     }
 
     private fun hasActionSibling(node: NodeSnapshot, allNodes: List<NodeSnapshot>): Boolean {
@@ -340,6 +350,10 @@ object StationMatcher {
         val candidateName = StationNameNormalizer.normalize(candidateLabel)
         if (targetName.isEmpty() || candidateName.isEmpty()) return 0
         if (candidateName == targetName) return 1000
+        if (ChargingStationAlias.sameSite(targetLabel, candidateLabel)) {
+            val location = candidateText.lineSequence().filterNot { it.trim() == candidateLabel }.joinToString("\n")
+            return if (ChargingStationAlias.matchesAddress(expectedAddress, location)) SITE_ALIAS_SCORE else 0
+        }
         if (minOf(targetName.length, candidateName.length) < MIN_PARTIAL_MATCH_LENGTH) return 0
         return when {
             targetName in candidateName -> 800 + targetName.length

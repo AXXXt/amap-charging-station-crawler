@@ -105,6 +105,38 @@ object Checks {
         expect("no catalog: wrong city", !gx.locationOK("郑州市睢阳区示例西路"))
         expect("no catalog: wrong district", !gx.locationOK("商丘市金水区示例西路"))
         expect("no catalog: correct district", gx.locationOK("商丘市睢阳区示例西路"))
+        // A task wrapper, a flat suggestion and a short detail title can all name one site.
+        val flat="星星充电-示例联运汽车重卡快速充电站"
+        val fast=Station(fixture("星星充电汽车充电站($flat)","许昌市","禹州市")
+            .put("station_address","九里镇示例汽修服务站东门"))
+        val short="星星充电(示例联运汽车重卡快充站)"
+        val address="许昌市-禹州市-${fast.address}"
+        val card="$flat,浏览过,充电站,$address,今天内核实过"
+        val hit=Names.best(screen(card,"[小程序],星星充电,扫码充电","$short,附近休闲展览"),fast,true)
+        expect("flat suggestion with repeated operator", hit?.name==flat && hit.addr==address)
+        expect("full list", Names.best(screen(card.replace(',', '，')),fast,false)?.name==flat)
+        val direct=screen("$short，标题","距你82公里，$address")
+        expect("direct short title", direct.detail && fast.verifiedScore(direct.title,direct.address)==Names.SITE_ALIAS)
+        expect("suggestion to short detail", fast.verifiedScore(direct.title,direct.address,hit!!.name)==Names.SITE_ALIAS)
+        expect("reverse quick alias", Names.score(short,fast.name)==Names.SITE_ALIAS)
+        expect("same operator without duplication", Names.score(fast.name,short.replace("快充站","快速充电站"))==Names.SITE_ALIAS)
+        expect("flat quick alias", Names.score(flat,flat.replace("快速充电站","快充站"))==Names.SITE_ALIAS)
+        expect("street without city prefix", fast.verifiedScore(short,"示例汽修服务站东门")>0)
+        expect("reject city alone", fast.verifiedScore(short,"许昌市")==0)
+        expect("reject another street", fast.verifiedScore(short,"许昌市-禹州市-东城大道加油站")==0)
+        expect("reject conflicting district", fast.verifiedScore(short,address.replace("禹州市","长葛市"))==0)
+        expect("reject conflicting city", fast.verifiedScore(short,address.replace("许昌市","商丘市"))==0)
+        expect("reject conflicting province", fast.verifiedScore(short,"山东省$address")==0)
+        expect("reject changed selection", fast.verifiedScore(short,address,flat.replace("联运","西区"))==0)
+        expect("exact over spelling alias", Names.best(screen(card,card.replace(flat,fast.name)),fast,true)?.name==fast.name)
+        expect("ambiguous spelling alias", Names.best(screen(card+"甲",card.replace(address,address+"乙")),fast,true)==null)
+        expect("reject generic fast charge", Names.score("星星充电(重卡快速充电站)","星星充电(重卡快充站)")==0)
+        for (wrong in listOf(short.replace("星星充电","云快充"), flat.replace("星星充电","云快充"),
+            short.replace("快充站","超充站"),short.replace("快充站","…快充站"),"${short}2号站",
+            short.replace("重卡","重卡东区"),short.replace("重卡","重卡二期"),short.replace("重卡","重卡600kW"),
+            flat.replace("重卡","重卡2号"),flat.replace("联运","联运西区"))) {
+            expect("reject different site: $wrong", fast.verifiedScore(wrong,address)==0)
+        }
         expect("HTTPS root", TaskClient.validRoot("https://test.invalid:8443/collector"))
         for (rootUrl in listOf("http://test.invalid", "https://token@test.invalid", "https://test.invalid/?k=x",
             "https://test.invalid/#x", "https://test.invalid/../b", "https://test.invalid:99999")) {

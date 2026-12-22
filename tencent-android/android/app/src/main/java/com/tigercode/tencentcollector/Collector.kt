@@ -124,17 +124,16 @@ class Collector(private val phone: Phone, private val reader: Reader, private va
         it.label.contains("暂无搜索结果") || it.label.contains("未找到相关") || it.label=="查看全部结果" ||
             (it.desc.count { c -> c==',' }>=2 && "历史记录" !in it.desc && "小程序" !in it.desc && it.y>s.height*.12)
     }
-    private fun isTarget(s: Screen) = s.detail && Names.score(station.name,s.title)>0 &&
-        (!result.has("tencent_name") || Names.normalize(s.title)==Names.normalize(result.getString("tencent_name"))) &&
-        (s.address.isBlank() || station.locationOK(s.address))
+    private fun isTarget(s: Screen) = s.detail && result.has("tencent_name") &&
+        Names.normalize(s.title)==Names.normalize(result.getString("tencent_name")) &&
+        station.verifiedScore(s.title,s.address.ifBlank { result.optString("tencent_address") })>0
     private fun confirm(via:String, match: Names.Match?=null): Boolean {
-        if (!isTarget(page)) return false
-        if (match!=null && Names.normalize(match.name)!=Names.normalize(page.title) &&
-            !match.name.contains("…") && !match.name.contains("...")) return false
+        if (!page.detail) return false
         val addr=page.address.ifBlank { match?.addr.orEmpty() }
-        if (!station.locationOK(addr,Names.score(station.name,page.title))) return false
+        val score=station.verifiedScore(page.title,addr,match?.name)
+        if (score==0) return false
         result.put("tencent_name",page.title).put("name_changed",station.name!=page.title).put("tencent_address",addr)
-            .put("matched_by",via).put("match_score",Names.score(station.name,page.title)).put("address_hits",station.hits(addr))
+            .put("matched_by",via).put("match_score",score).put("address_hits",station.hits(addr))
         return true
     }
     private fun enter(match: Names.Match, via:String): Boolean {

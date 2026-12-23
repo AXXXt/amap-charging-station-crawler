@@ -32,17 +32,33 @@ class CollectorService : AccessibilityService(), Phone {
         @Volatile var controlsVisible=false
         @Volatile var stopped=false
         @Volatile var progress=""
-        fun stop() { stopped=true; Android10Capture.current?.close() }
+        @Volatile private var highSession: HighFrequencyService.Session?=null
+        @Volatile private var interruption: String?=null
+        fun stop(reason: String?=null) {
+            if (!stopped) interruption=reason
+            stopped=true
+            highSession?.close()
+            Android10Capture.current?.close()
+        }
     }
     override fun onAccessibilityEvent(event: AccessibilityEvent?) { /* Idle until an explicit Start. */ }
     override fun onServiceConnected() { current=this }
-    override fun onInterrupt() { stop() }
-    override fun onDestroy() { if (current===this) { stop(); current=null };super.onDestroy() }
+    override fun onInterrupt() { stop("无障碍服务中断，请检查权限后重新开始") }
+    override fun onDestroy() { if (current===this) { stop("无障碍服务已断开，请重新授权"); current=null };super.onDestroy() }
     private var remote: TaskClient?=null
+    private var collecting=false
+    override val highFrequency get()=highSession!=null
+    // Network retry waits must never recurse into renewIfDue().
+    private fun checkPermit() {
+        interruption?.let { throw Halt("NEEDS_HUMAN",it) }
+        if (stopped || current!==this) throw Halt("STOPPED","已停止任务")
+        highSession?.beat()
+    }
     override fun checkRunning() {
-        if (stopped || current!==this) throw Halt("STOPPED","已停止任务")
-        remote?.renewIfDue()
-        if (stopped || current!==this) throw Halt("STOPPED","已停止任务")
+        checkPermit()
+        val delayed=remote?.renewIfDue()==true
+        checkPermit()
+        if (delayed && collecting) throw Retry("连接已恢复，重新核对地图页面")
     }
     // Never interact with another app. Once the user leaves the map, only the collector's
     // own Stop button is available; returning to the map cannot replay a stale tap.
@@ -141,81 +157,118 @@ class CollectorService : AccessibilityService(), Phone {
         }.apply()
     }
     /** No polling on startup. An empty remote queue must never fall back to a local batch. */
-    fun startTasks(activity: android.app.Activity, high: Boolean=false) {
+    fun startTasks(activity: android.app.Activity, high: Boolean, tappedAt: Long) {
         val intent=packageManager.getLaunchIntentForPackage(MAP) ?: error("找不到腾讯地图")
-        val client=TaskClient(this,high)
+        var mapOpened=false
+        fun waitOffline(op:String, seconds:Long) {
+            val action=when(op) { "result"->"重传暂存结果"; "renew"->"续租"; else->"重新连接" }
+            log("高频采集 · 网络异常，${seconds} 秒后$action")
+            repeat((seconds*4).toInt()) {
+                checkPermit()
+                if (mapOpened && (controlsVisible || root()?.packageName?.toString()!=MAP))
+                    throw Halt("INTERRUPTED","重连期间腾讯地图已离开前台，请手动重新开始")
+                if (!mapOpened && !controlsVisible) throw Halt("INTERRUPTED","等待重连时请保持采集应用在前台")
+                Thread.sleep(250)
+            }
+        }
+        val client=TaskClient(prefs(),high,::checkPermit,::waitOffline)
         if (!running.compareAndSet(false,true)) return
-        stopped=false; prefix=""; progress="正在领取待补采站点…"
+        stopped=false; interruption=null; prefix=""; progress=if (high) "正在连接高频服务…" else "正在领取待补采站点…"
+        try {
+            if (high) highSession=HighFrequencyService.open(activity)
+        } catch (e:Exception) {
+            running.set(false);throw e
+        }
         Thread({
             var finished=0; var complete=0
+            var phase="ERROR"
             val batch="tasks-"+LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS"))
             val folder=File(store(),batch)
             try {
-                checkRunning()
-                client.retryPending()
-                checkRunning()
-                // Do not foreground a map just to poll. Stop and fleet fencing apply while idle too.
+                highSession?.awaitReady()
+                checkPermit()
+                client.openSession(tappedAt)
+                remote=client
+                try { client.retryPending() } catch (e:Halt) {
+                    if (!high || e.status!="EXPIRED") throw e
+                }
+                // No map launch just to poll. Abandon only the old lease, never the stop fence.
                 fun nextTask(): org.json.JSONObject? {
                     while (true) {
                         checkRunning()
+                        if (high && mapOpened) Screen.read(foreground()).safe()
+                        if (high && !mapOpened && !controlsVisible) throw Halt("INTERRUPTED","请保持采集应用在前台等待")
                         val next=try { client.claim() } catch (e:Halt) {
-                            if (!client.canRetryPoll() || e.status!="NETWORK") throw e
-                            progress="高频采集 · 网络异常，稍后重试"
-                            repeat(30) { checkRunning();Thread.sleep(500) }
+                            if (!high || e.status!="EXPIRED") throw e
                             continue
                         }
                         if (!high || next!=null) return next
                         prefix=""
                         progress="高频采集 · 等待百度转入缺项，已处理 $finished 站"
-                        repeat(24) { checkRunning();Thread.sleep(500) }
+                        repeat(24) { checkPermit();Thread.sleep(500) }
                     }
                 }
                 var task=nextTask() ?: throw Halt("EMPTY","暂无待补采站点，未打开地图")
-                remote=client
                 checkRunning()
                 val opened=CompletableFuture<Boolean>()
                 mainExecutor.execute {
-                    if (stopped || activity.isDestroyed || !activity.hasWindowFocus()) opened.complete(false)
+                    if (stopped || opened.isDone || activity.isDestroyed || !activity.hasWindowFocus()) opened.complete(false)
                     else opened.complete(runCatching { activity.startActivity(intent) }.isSuccess)
                 }
-                if (!opened.get(5,TimeUnit.SECONDS)) throw Halt("INTERRUPTED","请保持采集应用在前台再开始")
+                val launched=try { opened.get(5,TimeUnit.SECONDS) } finally { opened.cancel(false) }
+                if (!launched) throw Halt("INTERRUPTED","请保持采集应用在前台再开始")
                 awaitMap()
+                mapOpened=true
                 check(folder.mkdirs())
                 prefs().edit().putString("last",batch).apply()
                 Names.loadCatalog(catalog())
                 Reader(assets.open("rec.onnx").use { it.readBytes() }).use { reader ->
                     while (true) {
-                        checkRunning()
-                        val fields=task.getInt("missing")
-                        val label=when(fields) { TARIFF -> "分时电价"; PILES -> "电桩状态"; else -> "分时电价和电桩状态" }
-                        val station=Station(task.getJSONObject("station"))
-                        prefix="${station.name} · 补$label\n"
-                        if (folder.usableSpace < 300L*1024*1024) throw Halt("DISK_FULL","剩余空间不足 300 MB")
-                        pace();foreground()
-                        val result=Collector(this,reader,File(folder,"task-${task.getLong("id")}")).collect(station,fields)
-                        if (result.has("tencent_name")) account()
-                        val status=result.getString("status")
-                        if (status !in setOf("OK","PARTIAL","NO_MATCH","SKIP_GENERIC","RETRY_EXHAUSTED")) {
-                            throw Halt(status,result.getJSONArray("issues").optString(0,status))
+                        try {
+                            checkRunning()
+                            val fields=task.getInt("missing")
+                            val label=when(fields) { TARIFF -> "分时电价"; PILES -> "电桩状态"; else -> "分时电价和电桩状态" }
+                            val station=Station(task.getJSONObject("station"))
+                            prefix="${station.name} · 补$label\n"
+                            if (folder.usableSpace < 300L*1024*1024) throw Halt("DISK_FULL","剩余空间不足 300 MB")
+                            pace();foreground()
+                            val dir=File(folder,"task-${task.getLong("id")}")
+                            collecting=true
+                            val result=try { Collector(this,reader,dir).collect(station,fields) }
+                                       finally { collecting=false }
+                            if (result.has("tencent_name")) account()
+                            val status=result.getString("status")
+                            if (status !in setOf("OK","PARTIAL","NO_MATCH","SKIP_GENERIC","RETRY_EXHAUSTED")) {
+                                throw Halt(status,result.getJSONArray("issues").let { it.optString(it.length()-1,status) })
+                            }
+                            if (high) checkPermit() else foreground()
+                            log("正在回传补采结果")
+                            val receipt=client.submit(result)
+                            finished++
+                            if (receipt.getInt("remaining")==0 && receipt.getString("status")!="FAILED") complete++
+                            File(dir,"receipt.json").writeText(receipt.toString())
+                        } catch (e:Halt) {
+                            if (!high || e.status!="EXPIRED") throw e
+                            log("该站任务已过期，保留本机记录，继续等待下一站")
                         }
-                        foreground()
-                        log("正在回传补采结果")
-                        val receipt=client.submit(result)
-                        finished++
-                        if (receipt.getInt("remaining")==0 && receipt.getString("status")!="FAILED") complete++
-                        File(folder,"task-${task.getLong("id")}/receipt.json").writeText(receipt.toString())
                         pause(Random.nextLong(2500,4500));foreground()
-                        checkRunning()
                         task=nextTask() ?: break
                     }
                 }
                 progress="本次补采结束：处理 $finished 站，已齐全 $complete 站，仍缺 ${finished-complete} 站"
             } catch(e:Exception) {
+                phase=when ((e as? Halt)?.status) {
+                    "STOPPED","FLEET_STOPPED" -> "STOPPED"
+                    "NEEDS_HUMAN","INTERRUPTED" -> "HUMAN"
+                    else -> "ERROR"
+                }
                 progress="${prefix}${if(e is Halt) e.message else "补采中断，请检查设备或网络"}\n已处理 $finished 站，齐全 $complete 站"
             } finally {
                 remote=null
+                highSession?.close();highSession=null
                 Android10Capture.current?.close()
                 client.releaseIfUnsubmitted()
+                runCatching { client.report(phase) }
                 prefs().edit().putString("summary",progress).apply()
                 running.set(false)
             }
@@ -225,7 +278,7 @@ class CollectorService : AccessibilityService(), Phone {
     fun startBatch(activity: android.app.Activity, start: Int, count: Int) {
         val intent=packageManager.getLaunchIntentForPackage(MAP) ?: error("找不到腾讯地图")
         if (!running.compareAndSet(false,true)) return
-        stopped=false;prefix="";progress="等待腾讯地图打开"
+        stopped=false;interruption=null;prefix="";progress="等待腾讯地图打开"
         try { activity.startActivity(intent) } catch (e:Exception) { running.set(false);throw e }
         Thread({
             val batch=LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS"))

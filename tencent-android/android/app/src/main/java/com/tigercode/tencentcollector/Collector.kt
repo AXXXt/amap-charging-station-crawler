@@ -29,6 +29,8 @@ class Collector(private val phone: Phone, private val reader: Reader, private va
     private var attempt=0
     private lateinit var station: Station
     private lateinit var result: JSONObject
+    private var readAllPrices=false
+    private val hasPrices get()=(result.optJSONObject("prices")?.length() ?: 0)>0
     private val trace=JSONArray()
     private val errors=JSONArray()
     private val now get()=OffsetDateTime.now().toString()
@@ -74,9 +76,13 @@ class Collector(private val phone: Phone, private val reader: Reader, private va
     // Re-check the current screen just before every tap: OCR may take time and the user may have switched apps.
     private fun guard() {
         val fresh=inspect(); fresh.safe()
-        if (fresh.width!=page.width || fresh.height!=page.height || fresh.title!=page.title ||
+        if (fresh.width!=page.width || fresh.height!=page.height) throw Halt("INTERRUPTED","窗口尺寸发生变化")
+        if (fresh.title!=page.title || (fresh.home!=null)!=(page.home!=null) ||
             (fresh.editor!=null)!=(page.editor!=null) || fresh.modify?.desc!=page.modify?.desc ||
-            fresh.tariff!=page.tariff || fresh.devices!=page.devices) throw Halt("INTERRUPTED","页面已改变，停止点击")
+            fresh.tariff!=page.tariff || fresh.devices!=page.devices) {
+            if (phone.highFrequency && (fresh.searchPage || isTarget(fresh))) throw Retry("页面已改变，重新定位")
+            throw Halt("INTERRUPTED","页面已改变，停止点击")
+        }
     }
     private fun tap(n: Node) {
         if (!n.visible || n.x !in 1 until page.width || n.y !in 1 until page.height ||
@@ -209,6 +215,7 @@ class Collector(private val phone: Phone, private val reader: Reader, private va
         fun open(node: Node, label: String) {
             tap(node)
             step(label,1500,6500) { it.devices }
+            if (phone.highFrequency && page.searchPage) throw Retry("电桩入口已退回搜索页")
             if (!page.devices && !isTarget(page)) throw Halt("INTERRUPTED","电桩入口进入未知页面")
         }
         // The right-hand link can be covered by a floating control. Prefer the leftmost status.
@@ -283,6 +290,7 @@ class Collector(private val phone: Phone, private val reader: Reader, private va
                 tap(bar)
                 step("点击分时价格柱状图$j",1250,5500) { it.tariff }
                 if (page.tariff) break
+                if (phone.highFrequency && page.searchPage) throw Retry("分时电价已退回搜索页")
                 if (!isTarget(page)) throw Halt("INTERRUPTED","点击柱状图后未进入价格参考页")
             }
             if (page.tariff) break
@@ -294,7 +302,9 @@ class Collector(private val phone: Phone, private val reader: Reader, private va
         step("分时段价格参考明细",650,8000) { it.tariff && Tariff.rows(it).isNotEmpty() }
         if (!page.tariff) throw Retry("分时价格页面已切换")
         val types=Tariff.tabs(page).map { it.text }
-        val data=JSONObject();result.put("prices",data).put("prices_at",now)
+        // If the second tab was interrupted, a verified first tab is not the whole tariff.
+        val data=result.optJSONObject("prices") ?: JSONObject()
+        result.put("prices",data).put("prices_at",now)
         if (types.isEmpty()) errors.put("未读取到电价类型")
         for (kind in types.ifEmpty { listOf("未分类") }) {
             if (types.size>1) {
@@ -311,8 +321,10 @@ class Collector(private val phone: Phone, private val reader: Reader, private va
                 if (!page.tariff) throw Retry("分时翻页后丢失")
             }
             val rows=periods.sortedBy { it.start }
-            if (!Tariff.valid(rows)) errors.put("$kind 时段不连续或电费与服务费之和不符")
-            data.put(kind,JSONArray(rows.map { it.json() }));persist()
+            val valid=Tariff.valid(rows)
+            if (!valid) errors.put("$kind 时段不连续或电费与服务费之和不符")
+            if (valid || !phone.highFrequency) data.put(kind,JSONArray(rows.map { it.json() }))
+            persist()
             if (types.size>1 && Tariff.tabs(page).isEmpty()) {
                 for (i in 1..10) {
                     swipe(.36,.80,780);step("返回电价类型$i")
@@ -321,8 +333,15 @@ class Collector(private val phone: Phone, private val reader: Reader, private va
                 }
             }
         }
+        readAllPrices=true
         back("电价明细返回站点")
         if (!isTarget(page)) throw Retry("未回到目标站点")
+    }
+    // Never replay the interrupted gesture. Re-read a known page and verify the station
+    // again; completed fields are kept only when resuming the original detail page.
+    private fun resumeDetail(): Boolean {
+        if (page.tariff || page.devices && widgets.gunHeader()!=null) back("恢复：返回核对原站")
+        return page.recoveredDetail(isTarget(page))
     }
     fun collect(target: Station, missing: Int = BOTH): JSONObject {
         require(missing in 1..BOTH)
@@ -335,19 +354,33 @@ class Collector(private val phone: Phone, private val reader: Reader, private va
             for (n in 1..2) {
                 attempt=n
                 try {
-                    step(if(n==1) "腾讯地图起始页" else "重新核对页面",500)
-                    if (!search()) {status="NO_MATCH"; break}
-                    if (missing and PILES != 0) devices()
-                    if (missing and TARIFF != 0) prices()
+                    step(if(n==1) "腾讯地图起始页" else "重新核对页面",500,if (phone.highFrequency) 5000 else 0) {
+                        !phone.highFrequency || it.searchPage || it.detail || it.tariff || it.devices
+                    }
+                    val matched=result.has("tencent_name")
+                    val resume=matched && resumeDetail()
+                    if (!resume) {
+                        if (matched && (result.optBoolean("guns_valid") || hasPrices)) {
+                            errors.put("已退出详情，保留原站已采字段");status="PARTIAL";break
+                        }
+                        if (!search()) {status=if (matched) "PARTIAL" else "NO_MATCH"; break}
+                    }
+                    if (missing and PILES != 0 && !result.optBoolean("guns_valid")) devices()
+                    if (missing and TARIFF != 0 && !readAllPrices) prices()
                     val pilesOk=missing and PILES == 0 || result.optBoolean("guns_valid")
-                    val pricesOk=missing and TARIFF == 0 || (result.optJSONObject("prices")?.length() ?: 0)>0
+                    val pricesOk=missing and TARIFF == 0 || hasPrices
                     status=if (errors.length()==0 && pilesOk && pricesOk) "OK" else "PARTIAL"
                     back("完成返回搜索")
                     break
                 } catch(e: Retry) {
                     result.getJSONArray("retries").put(e.message);phone.log("需重试：${e.message}")
-                    if (result.has("tencent_name")) {status="PARTIAL";errors.put(e.message);break}
-                    if (n==1) waitMs(Random.nextLong(1800,2800))
+                    if (result.has("tencent_name") && (!phone.highFrequency || n==2)) {
+                        status="PARTIAL";errors.put(e.message);break
+                    }
+                    if (n==1) {
+                        try { waitMs(Random.nextLong(1800,2800)) }
+                        catch (_: Retry) { /* A slow renew also requires the fresh read already scheduled below. */ }
+                    }
                 }
             }
         } catch(e: Halt) {status=e.status;errors.put(e.message)}

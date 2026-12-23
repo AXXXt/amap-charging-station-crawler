@@ -1,6 +1,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.INTERNET"/>
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" android:maxSdkVersion="29"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+    <uses-permission android:name="android.permission.WAKE_LOCK"/>
     <queries><package android:name="com.tencent.map"/></queries>
     <application android:usesCleartextTraffic="false" android:icon="@drawable/station" android:label="腾讯站点采集" android:allowBackup="false" android:fullBackupContent="false" android:dataExtractionRules="@xml/data_extraction_rules" android:theme="@android:style/Theme.Material.NoActionBar">
         <activity android:name=".MainActivity" android:exported="true" android:windowSoftInputMode="adjustResize">
@@ -9,6 +11,11 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
+        <service android:name=".HighFrequencyService" android:exported="false" android:stopWithTask="true"
+            android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-started attended map accessibility session: keep display available and supervise waiting for station handoffs; never auto-start."/>
+        </service>
         <!-- Disabled on API 30+. No Android 14 media-projection permission is requested or used. -->
         <service android:name=".Android10Capture" android:exported="false" android:enabled="@bool/use_android10_capture"
             android:foregroundServiceType="mediaProjection" tools:ignore="ForegroundServicePermission"/>

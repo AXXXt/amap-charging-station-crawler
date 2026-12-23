@@ -66,7 +66,7 @@ internal class Android10Capture : Service() {
                 .getMediaProjection(Activity.RESULT_OK,request.grant))
             projection=session
             session.registerCallback(object: MediaProjection.Callback() {
-                override fun onStop() { if (projection===session && current===this@Android10Capture) CollectorService.stop() }
+                override fun onStop() { if (projection===session && current===this@Android10Capture) CollectorService.stop("屏幕共享已撤销，请重新授权") }
             },Handler(Looper.getMainLooper()))
             current=this
             request.start()
@@ -86,7 +86,7 @@ internal class Android10Capture : Service() {
         stopSelf()
     }
     override fun onDestroy() {
-        if (current===this) CollectorService.stop()
+        if (current===this) CollectorService.stop("屏幕共享已中断，请重新授权")
         super.onDestroy()
     }
 

@@ -96,6 +96,7 @@ class MainActivity: Activity() {
             if (CollectorService.running.get()) return@button
             if (!prefs().contains("apiToken")) configure(true,true) else launchTasks(true)
         };add(highFrequency,6)
+        add(label("高频模式会保持亮屏，没任务时持续等待，断网后自动重连。请接好电源，不要锁屏或切换到其他应用。",13),6)
         stop=button("停止采集") {
             if (CollectorService.running.get()) {
                 CollectorService.stop()
@@ -151,7 +152,8 @@ class MainActivity: Activity() {
         add(label("本地采集不上传数据。两个模式均不会启动高德或百度任务。",13),12)
     }
     private fun launchTasks(high: Boolean=false) {
-        withScreenAccess { it.startTasks(this,high) }
+        val tappedAt=android.os.SystemClock.elapsedRealtime()
+        withScreenAccess { it.startTasks(this,high,tappedAt) }
     }
     private fun withScreenAccess(startRun: (CollectorService) -> Unit) {
         if (CollectorService.running.get() || afterConsent!=null) return

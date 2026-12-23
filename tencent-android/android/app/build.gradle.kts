@@ -13,8 +13,8 @@ android {
         applicationId = "com.tigercode.tencentcollector"
         minSdk = 29
         targetSdk = 35
-        versionCode = 8
-        versionName = "0.2.6"
+        versionCode = 9
+        versionName = "0.2.7"
         ndk { abiFilters += "arm64-v8a" }
     }
     sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("stationAssets"))
@@ -24,6 +24,10 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
 }
-dependencies { implementation(files("libs/onnxruntime-android-1.20.0.aar")) }
+dependencies {
+    implementation(files("libs/onnxruntime-android-1.20.0.aar"))
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
+}
 
 tasks.named("preBuild") { dependsOn(catalog) }

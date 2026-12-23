@@ -13,6 +13,7 @@ class Retry(reason: String): Exception(reason)
 
 interface Phone {
     val debugNodes get()=false
+    val highFrequency get()=false
     fun root(): AccessibilityNodeInfo?
     fun capture(): Bitmap
     fun gesture(x: Int, y: Int, endY: Int = y, ms: Long = 75)
@@ -62,6 +63,7 @@ class Screen(val all: List<Node>) {
     val devices = nodes.any { it.id == "kuikly_container" } && nodes.count { it.recycler } >= 2 &&
         nodes.none { it.desc.startsWith("收藏此地点") } && modify == null && editor == null
     val detail = nodes.any { it.desc.startsWith("收藏此地点") || it.desc.endsWith("，标题") } && modify == null && editor == null
+    val searchPage get() = !detail && !tariff && !devices && (editor!=null || modify!=null || home!=null)
     val address = nodes.firstOrNull { it.desc.startsWith("距你") && '，' in it.desc }?.desc?.substringAfter('，').orEmpty()
     val title: String get() {
         if (!detail) return ""
@@ -73,6 +75,13 @@ class Screen(val all: List<Node>) {
     }
     val risks get() = nodes.any { risk.containsMatchIn(it.desc + " " + it.text) }
     val recommendations get() = nodes.any { "未找到符合结果" in it.label || "以下是可能相关结果" in it.label }
+    // After backing out of a trusted drill-down, never continue against a different POI.
+    internal fun recoveredDetail(verified: Boolean): Boolean {
+        safe()
+        if (searchPage) return false
+        if (detail && !devices && !tariff && verified) return true
+        throw Halt("INTERRUPTED","无法确认恢复页面，请手动检查腾讯地图")
+    }
     fun safe() {
         if (risks) throw Halt("NEEDS_HUMAN", "出现验证或访问限制，请手动处理后重新开始")
         if (height <= width) throw Halt("INTERRUPTED", "请使用竖屏")

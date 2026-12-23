@@ -1,5 +1,6 @@
 package com.tigercode.tencentcollector
 
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
 import java.nio.ByteBuffer
@@ -87,6 +88,47 @@ object Checks {
         expect("risk stop", (runCatching { screen("安全验证").safe() }.exceptionOrNull() as? Halt)?.status=="NEEDS_HUMAN")
         expect("separate kW", GunCard.counts(listOf("超", "空闲2", "/2", "320kW/1000V"))==(2 to 2))
         expect("mixed gun card", GunCard.counts(listOf("空闲8", "/12", "400kW/1000V", "空闲1/4"))==(9 to 16))
+        expect("unmasked device id",gunDisplayId("设备编号：TEST0001")=="TEST0001")
+        for (dots in listOf("..","...","…")) {
+            expect("same masked device $dots",gunDisplayId("设备编号TEST${dots}0001")=="TEST...0001")
+        }
+        for (bad in listOf("TEST..0001","设备编号TEST.0001","设备编号TEST....0001","设备编号TEST..01","设备编号TEST..0001..0002")) {
+            expect("reject ambiguous device $bad",gunDisplayId(bad)==null)
+        }
+        run {
+            fun box(parent:Node?, left:Int, top:Int, right:Int, bottom:Int) =
+                Node(Rect(left,top,right,bottom),"","FrameLayout","","","V",parent).also { parent?.children?.add(it) }
+            val left=box(null,10,450,260,580); val right=box(null,290,450,530,580)
+            val idle=box(left,55,478,100,510); val total=box(left,100,478,126,510)
+            val other=box(right,330,478,402,510)
+            expect("prefer left status",GunCard.status(listOf(other to "空闲2/2",idle to "空闲8",total to "/8"))===idle)
+            expect("zero free still opens",GunCard.status(listOf(other to "空闲0/2"))===other)
+            expect("no cross-card borrowing",GunCard.status(listOf(idle to "空闲8",other to "/8"))==null)
+            expect("reject impossible counts",GunCard.status(listOf(other to "空闲3/2"))==null)
+            expect("no status in power",GunCard.status(listOf(other to "320kW/1000V"))==null)
+            val strip=box(null,0,20,350,90)
+            val all=box(box(strip,10,30,110,80),25,42,95,68)
+            val fast=box(box(strip,130,30,230,80),145,42,215,68)
+            val slow=box(box(strip,250,30,340,80),265,42,325,68)
+            val image=Bitmap.createBitmap(350,100,Bitmap.Config.ARGB_8888)
+            val canvas=android.graphics.Canvas(image); val paint=android.graphics.Paint()
+            fun filters(active:List<Node>, text:String="全部10", second:String="超充8"): AllGunsTab? {
+                image.eraseColor(Color.WHITE)
+                for (n in listOf(all,fast,slow)) {
+                    paint.color=if (n in active) Color.rgb(75,82,107) else Color.rgb(241,241,243)
+                    canvas.drawRect(n.parent!!.rect,paint)
+                }
+                return AllGunsTab.find(strip,listOf(all to text,fast to second,slow to "快充2"),image)
+            }
+            expect("card starts filtered",filters(listOf(fast))==AllGunsTab(all,10,false))
+            expect("all confirmed",filters(listOf(all))==AllGunsTab(all,10,true))
+            expect("ambiguous selection",filters(listOf(all,fast))?.selected==false)
+            expect("no selection",filters(emptyList())?.selected==false)
+            expect("only type tabs",filters(listOf(fast),"慢充1")==null)
+            expect("total OCR malformed",filters(listOf(fast),"全部1O")==null)
+            expect("duplicate all",filters(listOf(fast),second="全部8")==null)
+            image.recycle()
+        }
         val root=node();val header=node(text="分时段价格参考",parent=root)
         val tab=node(text="超充价格",parent=root)
         for (time in listOf("00:00-07:00","07:00-24:00")) {

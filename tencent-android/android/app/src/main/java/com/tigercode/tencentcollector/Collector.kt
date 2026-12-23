@@ -105,7 +105,7 @@ class Collector(private val phone: Phone, private val reader: Reader, private va
             val box=page.modify ?: page.home
             if (box!=null) {
                 tap(box);step("点击搜索框",900,3500) { it.editor!=null }
-            } else if (page.detail || page.tariff || (page.devices && widgets.gunPage()!=null)) {
+            } else if (page.detail || page.tariff || (page.devices && widgets.gunHeader()!=null)) {
                 back("返回搜索页")
             } else throw Halt("INTERRUPTED","请从腾讯地图首页或搜索页开始，未识别当前页面")
         }
@@ -192,39 +192,64 @@ class Collector(private val phone: Phone, private val reader: Reader, private va
         return false
     }
     private fun devices() {
-        val issuesBefore=errors.length()
-        var link=widgets.deviceLink()
-        if (link==null) {
+        if (!isTarget(page)) throw Retry("未确认目标详情，拒绝点击电站信息")
+        var entry=widgets.deviceEntry()
+        if (entry==null) {
             step("等待电站信息",1100,6200) { it.detail && it.nodes.any { n-> n.recycler && n.w>it.width*.75 && n.h in it.width/8..it.width/3 && n.rect.left>0 } }
             if (!isTarget(page)) throw Retry("原站点已切换")
-            link=widgets.deviceLink()
+            entry=widgets.deviceEntry()
         }
-        if (link==null) {
+        if (entry==null) {
             swipe(.76,.42,780); step("补滚寻找电站信息")
             if (!isTarget(page)) throw Retry("详情标题未确认")
-            link=widgets.deviceLink()
+            entry=widgets.deviceEntry()
         }
-        if (link==null) { errors.put("未确认电站信息入口");return }
-        val card=widgets.card(link)
-        result.put("station_card_ocr",JSONArray(card))
-        tap(link)
-        step("电站信息查看充电桩详情",1500,6500) { it.devices }
+        if (entry==null) { errors.put("未确认电站信息入口");return }
+        result.put("station_card_ocr",JSONArray(entry.labels)).put("guns_valid",false)
+        fun open(node: Node, label: String) {
+            tap(node)
+            step(label,1500,6500) { it.devices }
+            if (!page.devices && !isTarget(page)) throw Halt("INTERRUPTED","电桩入口进入未知页面")
+        }
+        // The right-hand link can be covered by a floating control. Prefer the leftmost status.
+        entry.status?.let { open(it,"点击电桩状态卡片") }
         if (!page.devices) {
-            if (!isTarget(page)) throw Halt("INTERRUPTED","电桩入口进入未知页面")
-            errors.put("未打开充电桩详情");return
+            // After a missed tap, never use a stale link from the previous screen.
+            val fallback=if (entry.status==null) entry.link else widgets.deviceEntry()?.link
+            fallback?.let { open(it,"电站信息查看充电桩详情") }
         }
-        val guns=linkedMapOf<String,JSONObject>();var expected:Int?=null;var idle=0
+        if (!page.devices) { errors.put("未打开充电桩详情");return }
+        readGuns(entry.labels)
+        back("桩明细返回站点")
+        if (!isTarget(page)) throw Retry("桩明细返回后站名不符")
+    }
+    private fun gunHeader(): Widgets.GunHeader {
+        val header=widgets.gunHeader()
+        if (header?.all!=null) return header
+        // A notification can temporarily cover the title or tabs. Wait without touching it.
+        step("等待桩明细标题和全部标签无遮挡",4200)
+        return widgets.gunHeader() ?: throw Retry("未核实充电桩详情标题")
+    }
+    private fun readGuns(card: List<String>) {
+        val issuesBefore=errors.length()
+        var header=gunHeader()
+        val expected=header.all?.total ?: run { errors.put("未确认充电桩全部标签");return }
+        for (n in 1..2) {
+            val tab=header.all ?: break
+            if (tab.selected || tab.total!=expected) break
+            tap(tab.node)
+            step("切换充电桩详情到全部$n",1250)
+            header=gunHeader()
+        }
+        val guns=linkedMapOf<String,JSONObject>();var idle=0
         val rejected=JSONArray();result.put("gun_ocr_rejected",rejected)
         for (i in 1..80) {
             phone.checkRunning()
-            val read=widgets.gunPage() ?: run {
-                // 通知横幅可能短暂盖住标题；只等待重读，不点横幅。
-                step("等待桩明细标题无遮挡",4200)
-                widgets.gunPage() ?: throw Retry("未核实充电桩详情标题")
-            }
-            if (i==1) result.put("gun_filters",JSONArray(read.types))
-            expected=expected ?: read.total
-            if (read.total!=null && read.total!=expected) {errors.put("翻页时枪总数变化"); break}
+            val tab=header.all
+            if (tab==null || !tab.selected) { errors.put("未确认选中全部，拒绝采集单一枪型");return }
+            if (tab.total!=expected) { errors.put("切换或翻页时枪总数变化");return }
+            if (i==1) result.put("gun_filters",JSONArray(header.types))
+            val read=widgets.gunPage(header)
             val before=guns.size
             read.rejected.forEach { rejected.put(it) }
             for (gun in read.guns) {
@@ -236,20 +261,19 @@ class Collector(private val phone: Phone, private val reader: Reader, private va
                 .put("states",JSONObject(guns.values.groupingBy { it.getString("status") }.eachCount())).put("guns_at",now)
             persist()
             idle=if (before==guns.size) idle+1 else 0
-            if (guns.size >= (expected ?: Int.MAX_VALUE) || idle>=2 || i==80 || page.nodes.none { it.recycler && 'S' in it.flags }) break
+            if (guns.size>=expected || idle>=2 || i==80 || 'S' !in header.list.flags) break
             swipe(.835,.32,930);step("充电枪翻页${i+1}",1050)
             if (!page.devices) throw Retry("充电桩翻页后丢失")
+            header=gunHeader()
         }
         result.put("truncated_id_count",guns.values.count { it.optBoolean("id_truncated") })
-        if (guns.size!=expected || guns.isEmpty()) errors.put("枪数不完整 ${guns.size}/${expected ?: "未知"}")
+        if (guns.size!=expected || guns.isEmpty()) errors.put("枪数不完整 ${guns.size}/$expected")
         if (guns.values.any { it.optString("status")=="未知" }) errors.put("有设备状态未知")
         GunCard.counts(card)?.let { (idleCard,totalCard) ->
             val idleRead = guns.values.count { it.optString("status")=="空闲" }
             if (idleCard!=idleRead || totalCard!=expected) errors.put("卡片空闲/总枪数 $idleCard/$totalCard 与明细 $idleRead/$expected 不一致")
         }
         result.put("guns_valid", errors.length()==issuesBefore)
-        back("桩明细返回站点")
-        if (!isTarget(page)) throw Retry("桩明细返回后站名不符")
     }
     private fun prices() {
         for (i in 0..3) {

@@ -1,6 +1,7 @@
 package com.tigercode.tencentcollector
 
 import android.graphics.Bitmap
+import android.graphics.Color
 import org.json.JSONArray
 import org.json.JSONObject
 import java.math.BigDecimal
@@ -12,6 +13,45 @@ object GunCard {
         if (matches.isEmpty()) return null
         return matches.sumOf { it.groupValues[1].toInt() } to matches.sumOf { it.groupValues[2].toInt() }
     }
+
+    // Some cards split 空闲8 and /8 into sibling nodes. Never borrow a count from another card.
+    fun status(labels: List<Pair<Node,String>>): Node? = labels.mapNotNull { (node,value) ->
+        if (node.parent==null || !value.startsWith("空闲")) return@mapNotNull null
+        val row=labels.filter { (n,_) -> n.parent===node.parent && n.y in node.rect.top until node.rect.bottom }
+        val (idle,total)=counts(row.map { it.second }) ?: return@mapNotNull null
+        node.takeIf { total>0 && idle<=total }
+    }.minByOrNull { it.x }
+}
+
+// The same masked ID can read as two dots, three dots or a single ellipsis on adjacent pages.
+private val gunIdLine=Regex("""设备编号[：:]?([0-9A-Za-z_-]{4,40})(?:(?:\.{2,3}|…)([0-9A-Za-z_-]{4,40}))?""")
+fun gunDisplayId(line: String): String? {
+    val (prefix,suffix)=gunIdLine.matchEntire(line)?.destructured ?: return null
+    return if (suffix.isEmpty()) prefix else "$prefix...$suffix"
+}
+
+data class AllGunsTab(val node: Node, val total: Int, val selected: Boolean) {
+    companion object {
+        private val label=Regex("全部([0-9]{1,5})")
+        fun find(tabs: Node, labels: List<Pair<Node,String>>, image: Bitmap): AllGunsTab? {
+            val (node,value)=labels.singleOrNull { label.matches(it.second) } ?: return null
+            val total=value.removePrefix("全部").toInt().takeIf { it>0 } ?: return null
+            // Kuikly doesn't expose selected. Compare each pill's padding to the strip behind it,
+            // not the text or a device-specific color. An ambiguous highlight isn't a confirmation.
+            fun contrast(n: Node): Int? {
+                val pill=n.parent?.rect ?: return null
+                if (!tabs.rect.contains(pill) || !pill.contains(n.rect) || pill.top<=tabs.rect.top || n.rect.top<=pill.top ||
+                    n.x !in 0 until image.width || tabs.rect.top<0 || n.rect.top>=image.height) return null
+                val bg=image.getPixel(n.x,(tabs.rect.top+pill.top)/2)
+                val fill=image.getPixel(n.x,(pill.top+n.rect.top)/2)
+                return (kotlin.math.abs(Color.red(bg)-Color.red(fill)) + kotlin.math.abs(Color.green(bg)-Color.green(fill)) +
+                    kotlin.math.abs(Color.blue(bg)-Color.blue(fill)))/3
+            }
+            val highlight=contrast(node) ?: return null
+            val other=labels.filter { it.first!==node }.mapNotNull { contrast(it.first) }.maxOrNull() ?: 0
+            return AllGunsTab(node,total,highlight>other+35)
+        }
+    }
 }
 
 class Widgets(val s: Screen, private val bitmap: () -> Bitmap, private val reader: Reader) {
@@ -22,23 +62,22 @@ class Widgets(val s: Screen, private val bitmap: () -> Bitmap, private val reade
     private val horizontal = s.nodes.filter { it.recycler && it.w>w*.74 && it.h in (w*.11).toInt()..(w*.36).toInt() }
     private val bottom = s.nodes.firstOrNull { it.desc.startsWith("导航，") }?.rect?.top ?: (h*.88).toInt()
 
-    // These labels are drawn by Kuikly without text/contentDescription. Check both labels,
-    // the right-facing arrow and the sibling carousel before touching the header.
-    fun deviceLink(): Node? {
+    data class DeviceEntry(val status: Node?, val link: Node?, val labels: List<String>)
+    fun deviceEntry(): DeviceEntry? {
+        if (!s.detail) return null
         for (list in horizontal) {
             val peers = list.parent?.visibleChildren() ?: continue
-            val link = peers.firstOrNull { it.x>w*.72 && it.y<list.rect.top && it.y<bottom-20 &&
-                it.visibleChildren().any { icon -> icon.cls=="ImageView" } } ?: continue
             val title = peers.firstOrNull { it.rect.left<w*.13 && it.y<list.rect.top && it.w in w/8..w/2 } ?: continue
             if (text(title)!="电站信息") continue
-            if (link.visibleChildren().any { it.cls=="FrameLayout" && text(it)=="查看详情" }) return link
+            val labels=list.descendants().filter { it.cls=="FrameLayout" && it.children.isEmpty() && it.h>w*.026 &&
+                it.rect.bottom<bottom && list.rect.contains(it.rect) }.map { it to text(it) }.filter { it.second.isNotBlank() }
+            val status=GunCard.status(labels)
+            val link = peers.firstOrNull { it.x>w*.72 && it.y<list.rect.top && it.y<bottom-20 &&
+                it.visibleChildren().any { icon -> icon.cls=="ImageView" } &&
+                it.visibleChildren().any { label -> label.cls=="FrameLayout" && text(label)=="查看详情" } }
+            if (status!=null || link!=null) return DeviceEntry(status,link,labels.map { it.second })
         }
         return null
-    }
-    fun card(link: Node): List<String> {
-        val carousel=link.parent?.visibleChildren()?.firstOrNull { it.recycler } ?: return emptyList()
-        return carousel.descendants().filter { it.cls=="FrameLayout" && it.children.isEmpty() && it.h>w*.026 && it.rect.bottom < bottom }
-            .map { text(it) }.filter(String::isNotBlank)
     }
 
     // Tap a bar itself, not the tab, the heading, the floating navigation strip or a mini-program.
@@ -62,16 +101,21 @@ class Widgets(val s: Screen, private val bitmap: () -> Bitmap, private val reade
         }
         return null
     }
-    data class GunPage(val total: Int?, val guns: List<JSONObject>, val types: List<String>, val rejected: List<String>)
-    fun gunPage(): GunPage? {
+    data class GunHeader(val list: Node, val types: List<String>, val all: AllGunsTab?)
+    fun gunHeader(): GunHeader? {
         if (!s.devices) return null
         val list=s.nodes.firstOrNull { it.recycler && it.h>h*.50 && it.rect.top>h*.08 } ?: return null
         val siblings=list.parent?.visibleChildren().orEmpty()
         val tabs=siblings.firstOrNull { it.recycler && it.rect.bottom<=list.rect.top } ?: return null
         val title=siblings.firstOrNull { it.y < tabs.rect.top && it.x in w*3/10..w*7/10 && it.w in w/8..w/2 } ?: return null
         if (text(title)!="充电桩详情") return null
-        val filter=tabs.descendants().filter { it.children.isEmpty() && it.h>20 }.map { text(it) }
-        val total=filter.firstNotNullOfOrNull { Regex("全部(\\d+)").matchEntire(it)?.groupValues?.get(1)?.toIntOrNull() }
+        val labels=tabs.descendants().filter { it.children.isEmpty() && it.h>20 }.map { it to text(it) }
+        return GunHeader(list,labels.map { it.second },AllGunsTab.find(tabs,labels,bitmap()))
+    }
+    data class GunPage(val guns: List<JSONObject>, val rejected: List<String>)
+    fun gunPage(header: GunHeader): GunPage {
+        require(header.all?.selected==true)
+        val list=header.list
         val rejected=mutableListOf<String>(); val guns=mutableListOf<JSONObject>()
         val rows=list.descendants().filter { it.w>w*.82 && it.h>w*.19 && it.h<w*.46 && it.visibleChildren().size>=5 }
         for (row in rows) {
@@ -81,8 +125,7 @@ class Widgets(val s: Screen, private val bitmap: () -> Bitmap, private val reade
             val idNode = right.firstOrNull { it.w>w*.30 && it.y < status.y } ?: continue
             if (status.h < w*.17 || idNode.h < w*.031 || idNode.rect.top < list.rect.top) continue
             val idLine=read(idNode)
-            val id=Regex("""设备编号[：:]?([0-9A-Za-z_-]{4,40}(?:\.{3}[0-9A-Za-z_-]{4,40})?)""")
-                .matchEntire(idLine.value.replace("…","..."))?.groupValues?.get(1)
+            val id=gunDisplayId(idLine.value)
             val states=status.visibleChildren().filter { it.cls=="FrameLayout" }.sortedBy { it.y }.map { read(it) }
             val state=states.joinToString("") { it.value }
             val confidence=minOf(idLine.confidence,states.minOfOrNull { it.confidence } ?: 0f)
@@ -101,7 +144,7 @@ class Widgets(val s: Screen, private val bitmap: () -> Bitmap, private val reade
             }
             guns.add(gun)
         }
-        return GunPage(total,guns,filter,rejected)
+        return GunPage(guns,rejected)
     }
 }
 

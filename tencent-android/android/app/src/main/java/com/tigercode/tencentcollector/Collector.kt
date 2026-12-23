@@ -125,8 +125,7 @@ class Collector(private val phone: Phone, private val reader: Reader, private va
             (it.desc.count { c -> c==',' }>=2 && "历史记录" !in it.desc && "小程序" !in it.desc && it.y>s.height*.12)
     }
     private fun isTarget(s: Screen) = s.detail && result.has("tencent_name") &&
-        Names.normalize(s.title)==Names.normalize(result.getString("tencent_name")) &&
-        station.verifiedScore(s.title,s.address.ifBlank { result.optString("tencent_address") })>0
+        station.verifiedScore(s.title,s.address.ifBlank { result.optString("tencent_address") },result.getString("tencent_name"))>0
     private fun confirm(via:String, match: Names.Match?=null): Boolean {
         if (!page.detail) return false
         val addr=page.address.ifBlank { match?.addr.orEmpty() }

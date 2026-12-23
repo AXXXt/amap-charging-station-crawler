@@ -118,7 +118,12 @@ class Station(val json: JSONObject) {
     fun verifiedScore(title: String, addr: String, selected: String? = null): Int {
         val score = Names.score(name, title)
         if (score == 0 || !locationOK(addr, score)) return 0
-        if (selected != null && !Names.consistent(selected, title)) return 0
+        // A renamed card must still prove its location even if the detail exactly matches the task.
+        if (selected != null && Names.normalize(selected) != Names.normalize(title)) {
+            if (!Names.siteAlias(selected, title, name)) return 0
+            if (score != Names.SITE_ALIAS && !locationOK(addr, Names.SITE_ALIAS)) return 0
+            return minOf(score, Names.SITE_ALIAS)
+        }
         return score
     }
     fun locationOK(addr: String, matchScore: Int = 0): Boolean {
@@ -181,28 +186,29 @@ object Names {
     const val AFFORDABLE_ALIAS = 980
     private val chargingSuffixes = listOf("充电站", "充电桩", "快充站", "超充站")
     private val wrapped = Regex("[^（）()…]+[（(][^（）()…]+[）)]")
-    private val truncated = Regex("…|⋯|\\.{3}")
+    private val truncated = Regex("…|⋯|[.．]{3}")
+    private val companySuffix = Regex("(?:股份有限公司|有限责任公司|有限公司)$")
     private fun distinctive(stem: String) = stem.length >= 4 && stem !in generic &&
         stem !in setOf("新能源重卡", "重卡专用", "重卡快充", "重卡超充")
 
-    // Tencent can show 品牌-分站 in suggestions but 品牌(分站) in details. Only collapse
-    // a repeated operator and the terminal 快速充电站/快充站, never a branch qualifier.
-    private fun siteAlias(left: String, right: String): Boolean {
+    // Suggestions can omit the operator entirely. If both displayed names are flat,
+    // only the task's explicit operator may be removed, never an arbitrary prefix.
+    fun siteAlias(left: String, right: String, task: String? = null): Boolean {
         val names = listOf(left.trim(), right.trim())
         if (names.any { truncated.containsMatchIn(it) }) return false
-        val boxed = names.firstOrNull { wrapped.matches(it) }
+        val boxed = task?.takeIf { wrapped.matches(it) } ?: names.firstOrNull { wrapped.matches(it) }
         val brand = boxed?.let { outer(it).removeSuffix("充电站") }.orEmpty()
         if (boxed != null && (brand.length < 2 || brand in generic)) return false
         fun key(s: String): String? {
-            val branch = if (wrapped.matches(s)) {
+            val site = if (wrapped.matches(s)) {
                 if (outer(s) in generic || outer(s).removeSuffix("充电站") != brand) return null
-                plain(inner(s)).removePrefix(brand)
+                plain(inner(s))
             } else {
                 if (s.any { it in "（）()" }) return null
-                val flat = plain(s)
-                if (!flat.startsWith(brand)) return null
-                flat.removePrefix(brand)
+                plain(s)
             }
+            // Strip a legal ending only after a station type. Keep e.g. “有限公司东门” intact.
+            val branch = site.removePrefix(brand).replace(companySuffix, "")
             val core = if (branch.endsWith("快速充电站")) branch.removeSuffix("快速充电站") + "快充站" else branch
             val suffix = chargingSuffixes.firstOrNull(core::endsWith) ?: return null
             val stem = core.removeSuffix(suffix)
@@ -212,8 +218,6 @@ object Names {
         val first = key(names[0]) ?: return false
         return first == key(names[1])
     }
-    fun consistent(selected: String, title: String) = normalize(selected) == normalize(title) ||
-        siteAlias(selected, title) || "…" in selected || "..." in selected
 
     private fun affordableAlias(target: String, candidate: String, t: String, c: String): Boolean {
         // Only swap the terminal description, never strip a direction, phase, power or branch number.
@@ -227,6 +231,7 @@ object Names {
         return distinctive(stem) && stem == regular.removeSuffix(suffix)
     }
     fun score(target: String, candidate: String): Int {
+        if (truncated.containsMatchIn(target) || truncated.containsMatchIn(candidate)) return 0
         val a = normalize(target); val b = normalize(candidate)
         if (a.isEmpty() || b.isEmpty() || b in generic || genericTarget(target)) return 0
         if (inner(target).isNotEmpty() && (b == outer(target) || b == outer(target).removeSuffix("充电站"))) return 0
@@ -235,11 +240,16 @@ object Names {
         val bothWrapped = t.isNotBlank() && c.isNotBlank()
         if (bothWrapped) {
             if (outer(target).removeSuffix("充电站") != outer(candidate).removeSuffix("充电站")) return 0
-            if (t == c && t !in generic) return 990
+            if (t == c && t !in generic && wrapped.matches(target) && wrapped.matches(candidate)) return 990
             if (affordableAlias(target,candidate,t,c)) return AFFORDABLE_ALIAS
         }
         if (siteAlias(target, candidate)) return SITE_ALIAS
         if (bothWrapped) return 0
+        // A complete, unwrapped station name is not a substring match for a different branch.
+        if (t.isBlank() && listOf(a, b).any { value ->
+            val site = value.replace(companySuffix, "")
+            chargingSuffixes.any(site::endsWith)
+        }) return 0
         if (t.isNotBlank() && c.isBlank()) {
             // The operator may be omitted, not the identifying part of the station name.
             if (t.length < 6 || t in generic) return 0

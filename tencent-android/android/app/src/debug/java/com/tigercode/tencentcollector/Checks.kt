@@ -137,6 +137,42 @@ object Checks {
             flat.replace("重卡","重卡2号"),flat.replace("联运","联运西区"))) {
             expect("reject different site: $wrong", fast.verifiedScore(wrong,address)==0)
         }
+        // A company name on the suggestion can open a branded, abbreviated detail page.
+        val company="禹州市示例集中式快速充电站有限公司"
+        val business=Station(fixture("星星充电汽车充电站($company)","许昌市","禹州市")
+            .put("station_address","夏都街道103省道"))
+        val road="许昌市-禹州市-103省道示例运输有限公司对面停车场内"
+        val suggestion="$company,浏览过,充电站,$road"
+        val branded="星星充电(禹州市示例集中式快充站)"
+        val detail=screen(branded,"收藏此地点，当前未收藏，按钮","距你82公里，河南省${road.replace("-", "")}")
+        val selected=Names.best(screen(suggestion,"$branded,附近休闲展览"),business,true)
+        expect("company suggestion", selected?.name==company && selected.addr==road)
+        expect("company list", Names.best(screen(suggestion.replace(',', '，')),business,false)?.name==company)
+        expect("company direct detail", detail.detail && business.verifiedScore(detail.title,detail.address)==Names.SITE_ALIAS)
+        expect("company suggestion to branded detail", business.verifiedScore(detail.title,detail.address,selected!!.name)==Names.SITE_ALIAS)
+        expect("company legal form", business.verifiedScore(branded,road,company.replace("有限公司","有限责任公司"))>0)
+        expect("company brand omitted on detail", business.verifiedScore(Names.inner(branded),road,business.name)>0)
+        expect("company brand added on flat detail", business.verifiedScore("星星充电-${Names.inner(branded)}",road,company)>0)
+        expect("company reversed", Names.score(branded,company)==Names.SITE_ALIAS)
+        expect("company flat legal forms", Names.score(company,company.replace("有限公司","股份有限公司"))==Names.SITE_ALIAS)
+        expect("company flat rejects branch suffix", Names.score(company,"${company}东区")==0)
+        expect("company flat rejects missing branch", Names.score("${company}2号站",company)==0)
+        expect("flat station rejects extra branch", Names.score(flat,"${flat}2号站")==0)
+        expect("flat station rejects extra brand", Names.score(flat,"云快充-$flat")==0)
+        expect("company alias rejects tie", Names.best(screen(suggestion,suggestion+"乙"),business,true)==null)
+        expect("company alias rejects wrong road on suggestion", Names.best(screen(suggestion.replace("103","104")),business,true)==null)
+        expect("company alias rejects changed road on exact detail", business.verifiedScore(business.name,road.replace("103","104"),company)==0)
+        expect("company rejects changed operator on selection", business.verifiedScore(branded,road,"云快充($company)")==0)
+        expect("company rejects changed site on selection", business.verifiedScore(branded,road,company.replace("示例","示范"))==0)
+        expect("company rejects wrong county", business.verifiedScore(branded,road.replace("禹州市","长葛市"),company)==0)
+        expect("company rejects city only", business.verifiedScore(branded,"许昌市",company)==0)
+        expect("company keeps non-terminal company names", Names.score("星星充电(示例运输有限公司东门快充站)","星星充电(示例运输东门快充站)")==0)
+        for (other in listOf(branded.replace("星星充电","云快充"),"云快充-${Names.inner(branded)}",
+            branded.replace("快充站","超充站"),branded.replace("快充站","…快充站"),"${branded}2号站",
+            branded.replace("快充站","东区快充站"),branded.replace("快充站","二期快充站"),
+            branded.replace("快充站","2号快充站"),branded.replace("快充站","600kW快充站"))) {
+            expect("company rejects variant: $other",business.verifiedScore(other,road,company)==0)
+        }
         expect("HTTPS root", TaskClient.validRoot("https://test.invalid:8443/collector"))
         for (rootUrl in listOf("http://test.invalid", "https://token@test.invalid", "https://test.invalid/?k=x",
             "https://test.invalid/#x", "https://test.invalid/../b", "https://test.invalid:99999")) {

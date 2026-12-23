@@ -97,6 +97,55 @@ class HighFrequencyTest(unittest.TestCase):
                     capturedAt=self.clock.return_value*1000, payload=json.dumps(dict(remoteTaskId=task['id'], **payload)))
         return self.post(OBS, p, dict(deviceCode=p, leaseToken=task['leaseToken'], observations=[{**item, **extra}]), status)
 
+    def test_tx_session_is_read_only_and_pinned_across_stop(self):
+        body = {'deviceId': self.txid}
+        first = self.post(TX+'session', 'TENCENT', body)
+        self.assertEqual(first, dict(generation=0, secondsSinceStop=-1))
+        self.assertFalse(self.view()['online']['TENCENT'])
+        self.act(self.claim(), 'fail')
+        self.assertEqual(first, self.post(TX+'session', 'TENCENT', body))
+        self.assertEqual(next(iter(self.view()['jobs'].values()))['status'], 'PENDING')
+        with patch.object(api.tencent_recovery, 'release_all', return_value=0):
+            api._stop_collection_fleet('hf-tx-session-stop', 'test')
+        for op in ('claim', 'renew', 'result', 'status'):
+            reply = self.post(TX+op, 'TENCENT', dict(body, generation=0, phase='RETRYING'), 409)
+            self.assertEqual(reply['detail'], 'FLEET_STOPPED')
+        session = self.post(TX+'session', 'TENCENT', body)
+        self.assertEqual(session['generation'], 1)
+        self.assertEqual(self.view()['tencentWorker']['phase'], 'STOPPED')
+        self.assertEqual(hf.tencent_session(1, START, START + 15)['secondsSinceStop'], 14)
+        self.assertEqual(hf.tencent_session(1, '', START)['secondsSinceStop'], 0)
+        self.post(TX+'claim', 'TENCENT', dict(body, generation=1))
+        self.assertEqual(self.view()['tencentWorker']['phase'], 'WAITING')
+
+    def test_tx_worker_states_do_not_disclose_ids_or_extend_leases(self):
+        body = dict(deviceId=self.txid, generation=0)
+        self.post(TX+'status', 'TENCENT', body, 422)
+        self.post(TX+'status', 'TENCENT', dict(body, phase='invalid'), 422)
+        self.act(self.claim(), 'fail')
+        task = self.claim('TENCENT')
+        self.tx(task, 'renew')
+        self.tx(task, 'renew')  # lost first acknowledgement
+        self.assertEqual(self.view()['tencentWorker'], dict(phase='COLLECTING', at=START))
+        self.clock.return_value += 100
+        self.post(TX+'status', 'TENCENT', dict(body, phase='RETRYING'))
+        self.assertEqual(self.view()['tencentWorker']['phase'], 'RETRYING')
+        self.clock.return_value = START + hf.LEASE
+        self.assertEqual(self.view()['tencentWorker']['phase'], 'OFFLINE')
+        self.assertEqual(self.tx(task, 'renew', 409)['detail'], 'TASK_LEASE_STALE')
+        for phase in ('HUMAN', 'ERROR', 'STOPPED'):
+            self.post(TX+'status', 'TENCENT', dict(body, phase=phase))
+            self.assertEqual(self.view()['tencentWorker']['phase'], phase)
+            self.assertFalse(self.view()['online']['TENCENT'])
+
+    def test_tx_one_phone_stopping_does_not_hide_its_peer(self):
+        self.claim('TENCENT')
+        self.post(TX+'claim', 'TENCENT', dict(deviceId='tx-'+'b'*32, generation=0))
+        self.post(TX+'status', 'TENCENT', dict(deviceId=self.txid, generation=0, phase='STOPPED'))
+        self.assertEqual(self.view()['tencentWorker']['phase'], 'WAITING')
+        self.clock.return_value += hf.OFFLINE
+        self.assertEqual(self.view()['tencentWorker']['phase'], 'OFFLINE')
+
     def test_http_partial_then_tencent_fills_only_missing_and_price_is_not_overwritten(self):
         self.assertIsNone(self.claim('TENCENT'))
         self.assertIsNone(self.claim('AMAP'))

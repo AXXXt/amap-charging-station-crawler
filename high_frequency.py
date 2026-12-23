@@ -123,6 +123,47 @@ def tick(conn, now):
         _tick(conn, state, now)
 
 
+def tencent_session(generation, stopped_at, now):
+    # Conservative lower bound: both values are truncated to whole seconds.
+    # The phone compares this with monotonic elapsed time since the original tap,
+    # including *all* failed handshakes. No agreement between wall clocks required.
+    stopped = unix_timestamp(stopped_at)
+    age = max(0, now - stopped - 1) if stopped else 0
+    return dict(generation=generation, secondsSinceStop=age if generation else -1)
+
+
+def _tx_presence(state, device, phase, now):
+    workers = {k: v for k, v in state.get('txWorkers', {}).items() if now - v['at'] < OFFLINE}
+    state['txWorkers'] = workers
+    if phase in ('STOPPED', 'ERROR', 'HUMAN'):
+        workers.pop(device, None)
+        if not workers:
+            state['seen'].pop('TENCENT', None)
+            state['txLast'] = dict(phase=phase, at=now)
+        return
+    state.pop('txLast', None)
+    workers[device] = dict(phase=phase, at=now)
+
+
+def tencent_status(conn, device, phase, now):
+    # A diagnostic report is not a claim or lease renewal. In particular, a
+    # phone stuck uploading must not postpone fallback for unclaimed stations.
+    with _change(conn) as state:
+        _tx_presence(state, device, phase, now)
+
+
+def _tx_view(state, now):
+    workers = list(state.get('txWorkers', {}).values())
+    if not workers:
+        if state.get('txLast'):
+            return state['txLast']
+        seen = state['seen'].get('TENCENT')
+        return dict(phase='WAITING' if seen and now - seen < OFFLINE else 'OFFLINE', at=seen)
+    live = {w['phase'] for w in workers if now - w['at'] < OFFLINE}
+    phase = next((p for p in ('COLLECTING', 'RETRYING', 'WAITING') if p in live), 'OFFLINE')
+    return dict(phase=phase, at=max(w['at'] for w in workers))
+
+
 def stop(conn, now, device=None):
     with _change(conn) as state:
         released = 0
@@ -133,7 +174,7 @@ def stop(conn, now, device=None):
                 _advance(conn, j, 'RELEASE' if device else 'STOPPED', now)
         _finish(state, now)
         if not device:
-            state.update(stopped=True, nextAt=None, seen={})
+            state.update(stopped=True, nextAt=None, seen={}, txWorkers={}, txLast=dict(phase='STOPPED', at=now))
         return released
 
 
@@ -160,6 +201,8 @@ def claim(conn, platform, device, now):
                 return {'task': None, 'reason': 'HF_PEER_BUSY'}
         _tick(conn, state, now)
         state['seen'][platform] = now
+        if platform == 'TENCENT':
+            _tx_presence(state, device, 'WAITING', now)
         if platform == 'BAIDU' and (not state['jobs'] or state.get('stopped') or
                                     state.get('nextAt') and now >= state['nextAt']):
             roster = _roster(conn)
@@ -298,6 +341,8 @@ def action(conn, platform, device, task, token, op, now, request=None):
                 if _matches(receipt, device, task, token) and receipt['op'] == op:
                     return receipt['reply']
         job = _active(state, platform, device, task, token, now)
+        if platform == 'TENCENT':
+            _tx_presence(state, device, 'COLLECTING' if op == 'renew' else 'WAITING', now)
         if op in ('ack', 'progress', 'renew'):
             job['lease']['acknowledged'] = True
             return dict(status='RUNNING', task=_task(job, state['number']))
@@ -328,6 +373,7 @@ def view(conn, now):
     jobs = {poi: {k: j.get(k) for k in ('stage', 'status', 'attempts', 'missing', 'tariff', 'piles')}
             for poi, j in state['jobs'].items() if not j.get('withdrawn')}
     return dict(**public, jobs=jobs, pendingWrites=pending, intervalSeconds=INTERVAL,
+                tencentWorker=_tx_view(state, now),
                 online={p: now - state['seen'].get(p, 0) < OFFLINE for p in PLATFORMS})
 
 

@@ -575,6 +575,17 @@ function renderRound(round) {
   setText('hf-progress', round.number
     ? `第 ${round.number} 轮 · 已处理 ${finished} / ${jobs.length} 站 · 两项齐全 ${good} 站` : '尚未开始首轮');
   const workers = Object.entries(hfNames).map(([key, label]) => {
+    if (key === 'TENCENT' && round.tencentWorker) {
+      const { phase, at: last } = round.tencentWorker;
+      const states = { WAITING: '在线 · 等待补采', COLLECTING: '在线 · 采集中', RETRYING: '回传重试中',
+        HUMAN: '异常 · 需人工处理', ERROR: '异常 · 已暂停', STOPPED: '已停止', OFFLINE: '离线' };
+      if (Object.hasOwn(states, phase)) {
+        const good = phase === 'WAITING' || phase === 'COLLECTING';
+        const worker = element('span', `腾讯 ${states[phase]}`, good ? 'hf-good' : phase === 'STOPPED' ? '' : 'competitor-gap');
+        if (last) worker.title = `最近状态：${at(last)} · 北京时间`;
+        return worker;
+      }
+    }
     const online = round.online[key];
     return element('span', `${label} ${online ? '在线' : '未连接'}`, online ? 'hf-good' : '');
   });

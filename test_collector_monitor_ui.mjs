@@ -372,6 +372,20 @@ test('high-frequency list: expired login clears the roster and reopens login', a
   assert.equal(app.ids.get('refresh').disabled, true);
 });
 
+test('Tencent high-frequency status uses a fixed vocabulary, never raw errors', async () => {
+  for (const [phase, label] of Object.entries({ WAITING: '在线 · 等待补采', COLLECTING: '在线 · 采集中', RETRYING: '回传重试中',
+    HUMAN: '异常 · 需人工处理', ERROR: '异常 · 已暂停', STOPPED: '已停止', OFFLINE: '离线', privateDetails: '未连接' })) {
+    const app = createHarness({ hash: '#high-frequency', extraRoute(target, options, response) {
+      return response(200, { checkedAt: 1800000000, radiusMeters: 5000, historyAvailable: true, centers: [],
+        round: { number: 0, intervalSeconds: 1800, jobs: {}, online: { TENCENT: false }, tencentWorker: { phase, at: 1799999999 } } });
+    } });
+    await app.login(); await new Promise(resolve => setImmediate(resolve));
+    const text = app.ids.get('hf-workers').textContent;
+    assert.ok(text.includes(`腾讯 ${label}`), text);
+    assert.doesNotMatch(text, /privateDetails/);
+  }
+});
+
 test('high-frequency round: per-field sources, active handoff, timer, and no previous pile count', async () => {
   const app = createHarness({ hash: '#high-frequency', extraRoute(target, options, response) {
     const checkedAt = 1800000000;

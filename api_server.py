@@ -2369,21 +2369,36 @@ def tencent_monitor(response: Response, x_collector_monitor_key: Optional[str] =
         raise HTTPException(503, "TENCENT_QUEUE_UNAVAILABLE")
 
 
+class TencentHighFrequencyRequest(tencent_recovery.Request):
+    phase: Optional[Literal['RETRYING', 'STOPPED', 'ERROR', 'HUMAN']] = None
+
+
 @app.post("/api/v1/tencent/high-frequency/{op}")
-def tencent_high_frequency(op: Literal["claim", "renew", "release", "result"], request: tencent_recovery.Request,
-                           response: Response, authorization: Optional[str] = Header(None)):
+def tencent_high_frequency(op: Literal["session", "claim", "renew", "release", "result", "status"],
+                           request: TencentHighFrequencyRequest, response: Response,
+                           authorization: Optional[str] = Header(None)):
     tencent_recovery.authorize(authorization)
     response.headers["Cache-Control"] = "no-store"
     if not site_exploration_bridge.enabled:
         raise HTTPException(503, 'TENCENT_DISABLED')
     try:
         with fleet_control.dispatch_guard(MOBILE_DB_PATH), closing(mobile_conn()) as conn:
-            generation, released = conn.execute('SELECT generation,release_complete FROM fleet_control WHERE id=1').fetchone()
+            generation, released, stopped_at = conn.execute(
+                'SELECT generation,release_complete,requested_at FROM fleet_control WHERE id=1').fetchone()
+            # A handshake never leases work, changes presence or resumes the fleet. 0.2.6
+            # retains its manual, generation-less claim; new clients pin every operation.
+            if op == 'session' and released:
+                return high_frequency.tencent_session(generation, stopped_at, int(time.time()))
             manual = op == 'claim' and request.generation is None
             if not released or not manual and request.generation != generation:
                 raise HTTPException(409, 'FLEET_STOPPED')
             now = int(time.time())
-            if op == 'claim':
+            if op == 'status':
+                if not request.phase:
+                    raise HTTPException(422, 'HF_PHASE_REQUIRED')
+                high_frequency.tencent_status(conn, request.deviceId, request.phase, now)
+                reply = {'status': 'OK'}
+            elif op == 'claim':
                 reply = high_frequency.claim(conn, 'TENCENT', request.deviceId, now)
             else:
                 reply = high_frequency.action(conn, 'TENCENT', request.deviceId, request.taskId,

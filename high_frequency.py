@@ -14,6 +14,7 @@ import collector_competitors
 import collector_diagnostics
 import collector_monitor
 import daily_tariff_policy
+import high_frequency_history as history
 import monitor_scheduler
 import tencent_recovery
 from site_exploration_bridge import (_complete_live_card, _pile_snapshot_summary,
@@ -53,15 +54,21 @@ def _roster(conn):
     result = {}
     for center in collector_competitors.grouped_stations(removed)['centers']:
         for station in center['competitors']:
-            result.setdefault(station['poiId'], station)
+            item = result.setdefault(station['poiId'], dict(station, centerIds=[]))
+            item['centerIds'].append(center['id'])
     return result
 
 
 def _open(state, roster, now):
+    if state['number'] and state.get('finishedAt'):
+        state['history'] = [history.snapshot(state), *state.get('history', [])][:history.LIMIT]
     number = state['number'] + 1
     state.update(number=number, startedAt=now, finishedAt=None, nextAt=None, stopped=False, jobs={})
     for i, (poi, station) in enumerate(roster.items(), 1):
-        state['jobs'][poi] = dict(station=station, serial=number * 1000 + i, stage='BAIDU',
+        details = station.copy()
+        center_ids = details.pop('centerIds', None)
+        state['jobs'][poi] = dict(station=details, centerIds=center_ids,
+                                  serial=number * 1000 + i, stage='BAIDU',
                                   readyAt=now, missing=BOTH, attempts=[], lease=None, status='PENDING')
 
 
@@ -246,11 +253,10 @@ def _mobile_fields(payload, platform, missing, captured, now):
     return result
 
 
-def _record(conn, j, payload, captured, now):
+def _record(conn, j, payload, captured, now, started_at):
     lease, station, platform = j['lease'], j['station'], j['stage']
     if payload.get('priceScheduleCapturedAt'):
-        j['tariff'] = dict(platform=platform, at=payload['priceScheduleCapturedAt'] // 1000,
-                           reused=payload['priceScheduleMode'] == 'REUSED')
+        j['tariff'] = history.tariff(payload, platform, payload['priceScheduleCapturedAt'] // 1000, started_at)
         lease['filled'] |= TARIFF
     if _complete_live_card(payload):
         _, summary = _pile_snapshot_summary(payload)
@@ -282,7 +288,7 @@ def upload(conn, platform, device, token, item, payload, now):
             captured = unix_timestamp(item.get('capturedAt'))
             _fresh(captured, j, now)
             fields = _mobile_fields(payload, platform, j['missing'], captured, now)
-            _record(conn, j, fields, captured, now)
+            _record(conn, j, fields, captured, now, state['startedAt'])
             lease['observation'] = obs
         return dict(accepted=int(not duplicate), duplicates=int(duplicate), acceptedIds=[] if duplicate else [obs],
                     duplicateIds=[obs] if duplicate else [], failedIds=[], errors=[])
@@ -312,7 +318,7 @@ def action(conn, platform, device, task, token, op, now, request=None):
                                'priceScheduleCapturedAt', 'priceSchedulePlatform', 'priceScheduleMode',
                                'tencentPriceGroups', 'priceTrendTitle')}
                 payload['tencentMatchedName'] = request.matchedName
-                _record(conn, job, payload, captured, now)
+                _record(conn, job, payload, captured, now, state['startedAt'])
         _advance(conn, job, op.upper(), now)
         _finish(state, now)
         reply = dict(status=job['status'], filled=lease['filled'], remaining=job['missing'],
@@ -325,9 +331,8 @@ def view(conn, now):
     state = _read(conn)
     pending = conn.execute('SELECT COUNT(*) FROM hf_outbox').fetchone()[0]
     public = {k: state.get(k) for k in ('number', 'startedAt', 'finishedAt', 'nextAt', 'stopped')}
-    jobs = {poi: {k: j.get(k) for k in ('stage', 'status', 'attempts', 'missing', 'tariff', 'piles')}
-            for poi, j in state['jobs'].items() if not j.get('withdrawn')}
-    return dict(**public, jobs=jobs, pendingWrites=pending, intervalSeconds=INTERVAL,
+    return dict(**public, jobs=history.visible_jobs(state), history=state.get('history', []),
+                pendingWrites=pending, intervalSeconds=INTERVAL,
                 online={p: now - state['seen'].get(p, 0) < OFFLINE for p in PLATFORMS})
 
 

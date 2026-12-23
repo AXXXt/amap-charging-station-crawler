@@ -73,14 +73,14 @@ function message(id, value) {
   $(id).hidden = !value;
 }
 
-async function request(path, { method = 'GET', body, providedKey = key } = {}) {
+async function request(path, { method = 'GET', body, providedKey = key, timeout } = {}) {
   const headers = providedKey ? { 'X-Collector-Monitor-Key': providedKey } : {};
   if (body) headers['Content-Type'] = 'application/json';
   const url = new URL(endpoint + path, location.origin);
   if (demoMode && method === 'GET') url.searchParams.set('demo', '1');
   const response = await fetch(url, {
     method, headers, body: body ? JSON.stringify(body) : undefined, cache: 'no-store',
-    signal: AbortSignal.timeout(method === 'POST' ? 22000 : 17000),
+    signal: AbortSignal.timeout(timeout ?? (method === 'POST' ? 22000 : 17000)),
   });
   const result = await response.json().catch(() => ({}));
   if (!response.ok) throw Object.assign(new Error(result.detail), { status: response.status });
@@ -433,7 +433,198 @@ const competitorColumns = ['竞品站点', '距离', '空闲 / 总枪数', '分�
 let competitorData = null, competitorSelection = null, competitorError = '';
 let competitorSerial = 0, competitorBusy = false, nextCompetitorCheck = 0;
 
+let hfSelected = null, hfRowsKey = '', hfOptionsKey = '';
+let hfReportSerial = 0, hfGenerating = false, hfReport = null;
+const hfRound = () => hfSelected || competitorData?.round;
+const hfId = round => `${round.number}:${round.startedAt}`;
+const hfStamp = stamp => at(stamp, at(stamp, date) === at(competitorData.checkedAt, date) ? minutes : roundTime);
+const hfMoney = new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 6 });
+
+function clearHfReport() {
+  hfReportSerial++;
+  hfGenerating = false;
+  hfReport = null;
+  $('hf-report').hidden = $('hf-report-body').hidden = $('hf-insights').hidden = true;
+  $('hf-copy').hidden = $('hf-save').hidden = true;
+  $('hf-pricing').hidden = $('hf-rates').hidden = true;
+  $('hf-rate-rows').replaceChildren();
+  for (const id of ['hf-price-summary', 'hf-pricing-title', 'hf-rates-label', 'hf-report-title', 'hf-report-meta', 'hf-statistics', 'hf-analysis', 'hf-report-note']) setText(id, '');
+  message('hf-report-note', '');
+}
+
+function updateHfControls() {
+  const round = hfRound();
+  $('hf-controls').hidden = !round?.number;
+  if (!round?.number) return;
+  const history = competitorData.history || [];
+  const pinned = hfSelected && !history.some(r => hfId(r) === hfId(hfSelected));
+  const rounds = pinned ? [hfSelected, ...history] : history;
+  const signature = [competitorData.round.number, ...rounds.map(hfId)].join('|');
+  if (signature !== hfOptionsKey) {
+    $('hf-select').replaceChildren(new Option(`实时 · 第 ${competitorData.round.number} 轮`, ''),
+      ...rounds.map(r => new Option(`第 ${r.number} 轮 · ${at(r.startedAt, roundTime)}`, hfId(r))));
+    hfOptionsKey = signature;
+  }
+  $('hf-select').value = hfSelected ? hfId(hfSelected) : '';
+  $('hf-live').hidden = !hfSelected;
+  const button = $('hf-generate');
+  const preview = previewMode || Boolean(snapshot?.preview);
+  button.disabled = hfGenerating || preview || Boolean(pinned) || !Object.keys(round.jobs).length;
+  button.title = preview ? '只读预览不调用模型' : pinned ? '此轮已超出报告保留范围' : '仅发送匿名汇总和可比价差，不发送站名和设备信息';
+  button.textContent = hfGenerating ? '正在生成…' : hfReport && hfId(hfReport) === hfId(round) ? '重新生成报告' : '生成总结报告';
+}
+
+const hfFee = amount => amount == null ? '未提供' : hfMoney.format(amount);
+const hfRateColumns = ['竞品站点', '类型与来源', '适用时段', '电费', '服务费', '总价', '与上轮比'];
+function hfRateCells(rate) {
+  return [rate.station, `${rate.kind} · ${rate.source}`, rate.period, hfFee(rate.elecFee), hfFee(rate.serviceFee),
+    hfFee(rate.totalPrice), [rate.issue, rate.change].filter(Boolean).join('；')];
+}
+
+function renderHfPrices(pricing) {
+  if (!pricing) return;
+  $('hf-pricing').hidden = false;
+  setText('hf-pricing-title', `电价与服务费 · ${pricing.asOf}（本轮开始时）`);
+  setText('hf-price-summary', pricing.summary);
+  const rows = pricing.rows || [];
+  if (!rows.length) return;
+  setText('hf-rates-label', `分站价格明细（${rows.length} 条，元/度）`);
+  $('hf-rates').hidden = false;
+  $('hf-rates').open = rows.length <= 9;
+  $('hf-rate-rows').replaceChildren(...rows.map(rate => {
+    const tr = element('tr');
+    hfRateCells(rate).forEach((text, index) => {
+      const td = element('td', text, index >= 3 && index <= 5 ? 'number' : '');
+      td.dataset.label = hfRateColumns[index];
+      if (index === 6 && rate.issue) td.className = 'competitor-gap';
+      tr.append(td);
+    });
+    return tr;
+  }));
+}
+
+async function generateHfReport() {
+  const round = hfRound();
+  if (!connected || !isCompetitorPage() || !round?.number || $('hf-generate').disabled || hfGenerating) return;
+  clearHfReport();
+  const serial = hfReportSerial;
+  hfGenerating = true;
+  updateHfControls();
+  $('hf-report').hidden = false;
+  setText('hf-report-title', `第 ${round.number} 轮总结报告`);
+  setText('hf-report-meta', '正在汇总本轮数据并请求 DeepSeek 解读…');
+  try {
+    const result = await request('/high-frequency/report', { method: 'POST', timeout: 40000,
+      body: { number: round.number, startedAt: round.startedAt } });
+    if (serial !== hfReportSerial) return;
+    if (hfId(result) !== hfId(round) || !result.summary) throw new Error('Invalid round');
+    hfReport = result;
+    setText('hf-report-meta', `${result.status} · 生成于 ${at(result.asOf, roundTime)} · ${result.model || '本地统计'}`);
+    setText('hf-statistics', result.summary);
+    renderHfPrices(result.pricing);
+    setText('hf-analysis', result.analysis || '');
+    $('hf-insights').hidden = !result.analysis;
+    $('hf-report-body').hidden = $('hf-copy').hidden = $('hf-save').hidden = false;
+    message('hf-report-note', result.notice || '不计入页面上的历史参考值。价格按北京时间匹配价表，并非实际结算价。模型解读仅供参考。');
+  } catch (error) {
+    if (serial !== hfReportSerial) return;
+    if (error.status === 401) { logout(); showAuth(); return; }
+    setText('hf-report-meta', error.status === 409 ? '该轮已不在可用记录中，请刷新后选择其他轮次。' : '报告生成失败，请稍后重试。');
+  } finally {
+    if (serial === hfReportSerial) { hfGenerating = false; updateHfControls(); }
+  }
+}
+
+function hfReportText() {
+  const { pricing, summary, analysis, notice } = hfReport;
+  const parts = [$('hf-report-title').textContent, $('hf-report-meta').textContent];
+  if (pricing) parts.push($('hf-pricing-title').textContent + '，北京时间，按价表而非实际结算价\n' + pricing.summary);
+  parts.push('采集与枪数\n' + summary, analysis ? 'DeepSeek 解读（仅供参考）\n' + analysis : notice);
+  if (pricing?.rows?.length) {
+    parts.push([$('hf-rates-label').textContent, hfRateColumns.join('\t'),
+      ...pricing.rows.map(row => hfRateCells(row).join('\t'))].join('\n'));
+  }
+  return parts.filter(Boolean).join('\n\n');
+}
+
+$('hf-generate').addEventListener('click', generateHfReport);
+$('hf-close').addEventListener('click', () => { clearHfReport(); updateHfControls(); $('hf-generate').focus(); });
+$('hf-copy').addEventListener('click', async () => {
+  const record = hfReport;
+  if (!record) return;
+  try {
+    await navigator.clipboard.writeText(hfReportText());
+    if (hfReport === record) message('hf-report-note', '已复制报告。');
+  } catch {
+    if (hfReport === record) message('hf-report-note', '浏览器未允许复制，请手动选择文字或下载文本。');
+  }
+});
+$('hf-save').addEventListener('click', () => {
+  if (!hfReport) return;
+  const link = element('a');
+  link.href = URL.createObjectURL(new Blob(['\ufeff', hfReportText()], { type: 'text/plain;charset=utf-8' }));
+  link.download = `高频采集-第${hfReport.number}轮-${hfReport.asOf}.txt`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+});
+
+function chooseHfRound(value) {
+  if (!competitorData) return;
+  hfSelected = (competitorData.history || []).find(r => hfId(r) === value) || null;
+  clearHfReport();
+  renderHfRows();
+  renderCompetitorStatus();
+}
+$('hf-select').addEventListener('change', event => chooseHfRound(event.target.value));
+$('hf-live').addEventListener('click', () => { chooseHfRound(''); $('hf-select').focus(); });
+
+// A missing live field can refer back independently. These values never enter round.jobs.
+function hfReference(poi, key) {
+  if (hfSelected) return null;
+  const found = competitorData.history?.find(r => r.number < competitorData.round.number && r.jobs[poi]?.[key]);
+  return found ? { ...found.jobs[poi][key], round: found.number } : null;
+}
+
+function hfPrice(tariff) {
+  if (tariff.low == null || tariff.high == null) return tariff.reused ? '当日复用' : '已采集';
+  const low = hfMoney.format(tariff.low), high = hfMoney.format(tariff.high);
+  return low === high ? low : `${low}–${high}`;
+}
+
+function hfCenters() {
+  if (!hfSelected) return competitorData.centers;
+  return competitorData.centers.map(c => ({ ...c, excluded: [],
+    competitors: [...c.competitors, ...c.excluded].filter(s => {
+      const job = hfSelected.jobs[s.poiId];
+      return job && (!job.centerIds || job.centerIds.includes(c.id));
+    }).sort((a, b) => a.distanceMeters - b.distanceMeters),
+  })).filter(c => c.competitors.length);
+}
+
+function renderHfRows() {
+  const round = hfRound(), data = competitorData, centers = hfCenters();
+  // Keep focus and expanded lists intact when nothing displayed has changed.
+  const signature = JSON.stringify([hfSelected?.number, round?.number, round?.jobs, data.history,
+    data.historyAvailable, centers, at(data.checkedAt, date)]);
+  if (signature === hfRowsKey) return;
+  const list = $('competitor-list');
+  const expanded = new Set([...list.querySelectorAll('section')].filter(g => g.querySelector('details')?.open).map(g => g.dataset.center));
+  const groups = centers.map(center => competitorGroup(center, data.historyAvailable, round));
+  for (const group of groups) {
+    const details = group.querySelector('details');
+    if (details && expanded.has(group.dataset.center)) details.open = true;
+  }
+  if (!groups.length && hfSelected) groups.push(element('p', '此轮没有可显示的站点记录。', 'panel panel-foot'));
+  list.replaceChildren(...groups);
+  hfRowsKey = signature;
+}
+
 function clearCompetitors() {
+  clearHfReport();
+  hfSelected = null;
+  hfRowsKey = hfOptionsKey = '';
+  $('hf-select').replaceChildren();
+  setText('hf-context', '');
   competitorSerial++;
   competitorBusy = false;
   competitorData = competitorSelection = null;
@@ -473,7 +664,7 @@ function competitorRow(center, station, available, round) {
   const cell = (value, className = '') => {
     const td = element('td', value, className);
     const index = row.children.length;
-    td.dataset.label = (live && { 4: '本轮进度', 5: '最近更新' }[index]) || competitorColumns[index];
+    td.dataset.label = (live && { 3: '分时总价 (元/度)', 4: '本轮进度', 5: '最近有效时间' }[index]) || competitorColumns[index];
     row.append(td);
     return td;
   };
@@ -482,24 +673,44 @@ function competitorRow(center, station, available, round) {
   cell((station.distanceMeters / 1000).toFixed(2) + ' km', 'number');
   if (live) {
     const { piles, tariff, stage, status, attempts = [] } = job || {};
-    const missing = !job || (stage === 'BAIDU' && !attempts.length) ? '—' : '缺失';
-    const filled = (label, field, numeric = false) => {
-      const gap = !field && missing !== '—' ? 'competitor-gap' : '';
-      const td = cell(field ? label : missing, numeric ? `number ${gap}` : gap);
-      if (field) td.append(element('small', `${hfNames[field.platform]} ${at(field.at, minutes)}`, 'hf-source'));
+    const endedGap = status === 'FAILED' || status === 'PARTIAL';
+    const empty = endedGap ? '未采到' : status === 'STOPPED' ? '已停止' : !job ? '下轮加入'
+      : round.archivedOnly ? '未见记录' : status === 'RUNNING' ? '采集中' : stage === 'BAIDU' ? '待首采' : '待补采';
+    const shownPiles = piles || hfReference(station.poiId, 'piles');
+    const shownPrice = tariff || hfReference(station.poiId, 'tariff');
+    const filled = (field, numeric) => {
+      const style = field?.round ? 'hf-reference' : !field ? endedGap ? 'competitor-gap' : 'hf-muted' : '';
+      const label = field && (numeric ? `${digits(field.idle)} / ${digits(field.total)}` : hfPrice(field));
+      const td = cell(label || empty, numeric ? `number ${style}` : style);
+      if (!field) return;
+      if (field.rates) {
+        td.title = Object.entries(field.rates).map(([kind, rate]) =>
+          `${kind} ${rate.period} · 电费 ${hfFee(rate.elecFee)} · 服务费 ${hfFee(rate.serviceFee)} · 总价 ${hfFee(rate.totalPrice)} 元/度`
+        ).join('\n');
+      }
+      const source = `${hfNames[field.platform]} ${hfStamp(field.at)}`;
+      const reused = field.reused && field.low != null ? '复用 · ' : '';
+      td.append(element('small', (field.round ? `第${field.round}轮 · ` : '') + reused + source, 'hf-source'));
     };
-    filled(piles && `${digits(piles.idle)} / ${digits(piles.total)}`, piles, true);
-    filled(tariff?.reused ? '当日复用' : '已采集', tariff);
-    const terminal = { COMPLETE: '两项齐全', PARTIAL: '仍缺一项', FAILED: '两项均缺', STOPPED: '已停止' };
+    filled(shownPiles, true);
+    filled(shownPrice, false);
+    const terminal = { COMPLETE: '两项齐全', PARTIAL: piles ? '仍缺电价' : '仍缺枪数', FAILED: '两项均缺', STOPPED: '已停止', RECORDED: '仅留单项记录' };
     const action = stage === 'BAIDU' ? '首采' : stage === 'TENCENT' ? '补采' : '兜底';
     const progress = stage ? `${status === 'PENDING' ? '待' : ''}${hfNames[stage]}${action}` : terminal[status] || '下轮加入';
-    const td = cell(progress, status === 'COMPLETE' ? 'hf-good' : status === 'FAILED' || status === 'PARTIAL' ? 'competitor-gap' : '');
+    const td = cell(progress, status === 'COMPLETE' ? 'hf-good' : endedGap ? 'competitor-gap' : '');
     const reasons = { OFFLINE: '未响应', TIMEOUT: '超时', RELEASE: '归还', FAIL: '失败' };
     const route = attempts.map(a => hfNames[a.platform] + (reasons[a.outcome] || ''));
     if (route.length) td.append(element('small', route.join(' → '), 'hf-source'));
-    const last = Math.max(0, piles?.at || 0, tariff?.at || 0, ...attempts.map(a => a.at));
-    cell(last ? at(last, roundTime) : '—');
-    cell().append(competitorAction(center, station, true));
+    const last = Math.max(0, shownPiles?.at || 0, shownPrice?.at || 0);
+    const fromHistory = last > Math.max(piles?.at || 0, tariff?.at || 0);
+    const updated = cell(last ? at(last, roundTime) : '暂无记录', fromHistory || !last ? 'hf-muted' : '');
+    if (fromHistory) updated.append(element('small', '历史参考', 'hf-source'));
+    const before = competitorData.history?.find(r => r.number === round.number - 1)?.jobs[station.poiId]?.piles;
+    if (piles && before && before.total === piles.total) {
+      const diff = piles.idle - before.idle;
+      updated.append(element('small', diff ? `空闲比上轮${diff > 0 ? '多' : '少'} ${Math.abs(diff)} 把` : '空闲与上轮持平', 'hf-source'));
+    }
+    if (!hfSelected) cell().append(competitorAction(center, station, true));
     return row;
   }
   const missing = sample ? '缺失' : '—';
@@ -528,7 +739,8 @@ function competitorGroup(center, available, round) {
     table.setAttribute('aria-label', center.name + '周边竞品站点');
     const head = element('thead');
     const labels = element('tr');
-    const columns = round?.number ? [...competitorColumns.slice(0, 4), '本轮进度', '最近更新', '操作'] : competitorColumns;
+    const columns = round?.number ? [...competitorColumns.slice(0, 3), '分时总价 (元/度)', '本轮进度', '最近有效时间', '操作'] : competitorColumns;
+    if (hfSelected) { columns.pop(); table.className += ' hf-readonly'; }
     columns.forEach((label, i) => labels.append(element('th', label, i === 1 || i === 2 ? 'number' : '')));
     head.append(labels);
     const body = element('tbody');
@@ -552,6 +764,11 @@ function competitorGroup(center, available, round) {
 function updateRoundTimer() {
   const round = competitorData?.round;
   if (!round || !isCompetitorPage()) return;
+  if (hfSelected) {
+    const end = hfSelected.finishedAt ? ` 至 ${hfStamp(hfSelected.finishedAt)}` : ' 开始';
+    setText('hf-timer', at(hfSelected.startedAt, roundTime) + end + (hfSelected.stopped ? ' · 已停止' : ''));
+    return;
+  }
   let text = '在百度采集端点击「高频采集」开启首轮';
   if (round.stopped) text = '已停止，等待百度端手动开启';
   else if (round.number) {
@@ -569,32 +786,47 @@ function updateRoundTimer() {
 function renderRound(round) {
   $('hf-round').hidden = !round;
   if (!round) return;
+  updateHfControls();
   const jobs = Object.values(round.jobs);
   const finished = jobs.filter(j => !j.stage && j.status !== 'STOPPED').length;
   const good = jobs.filter(j => j.status === 'COMPLETE').length;
+  const piles = jobs.map(j => j.piles).filter(Boolean);
+  const sum = field => digits(piles.reduce((total, p) => total + p[field], 0));
+  const coverage = round.archivedOnly ? `有记录 ${jobs.length} 站` : `已处理 ${finished} / ${jobs.length} 站`;
   setText('hf-progress', round.number
-    ? `第 ${round.number} 轮 · 已处理 ${finished} / ${jobs.length} 站 · 两项齐全 ${good} 站` : '尚未开始首轮');
-  const workers = Object.entries(hfNames).map(([key, label]) => {
+    ? `第 ${round.number} 轮 · ${coverage} · 两项齐全 ${good} 站` : '尚未开始首轮');
+  const workers = hfSelected ? [element('span', '历史回看 · 只读', 'hf-historical')] : Object.entries(hfNames).map(([key, label]) => {
     const online = round.online[key];
     return element('span', `${label} ${online ? '在线' : '未连接'}`, online ? 'hf-good' : '');
   });
   if (round.pendingWrites) workers.push(element('span', `${digits(round.pendingWrites)} 条回传待入库`, 'competitor-gap'));
+  if (piles.length) workers.push(element('span', `空闲 ${sum('idle')} / ${sum('total')} 把（${piles.length} 站）`));
+  if (jobs.length) workers.push(element('span', `有效电价 ${jobs.filter(j => j.tariff).length} 站`));
   $('hf-workers').replaceChildren(...workers);
+  const usingHistory = !hfSelected && competitorData.centers.some(center => center.competitors.some(({ poiId }) => {
+    const job = round.jobs[poiId];
+    return !job?.piles && hfReference(poiId, 'piles') || !job?.tariff && hfReference(poiId, 'tariff');
+  }));
+  setText('hf-context', hfSelected ? (round.archivedOnly ? '仅显示当时已入库的记录，无法推断整轮缺项。' : '仅显示该轮结果，不补入其他轮次的数据。')
+    : usingHistory ? '标有轮次的数值为历史参考，不计入本轮统计。' : '');
   updateRoundTimer();
 }
 
 function renderCompetitorStatus() {
   const data = competitorData;
-  const count = new Set(data?.centers.flatMap(center => center.competitors.map(s => s.poiId))).size;
-  renderRound(data?.round);
-  const explanation = data?.round?.number ? '每 30 分钟一轮，百度首采，腾讯补缺，高德兜底。' : '首轮前显示最近入库记录。';
-  setText('finding', data ? `${digits(data.centers.length)} 个自营站，${data.radiusMeters / 1000} 公里内共 ${digits(count)} 个竞品站。${explanation}`
+  const centers = data ? hfCenters() : [];
+  const count = new Set(centers.flatMap(center => center.competitors.map(s => s.poiId))).size;
+  renderRound(hfRound());
+  const explanation = hfSelected ? '正在回看历史记录，名单操作仅在实时视图可用。'
+    : data?.round?.number ? '每 30 分钟一轮，百度首采，腾讯补缺，高德兜底。' : '首轮前显示最近入库记录。';
+  setText('finding', data ? `${digits(centers.length)} 个自营站，${data.radiusMeters / 1000} 公里内共 ${digits(count)} 个竞品站。${explanation}`
     : '查看自营站周边 5 公里内的重卡竞品站点及采集情况。');
   if (!connected || failure) return;
   setText('sync-state', data ? `查询时间 ${at(data.checkedAt)} · 北京时间` : competitorError ? '读取失败' : '正在读取名单…');
   $('sync-state').dataset.tone = competitorError || (data && !data.historyAvailable) ? 'warn' : data ? 'good' : 'neutral';
   message('competitor-status', $('competitor-list').inert ? '正在保存名单…' : competitorError || (data && !data.historyAvailable
-    ? demoMode ? '演示模式仅展示竞品名单，不读取采集记录。' : '采集记录暂不可用，当前仅显示竞品名单。' : ''));
+    ? demoMode ? '演示模式仅展示竞品名单，不读取采集记录。' : '采集记录暂不可用，当前仅显示竞品名单。'
+    : data?.archiveAvailable === false ? '早期入库记录暂不可用，已保留本轮和可用的历史轮次。' : ''));
 }
 
 async function loadCompetitors(automatic = false) {
@@ -604,27 +836,16 @@ async function loadCompetitors(automatic = false) {
   try {
     const data = await request('/high-frequency');
     if (serial !== competitorSerial) return;
-    // Avoid closing the removed list or losing keyboard focus on unchanged polls.
-    if (competitorData?.historyAvailable !== data.historyAvailable || competitorData?.round?.number !== data.round?.number ||
-        JSON.stringify(competitorData?.round?.jobs) !== JSON.stringify(data.round?.jobs) ||
-        JSON.stringify(competitorData?.centers) !== JSON.stringify(data.centers)) {
-      const expanded = new Set([...$('competitor-list').querySelectorAll('section')].filter(g => g.querySelector('details')?.open).map(g => g.dataset.center));
-      const groups = data.centers.map(center => competitorGroup(center, data.historyAvailable, data.round));
-      for (const group of groups) {
-        const details = group.querySelector('details');
-        if (details && expanded.has(group.dataset.center)) details.open = true;
-      }
-      $('competitor-list').replaceChildren(...groups);
-    }
     hfCheckedMs = Date.now();
     competitorData = data;
+    if (hfSelected) hfSelected = data.history?.find(r => hfId(r) === hfId(hfSelected)) || hfSelected;
+    renderHfRows();
     competitorError = '';
     nextCompetitorCheck = Date.now() + (data.round ? 5000 : 25000);
   } catch (error) {
     if (serial !== competitorSerial) return;
-    clearCompetitors();
     if (error.status === 401) { logout(); showAuth(); return; }
-    competitorError = '竞品名单读取失败，请刷新重试。';
+    competitorError = competitorData ? '刷新失败，保留上次查询结果，请留意查询时间。' : '竞品名单读取失败，请刷新重试。';
   } finally {
     if (serial === competitorSerial) competitorBusy = $('competitor-list').inert = false;
     if (isCompetitorPage()) renderCompetitorStatus();
@@ -633,7 +854,7 @@ async function loadCompetitors(automatic = false) {
 
 async function changeCompetitor(change) {
   const list = $('competitor-list');
-  if (!change || list.inert || !connected || !isCompetitorPage() || previewMode || snapshot?.preview) return;
+  if (!change || hfSelected || list.inert || !connected || !isCompetitorPage() || previewMode || snapshot?.preview) return;
   const serial = ++competitorSerial; // An earlier GET must not put a removed row back.
   competitorBusy = list.inert = true;
   message('competitor-status', '正在保存名单…');
@@ -1478,7 +1699,7 @@ function render() {
   const preview = snapshot?.preview;
   $('preview-banner').hidden = !preview;
   setText('preview-note', preview || '');
-  message('notice', interactionNotice || (failure ? '刷新失败，当前数据暂不可用。' : isCompetitorPage() ? ''
+  message('notice', interactionNotice || (failure ? isCompetitorPage() && competitorData ? '刷新失败，当前显示上次查询结果。' : '刷新失败，当前数据暂不可用。' : isCompetitorPage() ? ''
     : connected && !ingestion ? '暂未取得真实入库数据，速度和覆盖率显示为 —。'
       : connected && !operations ? '暂未取得设备与恢复日志，停采按钮暂不可用。' : ''));
   if (failure) setText('sync-state', '刷新失败');
@@ -1545,7 +1766,7 @@ function render() {
   if (ingestion && !ingestion.total) note += ' 未能核实两个平台均有唯一活动批次。';
   if (competitorPage) {
     renderCompetitorStatus();
-    note = '电桩状态每轮重采，分时电价可复用当日有效记录，仅有当前价格不计入。三端分开运行，在线表示近 3 分钟内连接过高频队列。';
+    note = '可回看最近 12 轮。枪数每轮重采，分时电价可复用当日有效记录，展示各时段的总价范围。在线表示近 3 分钟内连接过高频队列。';
   }
   setText('data-note', note);
 }

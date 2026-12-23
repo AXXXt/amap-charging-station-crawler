@@ -229,8 +229,42 @@
     <section id="high-frequency-view" hidden aria-labelledby="page-title">
       <p id="competitor-status" class="notice" role="status" hidden></p>
       <section id="hf-round" class="panel digits" aria-label="高频轮次" hidden>
-        <div class="hf-summary"><h2 id="hf-progress"></h2><span id="hf-timer"></span></div>
-        <div id="hf-workers"></div>
+        <div class="hf-summary">
+          <div>
+            <h2 id="hf-progress"></h2>
+            <div id="hf-workers"></div>
+          </div>
+          <div class="hf-controls" id="hf-controls" hidden>
+            <label for="hf-select" class="sr-only">查看高频轮次</label>
+            <select id="hf-select"></select>
+            <button id="hf-live" type="button" hidden>回到实时</button>
+            <button id="hf-generate" type="button" class="primary-button" aria-controls="hf-report">生成总结报告</button>
+          </div>
+        </div>
+        <div class="hf-detail"><span id="hf-context"></span><span id="hf-timer"></span></div>
+      </section>
+      <section id="hf-report" class="panel" aria-labelledby="hf-report-title" hidden>
+        <div class="panel-head">
+          <div><h2 id="hf-report-title"></h2><p id="hf-report-meta" role="status"></p></div>
+          <div class="hf-controls">
+            <button id="hf-copy" type="button" hidden>复制报告</button>
+            <button id="hf-save" type="button" hidden>下载文本</button>
+            <button id="hf-close" type="button" aria-label="关闭总结报告">关闭</button>
+          </div>
+        </div>
+        <div id="hf-report-body" hidden>
+          <div id="hf-pricing" hidden><h3 id="hf-pricing-title"></h3><p id="hf-price-summary"></p></div>
+          <div id="hf-coverage"><h3>采集与枪数</h3><p id="hf-statistics"></p></div>
+          <div id="hf-insights" hidden><h3>DeepSeek 解读</h3><p id="hf-analysis"></p></div>
+        </div>
+        <details id="hf-rates" hidden>
+          <summary id="hf-rates-label"></summary>
+          <table class="digits" aria-label="各站时段电费与服务费明细，单位元每度">
+            <thead><tr><th>竞品站点</th><th>类型与来源</th><th>适用时段</th><th class="number">电费</th><th class="number">服务费</th><th class="number">总价</th><th>与上轮比</th></tr></thead>
+            <tbody id="hf-rate-rows"></tbody>
+          </table>
+        </details>
+        <p id="hf-report-note" class="panel-foot" role="status" hidden></p>
       </section>
       <div id="competitor-list"></div>
     </section>

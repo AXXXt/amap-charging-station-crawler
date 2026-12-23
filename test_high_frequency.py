@@ -266,6 +266,15 @@ class HighFrequencyTest(unittest.TestCase):
         self.assertTrue(t2['id'] != t['id'])
         self.assertIsNone(self.view()['jobs'][t['stationId']]['piles'])
         self.assertEqual(self.view()['number'], 2)
+        res = self.client.get(MONITOR, headers=self.ui)
+        self.assertNotIn(t['leaseToken'], res.text)
+        self.assertNotIn(t2['leaseToken'], res.text)
+        previous, = res.json()['history']
+        self.assertNotIn('history', previous)
+        self.assertNotIn('receipts', res.text)
+        self.assertEqual(1, previous['number'])
+        self.assertEqual(0, previous['jobs'][t['stationId']]['piles']['idle'])
+        self.assertEqual(0.62, previous['jobs'][t['stationId']]['tariff']['high'])
         self.act(t, 'complete', 409)
 
     def test_slow_round_does_not_overlap_or_catch_up(self):
@@ -376,6 +385,86 @@ class HighFrequencyTest(unittest.TestCase):
         self.assertFalse(hf._mobile_fields({'currentPrice': '1.2'}, 'AMAP', 3, START, START))
         self.assertTrue(hf._mobile_fields({'currentPrice': '1.2', 'uniformPriceConfirmed': True}, 'AMAP', 3, START, START))
         self.assertFalse(hf._mobile_fields(PILES, 'AMAP', hf.TARIFF, START, START))
+
+    def test_report_uses_exact_round_not_the_live_reference_or_client_facts(self):
+        url = MONITOR + '/report'
+        body = dict(number=1, startedAt=START)
+        task = self.claim()
+        self.upload(task, {**PRICE, **PILES})
+        self.act(task, 'complete')
+        self.clock.return_value += 1800
+        self.claim()
+        with patch.dict(os.environ, HF_REPORT_API_KEY=''), patch.object(api.high_frequency_report.requests, 'post') as post:
+            self.assertEqual(401, self.client.post(url, json=body).status_code)
+            self.assertEqual(422, self.client.post(url, headers=self.ui, json=dict(body, prompt='client')).status_code)
+            self.assertEqual(409, self.client.post(url, headers=self.ui, json=dict(body, startedAt=START+1)).status_code)
+            res = self.client.post(url, headers=self.ui, json=body)
+            self.assertEqual('no-store', res.headers['Cache-Control'])
+            self.assertEqual('已结束', res.json()['status'])
+            self.assertIn('空闲 0 / 12', res.json()['summary'])
+            self.assertIn('0.62 元/度', res.json()['summary'])
+            self.assertIn('电费 0.42，服务费 0.20，总价 0.62', res.json()['pricing']['summary'])
+            self.assertEqual('全天', res.json()['pricing']['rows'][0]['period'])
+            self.assertIn('零空闲', res.json()['summary'])
+            self.assertIsNone(res.json()['model'])
+            self.assertIn('本地统计', res.json()['notice'])
+            live = self.client.post(url, headers=self.ui, json=dict(number=2, startedAt=START+1800)).json()
+            self.assertIn('尚无有效枪数', live['summary'])
+            self.assertEqual([], live['pricing']['rows'])
+            self.assertNotIn('0.62', live['pricing']['summary'])
+            self.assertNotIn('0 / 12', live['summary'])
+            self.assertNotIn('仍缺项', live['summary'])
+            post.assert_not_called()
+        self.assertEqual(2, self.view()['number'])
+
+    def test_legacy_history_query_only_uses_hf_rows_and_merges_same_round(self):
+        self.configure(2)
+        task = self.claim()
+        # Simulate an upgrade during round 8: no archive in the old JSON.
+        with closing(api.mobile_conn()) as conn, hf._change(conn) as state:
+            state['number'] = 8
+        poi = task['stationId']
+        key = hf.station_source_key(poi)
+        started = START - 1800
+        rows = [dict(source_key=key, task_id=ident, captured_at=started+30+i, price_json=json.dumps(price),
+                     pile_idle=idle, pile_busy=total-idle, pile_total=total)
+                for i, (ident, price, idle, total) in enumerate([
+                    (f'HF-BAIDU-7001-{started}', PRICE, 0, 0),
+                    (f'HF-TENCENT-7001-{started}', {}, 0, 10),
+                    (f'HF-AMAP-7001-{started}-other', {}, 4, 4),
+                    (f'HF-AMAP-8001-{START}', {}, 6, 6),
+                    ('ORDINARY', PRICE, 8, 8),
+                ])]
+        with patch.object(api, '_mysql_configured', return_value=True), \
+                patch.object(api.high_frequency_history, 'time') as clock, \
+                patch.object(api, '_monitor_mysql_conn') as connect:
+            cursor = connect.return_value.cursor.return_value.__enter__.return_value
+            cursor.fetchall.return_value = rows
+            clock.monotonic.return_value = 12345
+            response = self.client.get(MONITOR, headers=self.ui).json()
+            self.assertTrue(response['archiveAvailable'])
+            self.assertIsNone(response['round']['jobs'][poi]['piles'])
+            archive, = response['history']
+            self.assertEqual(7, archive['number'])
+            self.assertTrue(archive['archivedOnly'])
+            job = archive['jobs'][poi]
+            self.assertEqual(0, job['piles']['idle'])
+            self.assertEqual('TENCENT', job['piles']['platform'])
+            self.assertEqual(0.62, job['tariff']['low'])
+            self.assertEqual('BAIDU', job['tariff']['platform'])
+            self.assertEqual(0.2, job['tariff']['rates']['快充']['serviceFee'])
+            self.assertEqual([archive], self.client.get(MONITOR, headers=self.ui).json()['history'])
+            connect.assert_called_once()
+            sql, params = cursor.execute.call_args.args
+            self.assertIn("task_id LIKE 'HF-%%'", sql)
+            self.assertIn('LIMIT 36', sql)
+            self.assertIn(key, params)
+            self.assertIn(START - 86400, params)
+        with patch.object(api, '_mysql_configured', return_value=True), \
+                patch.object(api, '_monitor_mysql_conn', side_effect=OSError('offline')):
+            response = self.client.get(MONITOR, headers=self.ui).json()
+            self.assertFalse(response['archiveAvailable'])
+            self.assertEqual(8, response['round']['number'])
 
     def test_wrong_platform_and_unauthorized_requests_do_not_start(self):
         self.post(MOBILE+'claim', 'AMAP', dict(mode='MONITOR_BAIDU_HIGH_FREQUENCY'), 403)

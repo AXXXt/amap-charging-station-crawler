@@ -34,6 +34,8 @@ import tencent_recovery
 import collector_monitor
 import collector_competitors
 import high_frequency
+import high_frequency_history
+import high_frequency_report
 import collector_health
 import collector_name_review
 import device_control
@@ -2318,10 +2320,21 @@ def collector_monitor_overview(
 
 
 def _competitor_view():
+    data = _competitor_snapshot()
+    current = data['round']
+    history = current.pop('history', [])
+    if current['number']:
+        data['history'], data['archiveAvailable'] = high_frequency_history.recent(
+            current, history, data, _monitor_mysql_conn if _mysql_configured() else None,
+            site_exploration_bridge.dynamic_history_table)
+    return data
+
+
+def _competitor_snapshot():
     try:
         with closing(mobile_conn()) as conn:
             current = high_frequency.view(conn, int(time.time()))
-        # Once started, show this round only. No MySQL lookups or old data in the live panel.
+        # Do not mix the general monitor's latest observations into a running round.
         if current['number']:
             return dict(collector_competitors.roster(MOBILE_DB_PATH), round=current,
                         historyAvailable=True, checkedAt=int(time.time()))
@@ -2339,6 +2352,15 @@ def collector_monitor_competitors(response: Response, x_collector_monitor_key: O
     _require_collector_monitor_key(x_collector_monitor_key)
     response.headers["Cache-Control"] = "no-store"
     return _competitor_view()
+
+
+@app.post("/api/v1/collector-monitor/high-frequency/report")
+def collector_monitor_hf_report(request: high_frequency_report.ReportRequest, response: Response,
+                                x_collector_monitor_key: Optional[str] = Header(None)):
+    _require_collector_monitor_key(x_collector_monitor_key)
+    response.headers["Cache-Control"] = "no-store"
+    # _competitor_view closes all database connections before any model request.
+    return high_frequency_report.generate(_competitor_view(), request)
 
 
 @app.post("/api/v1/collector-monitor/high-frequency/exclusion")

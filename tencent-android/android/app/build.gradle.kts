@@ -13,8 +13,8 @@ android {
         applicationId = "com.tigercode.tencentcollector"
         minSdk = 29
         targetSdk = 35
-        versionCode = 10
-        versionName = "0.2.8"
+        versionCode = 11
+        versionName = "0.2.9"
         ndk { abiFilters += "arm64-v8a" }
     }
     sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("stationAssets"))

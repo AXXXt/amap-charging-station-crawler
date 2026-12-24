@@ -1,6 +1,7 @@
 package com.tigercode.tencentcollector
 
 import android.content.SharedPreferences
+import com.tigercode.tencentcollector.StopWindow.Phase
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -67,12 +68,72 @@ class TaskClientTest {
         respond={ JSONObject().put("generation",0).put("secondsSinceStop",-1) }
         client().openSession(0)
     }
-    @Test fun idlePollingForSimulatedDayDoesNotReopenTheSession() {
+    @Test fun controlScreenPollsForADayAfterFirstResultAndOpensMapOnlyForNewWork() {
         val worker=client();worker.openSession(0)
-        respond={ JSONObject().put("generation",3).put("task",JSONObject.NULL) }
-        repeat(7200) { assertNull(worker.claim());now+=12_000 }
+        var owner=MAP
+        var opens=0
+        var empty=0
+        val gate=StopWindow("collector",true,Phase.STANDBY,{ now },{ now+=it;check(now<87_000_000) })
+        val queue=HighFrequencyQueue(worker::claim,standby={ delay ->
+            gate.await(delay,{ worker.renewIfDue() },{ owner })
+            owner==MAP
+        },openMap={ opens++;owner=MAP },onEmpty={ empty++ })
+        queue.next();worker.submit(result())
+        assertEquals(0,opens)
+        owner="collector"
+        respond={ op ->
+            if (op=="claim" && empty<7200) {
+                assertEquals(0,opens)
+                assertEquals(3000L+12_000L*empty,now)
+                JSONObject().put("generation",3).put("task",JSONObject.NULL)
+            } else default(op)
+        }
+        queue.next(3000);worker.submit(result())
+        assertEquals(86_403_000L,now)
+        assertEquals(7200,empty)
+        assertEquals(1,opens)
+        queue.next(3000) // map is still visible, no need to bring it forward again
+        assertEquals(1,opens)
         assertEquals(1,calls.count { it.first=="session" })
-        assertTrue(calls.drop(1).all { it.first=="claim" && JSONObject(it.second).getInt("generation")==3 })
+        assertEquals(7203,calls.count { it.first=="claim" })
+        assertTrue(calls.drop(1).all { JSONObject(it.second).getInt("generation")==3 })
+    }
+    @Test fun foregroundIsRecheckedAfterClaimAndStopStillWins() {
+        val worker=client();worker.openSession(0)
+        var map=true
+        var opens=0
+        val queue=HighFrequencyQueue(worker::claim,{ map },{ opens++ },{ error("unexpected empty queue") })
+        respond={ if (it=="claim") map=!map;default(it) }
+        queue.next();worker.submit(result())
+        assertEquals(1,opens) // returned to the control screen during the claim
+        queue.next();worker.submit(result())
+        assertEquals(1,opens) // went to the map during the claim
+        respond={ throw TaskClient.rejection(it,409,"FLEET_STOPPED") }
+        halt("FLEET_STOPPED") { queue.next() }
+        assertEquals(1,opens)
+        assertEquals(1,calls.count { it.first=="session" })
+    }
+    @Test fun expiredLeaseDuringLongControlScreenPauseDoesNotEndTheSession() {
+        val worker=client();worker.openSession(0)
+        var opens=0
+        var renewals=0
+        var claims=0
+        respond={ op ->
+            if (op=="renew" && ++renewals==3) throw TaskClient.rejection(op,409,"STALE_LEASE")
+            default(op).also { if (op=="claim") it.getJSONObject("task").put("id",++claims) }
+        }
+        val queue=HighFrequencyQueue(worker::claim,{ false },openMap={
+            if (++opens==1) {
+                val gate=StopWindow("collector",true,Phase.OPENING,{ now },{ now+=it;check(now<=90_000) })
+                gate.await(check={ worker.renewIfDue() },readOwner={ "collector" })
+            }
+        },onEmpty={ error("unexpected empty queue") })
+        assertEquals(2,queue.next().getInt("id"))
+        assertEquals(90_000L,now)
+        assertEquals(2,opens)
+        assertEquals(listOf("session","claim","renew","renew","renew","claim","renew"),calls.map { it.first })
+        worker.submit(result())
+        assertEquals(2,JSONObject(calls.last().second).getInt("taskId"))
     }
     @Test fun lostClaimAndAcknowledgementRetryOnlyTheInterruptedOperation() {
         val worker=client();worker.openSession(0)

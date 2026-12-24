@@ -101,7 +101,7 @@ class MainActivity: Activity() {
             if (CollectorService.running.get()) return@button
             if (!prefs().contains("apiToken")) configure(true,true) else launchTasks(true)
         };add(highFrequency,6)
-        add(label("高频模式会保持亮屏，没任务时持续等待，断网后自动重连。请接好电源，不要锁屏或切换到其他应用。",13),6)
+        add(label("高频采集可在本页持续等待，有新任务时自动打开腾讯地图。采集中切回本页会暂停操作，返回地图后继续。请接好电源，保持解锁。",13),6)
         stop=button("停止采集") {
             if (CollectorService.running.get()) {
                 CollectorService.stop()
@@ -146,7 +146,7 @@ class MainActivity: Activity() {
         start=button("开始本地采集") { if (!CollectorService.running.get()) confirm() }
         add(start,18)
         if (catalog.isEmpty()) listOf(station,preview,row,start).forEach { it.visibility=View.GONE }
-        add(label("请保持腾讯地图在前台、屏幕常亮。仅在识别电桩和电价图表时临时读取画面，不保存或上传图片。",13),10)
+        add(label("操作地图时请保持腾讯地图在前台。仅在识别电桩和电价图表时临时读取画面，不保存或上传图片。",13),10)
         rule();add(label("最近一次 · 本机存档",16,ink,true),20)
         export=button("导出本次结果") {
             exportFolder=prefs().getString("last",null)

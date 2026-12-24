@@ -9,7 +9,7 @@ class StopWindowTest {
     private val app="collector"
     private var now=0L
     private fun gate(phase: Phase=Phase.MAP, high: Boolean=true) =
-        StopWindow(app,high,phase,{ now },{ now+=it })
+        StopWindow(app,high,phase,{ now },{ now+=it;check(now<600_000) { "unbounded wait" } })
     private fun interrupted(block: () -> Unit) {
         assertEquals("INTERRUPTED",assertThrows(Halt::class.java,block).status)
     }
@@ -54,15 +54,33 @@ class StopWindowTest {
         assertTrue(now in 8000L..8150L)
     }
 
-    @Test fun collectorCanReturnViaHomeButCannotResetStopWindow() {
-        gate().await(check={},readOwner={ when {
-            now<24_000 -> app
-            now<25_000 -> "com.miui.home"
-            else -> MAP
-        } })
+    @Test fun longControlScreenVisitsDoNotConsumeTheTransitionBudget() {
+        for (phase in listOf(Phase.OPENING,Phase.MAP)) {
+            now=0
+            var pauses=0
+            gate(phase).await(check={},readOwner={ when {
+                now<120_000 -> app
+                now<126_000 -> "com.miui.home"
+                else -> MAP
+            } },onPause={ pauses++ })
+            assertEquals(126_000L,now)
+            assertEquals(1,pauses)
+        }
         now=0
-        interrupted { gate().await(check={},readOwner={ if (now%300==0L) app else null }) }
-        assertEquals(30_000L,now)
+        interrupted { gate().await(check={},readOwner={ if (now<120_000) app else "other.app" }) }
+        assertTrue(now in 128_000L..128_150L)
+    }
+
+    @Test fun longPauseDuringCollectionChecksTheLeaseAndDiscardsOldAction() {
+        var beats=0
+        var pauses=0
+        assertThrows(Retry::class.java) {
+            gate(Phase.COLLECT).await(check={ beats++ },readOwner={ if (now<120_000) app else MAP },
+                onPause={ pauses++ })
+        }
+        assertEquals(120_000L,now)
+        assertEquals(481,beats)
+        assertEquals(1,pauses)
     }
 
     @Test fun startupHasItsOwnBudgetAndDoesNotCountAsInterruptedAction() {
@@ -76,43 +94,47 @@ class StopWindowTest {
         assertEquals(12_000L,now)
     }
 
-    @Test fun beforeFirstTaskEitherTheCollectorOrAnAlreadyOpenMapIsAllowed() {
-        val gate=gate(Phase.BEFORE_TASK)
+    @Test fun standbyAllowsOnlyTheCollectorOrAnAlreadyOpenMap() {
+        val gate=gate(Phase.STANDBY)
         gate.await(check={},readOwner={ if (now<3_000) null else app })
         gate.await(check={},readOwner={ MAP })
         assertEquals(3000L,now)
         interrupted { gate.await(check={},readOwner={ "other.app" }) }
     }
 
-    @Test fun healthyMapSurvivesFullOfflineBackoffWithHeartbeat() {
+    @Test fun offlineBackoffBeatsWithoutReadingWindowsThenRequiresTrustedForeground() {
         var beats=0
-        gate().await(60_000,{ beats++ },{ MAP })
+        var reads=0
+        gate(Phase.STANDBY).await(60_000,{ beats++ },{ reads++;app })
         assertEquals(60_000L,now)
-        assertEquals(241,beats)
+        assertEquals(121,beats)
+        assertEquals(1,reads)
+        now=0
+        gate(Phase.STANDBY).await(20_000,{}, { if (now<21_000) "com.android.systemui" else MAP })
+        assertTrue(now in 21_000L..21_150L)
+        now=0
+        interrupted { gate(Phase.STANDBY).await(12_000,{}, { "other.app" }) }
+        assertTrue(now in 20_000L..20_150L)
     }
 
-    @Test fun offlineTransitionsGetIndependentBudgetsAndMustRecoverBeforeRetry() {
-        gate().await(20_000,{}, { when(now) {
-            in 0L..6900L -> null
-            in 9000L..15_900L -> "com.android.systemui"
-            in 19_000L..20_900L -> "com.miui.securitycenter"
-            else -> MAP
-        } })
-        assertEquals(21_000L,now)
-        now=0
-        gate(Phase.BEFORE_TASK).await(5000,{}, { if (now<1500) null else app })
-        assertEquals(5000L,now)
+    @Test fun stopInterruptsIdlePollWithoutWaitingForItsDeadline() {
+        val error=assertThrows(Halt::class.java) {
+            gate(Phase.STANDBY).await(12_000,{ if (now>=500) throw Halt("STOPPED","stop") },
+                { error("must not inspect UI after stop") })
+        }
+        assertEquals("STOPPED",error.status)
+        assertEquals(500L,now)
     }
 
     @Test fun stopLockOrFleetFenceTakesPriorityEvenOnRecoveryPoll() {
         for (reason in listOf("STOPPED","NEEDS_HUMAN","FLEET_STOPPED")) {
             now=0
             val error=assertThrows(Halt::class.java) {
-                gate(Phase.COLLECT).await(check={ if (now>=300) throw Halt(reason,"stop") },
-                    readOwner={ if (now<300) app else MAP })
+                gate(Phase.COLLECT).await(check={ if (now>=60_000) throw Halt(reason,"stop") },
+                    readOwner={ if (now<60_000) app else MAP })
             }
             assertEquals(reason,error.status)
-            assertEquals(300L,now)
+            assertEquals(60_000L,now)
         }
     }
 
@@ -122,5 +144,8 @@ class StopWindowTest {
         assertEquals(0L,now)
         interrupted { normal.await(check={},readOwner={ if (now<150) null else MAP }) }
         assertEquals(150L,now)
+        now=0
+        interrupted { normal.await(check={},readOwner={ app }) }
+        assertEquals(30_000L,now)
     }
 }

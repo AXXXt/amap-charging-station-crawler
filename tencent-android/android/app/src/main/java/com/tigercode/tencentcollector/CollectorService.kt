@@ -8,7 +8,6 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.os.Build
-import android.os.SystemClock
 import android.util.Log
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
@@ -64,23 +63,23 @@ class CollectorService : AccessibilityService(), Phone {
         checkPermit()
         if (delayed && collecting) throw Retry("连接已恢复，重新核对地图页面")
     }
-    // Only a map window may reach an action. During network backoff a lease renewal may
-    // already be on the stack, so check the stop fence and heartbeat but never renew here.
-    private fun awaitWindow(phase: Phase, offlineMs: Long=0): AccessibilityNodeInfo? {
+    // Only a map window may reach an action. Standby also accepts the control screen (null).
+    private fun awaitWindow(phase: Phase, delayMs: Long=0, check: () -> Unit=::checkRunning): AccessibilityNodeInfo? {
         var node: AccessibilityNodeInfo?=null
         val before=progress
         var paused=false
         val window=StopWindow(packageName,highFrequency,phase)
         try {
-            window.await(offlineMs,if (offlineMs>0) ::checkPermit else ::checkRunning,readOwner={
+            window.await(delayMs,check,readOwner={
                 node=if (MainActivity.resumed==null) root() else null
                 if (MainActivity.resumed!=null) { node=null; packageName } else node?.packageName?.toString()
             },onPause={
                 paused=true
                 Log.i(TAG,"Waiting for foreground: $phase")
                 log(when {
-                    phase==Phase.BEFORE_TASK -> "等待返回采集应用或腾讯地图"
-                    highFrequency -> "已暂停操作，等待切回腾讯地图；如需结束请点“停止采集”。"
+                    phase==Phase.STANDBY -> "等待返回采集应用或腾讯地图"
+                    phase==Phase.OPENING -> "等待腾讯地图打开，切回地图后继续采集。"
+                    highFrequency -> "高频采集仍在运行。已暂停地图操作，切回腾讯地图后继续。"
                     else -> "地图操作已暂停，请点“停止采集”。超时将自动结束。"
                 })
             })
@@ -105,7 +104,6 @@ class CollectorService : AccessibilityService(), Phone {
     // The Activity that received Start may have been recreated while the queue was empty.
     // Never bring the map over another app or launch it twice if it is already foreground.
     private fun launchMap(activity: Activity, intent: Intent, high: Boolean) {
-        val deadline=SystemClock.elapsedRealtime()+8_000
         while (true) {
             checkRunning()
             if (high && MainActivity.resumed==null && root()?.packageName?.toString()==MAP) return
@@ -119,9 +117,11 @@ class CollectorService : AccessibilityService(), Phone {
             val launched=try { opened.get(5,TimeUnit.SECONDS) } finally { opened.cancel(false) }
             checkPermit()
             if (launched==true) return
-            if (launched==false || !high || SystemClock.elapsedRealtime()>=deadline)
+            if (launched==false || !high)
                 throw Halt("INTERRUPTED","请保持采集应用在前台再开始")
+            // A recreated or temporarily unfocused Activity is not a failed launch.
             Thread.sleep(150)
+            if (awaitWindow(Phase.STANDBY)!=null) return
         }
     }
     override fun root(): AccessibilityNodeInfo? {
@@ -216,11 +216,11 @@ class CollectorService : AccessibilityService(), Phone {
     /** No polling on startup. An empty remote queue must never fall back to a local batch. */
     fun startTasks(activity: Activity, high: Boolean, tappedAt: Long) {
         val intent=packageManager.getLaunchIntentForPackage(MAP) ?: error("找不到腾讯地图")
-        var mapOpened=false
         fun waitOffline(op:String, seconds:Long) {
             val action=when(op) { "result"->"重传暂存结果"; "renew"->"续租"; else->"重新连接" }
             log("高频采集 · 网络异常，${seconds} 秒后$action")
-            awaitWindow(if (mapOpened) Phase.MAP else Phase.BEFORE_TASK,seconds*1000)
+            // A renewal may already be on the stack. Keep beating without recursively renewing.
+            awaitWindow(Phase.STANDBY,seconds*1000,::checkPermit)
         }
         val client=TaskClient(prefs(),high,::checkPermit,::waitOffline)
         if (!running.compareAndSet(false,true)) return
@@ -243,30 +243,22 @@ class CollectorService : AccessibilityService(), Phone {
                 try { client.retryPending() } catch (e:Halt) {
                     if (!high || e.status!="EXPIRED") throw e
                 }
-                // No map launch just to poll. Abandon only the old lease, never the stop fence.
-                fun nextTask(): org.json.JSONObject? {
-                    while (true) {
-                        checkRunning()
-                        if (high) {
-                            // No action is pending. A blank launch tree need not end an idle session;
-                            // the first action still requires a fully recognized, safe page.
-                            val idle=if (mapOpened) foreground() else awaitWindow(Phase.BEFORE_TASK)
-                            idle?.let { Screen.read(it).safe(allowEmpty=true) }
-                        }
-                        val next=try { client.claim() } catch (e:Halt) {
-                            if (!high || e.status!="EXPIRED") throw e
-                            continue
-                        }
-                        if (!high || next!=null) return next
-                        prefix=""
-                        progress="高频采集 · 等待百度转入缺项，已处理 $finished 站"
-                        repeat(24) { checkPermit();Thread.sleep(500) }
-                    }
+                fun openMap() {
+                    prefix=""
+                    progress="已领取任务，等待腾讯地图打开"
+                    launchMap(activity,intent,high)
+                    awaitMap()
                 }
-                var task=nextTask() ?: throw Halt("EMPTY","暂无待补采站点，未打开地图")
-                launchMap(activity,intent,high)
-                awaitMap()
-                mapOpened=true
+                val queue=if (high) HighFrequencyQueue(client::claim,standby={ delay ->
+                    val map=awaitWindow(Phase.STANDBY,delay)
+                    map?.let { Screen.read(it).safe(allowEmpty=true) }
+                    map!=null
+                },openMap=::openMap,onEmpty={
+                    prefix=""
+                    progress="高频采集 · 等待百度转入缺项，已处理 $finished 站"
+                }) else null
+                var task=queue?.next() ?: client.claim() ?: throw Halt("EMPTY","暂无待补采站点，未打开地图")
+                if (!high) openMap()
                 check(folder.mkdirs())
                 prefs().edit().putString("last",batch).apply()
                 Names.loadCatalog(catalog())
@@ -299,8 +291,12 @@ class CollectorService : AccessibilityService(), Phone {
                             if (!high || e.status!="EXPIRED") throw e
                             log("该站任务已过期，保留本机记录，继续等待下一站")
                         }
-                        pause(Random.nextLong(2500,4500));foreground()
-                        task=nextTask() ?: break
+                        val gap=Random.nextLong(2500,4500)
+                        if (queue!=null) task=queue.next(gap)
+                        else {
+                            pause(gap);foreground()
+                            task=client.claim() ?: break
+                        }
                     }
                 }
                 progress="本次补采结束：处理 $finished 站，已齐全 $complete 站，仍缺 ${finished-complete} 站"

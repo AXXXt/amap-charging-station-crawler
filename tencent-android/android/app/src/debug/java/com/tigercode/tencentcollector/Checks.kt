@@ -46,22 +46,52 @@ object Checks {
         val gxTitle="云快充(示例甲园重卡充电站)"
         val good="$gxTitle,浏览过,充电站,商丘市-睢阳区-示例西路"
         var now=0L
-        fun window(phase:Phase=Phase.MAP)=StopWindow("collector",true,phase,{ now },{ now+=it })
+        fun window(phase:Phase=Phase.MAP)=StopWindow("collector",true,phase,{ now },{ now+=it;check(now<300_000) })
         val owners=listOf(null,"com.miui.home","collector","com.miui.securitycenter",MAP).iterator()
         window().await(check={},readOwner={ owners.next() })
-        expect("recents and repeated map launch resume", !owners.hasNext() && now==600L)
+        expect("recents and repeated map launch resume", !owners.hasNext() && now==700L)
         now=0
         val interrupted=runCatching {
             window(Phase.COLLECT).await(check={},readOwner={ if (now==0L) null else MAP })
         }.exceptionOrNull()
         expect("discard pre-switch action", interrupted is Retry)
         now=0
-        window().await(60_000,{}, { MAP })
+        window(Phase.STANDBY).await(60_000,{}, { MAP })
         expect("map can stay in front throughout backoff", now==60_000L)
         now=0
-        expect("controls time out", runCatching {
-            window().await(check={},readOwner={ "collector" })
-        }.exceptionOrNull() is Halt && now==30_000L)
+        window().await(check={},readOwner={ if (now<120_000) "collector" else MAP })
+        expect("controls remain safe past 30 seconds", now==120_000L)
+        now=0
+        expect("long pause requires a fresh page", runCatching {
+            window(Phase.COLLECT).await(check={},readOwner={ if (now<120_000) "collector" else MAP })
+        }.exceptionOrNull() is Retry && now==120_000L)
+        now=0
+        // Three finished stations, then four empty polls on the control screen and new work.
+        // Optional real-time replay still uses synthetic owners and tasks, never a real server.
+        val realTime="--standby-smoke" in args
+        val standby=if (realTime) StopWindow("collector",true,Phase.STANDBY) else window(Phase.STANDBY)
+        val started=android.os.SystemClock.elapsedRealtime()
+        var mapVisible=true
+        var claims=0
+        var launches=0
+        var emptyPolls=0
+        val queue=HighFrequencyQueue(claim={
+            check(++claims<=9)
+            if (claims in 4..7) null else JSONObject().put("id",claims)
+        },standby={ delay ->
+            standby.await(delay,{}, { if (mapVisible) MAP else "collector" })
+            mapVisible
+        },openMap={ launches++;mapVisible=true },onEmpty={
+            check(launches==0);emptyPolls++
+        })
+        repeat(3) { queue.next() }
+        expect("no relaunch before idle", launches==0)
+        mapVisible=false
+        expect("fourth task opens the map once", queue.next(3000).getInt("id")==8 && launches==1 && emptyPolls==4)
+        val waited=if (realTime) android.os.SystemClock.elapsedRealtime()-started else now
+        expect("wait on control screen after results", waited>=51_000L)
+        expect("next task uses visible map", queue.next().getInt("id")==9 && launches==1)
+        if (realTime) println("Standby replay: ${waited}ms, $emptyPolls empty polls, $launches map launch (simulated)")
         now=0
         expect("other app bounded", runCatching {
             window().await(check={},readOwner={ "other.app" })

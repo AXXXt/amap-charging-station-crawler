@@ -3,8 +3,10 @@ package com.tigercode.tencentcollector
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
+import android.view.accessibility.AccessibilityNodeInfo
 import java.nio.ByteBuffer
 import org.json.JSONObject
+import com.tigercode.tencentcollector.StopWindow.Phase
 
 /** Replays the two distinct text formats observed on Tencent without connecting to a window. */
 object Checks {
@@ -43,14 +45,52 @@ object Checks {
         val gx=station(1);val yp=station(2);val hs=station(3);val xs=station(4)
         val gxTitle="云快充(示例甲园重卡充电站)"
         val good="$gxTitle,浏览过,充电站,商丘市-睢阳区-示例西路"
-        val controls=StopWindow("collector")
-        expect("switch via recents", controls.waiting("com.miui.home",100))
-        expect("stop available on collector", controls.waiting("collector",1100) && controls.waiting("collector",25000))
-        expect("controls time out", !controls.waiting("collector",31100))
-        expect("no stale map action", !controls.waiting(MAP,31200))
-        expect("other app stops", !StopWindow("collector").waiting("other.app",0))
-        val recents=StopWindow("collector")
-        expect("recents bounded", recents.waiting(null,0) && !recents.waiting("com.android.systemui",5000))
+        var now=0L
+        fun window(phase:Phase=Phase.MAP)=StopWindow("collector",true,phase,{ now },{ now+=it })
+        val owners=listOf(null,"com.miui.home","collector","com.miui.securitycenter",MAP).iterator()
+        window().await(check={},readOwner={ owners.next() })
+        expect("recents and repeated map launch resume", !owners.hasNext() && now==600L)
+        now=0
+        val interrupted=runCatching {
+            window(Phase.COLLECT).await(check={},readOwner={ if (now==0L) null else MAP })
+        }.exceptionOrNull()
+        expect("discard pre-switch action", interrupted is Retry)
+        now=0
+        window().await(60_000,{}, { MAP })
+        expect("map can stay in front throughout backoff", now==60_000L)
+        now=0
+        expect("controls time out", runCatching {
+            window().await(check={},readOwner={ "collector" })
+        }.exceptionOrNull() is Halt && now==30_000L)
+        now=0
+        expect("other app bounded", runCatching {
+            window().await(check={},readOwner={ "other.app" })
+        }.exceptionOrNull() is Halt && now in 8_000L..8_150L)
+        expect("empty tree not a usable map page", !screen().knownPage)
+        // Construct local accessibility nodes, never bind to an actual window or send an action.
+        @Suppress("DEPRECATION")
+        fun fakeRoot(desc:String, size:Boolean=true)=AccessibilityNodeInfo.obtain().apply {
+            packageName=MAP; isVisibleToUser=true; contentDescription=desc
+            setBoundsInScreen(if (size) Rect(0,0,1080,2400) else Rect())
+        }
+        val blank=fakeRoot("",false)
+        val loaded=fakeRoot("搜索：示例站，点击可修改")
+        val phone=object:Phone {
+            override val highFrequency=true
+            val roots=ArrayDeque<AccessibilityNodeInfo>()
+            override fun root()=roots.removeFirst()
+            override fun capture(windowId:Int):Bitmap=error("unexpected capture")
+            override fun gesture(windowId:Int,x:Int,y:Int,endY:Int,ms:Long)=error("unexpected gesture")
+            override fun back(windowId:Int)=error("unexpected navigation")
+        }
+        phone.roots.addAll(listOf(blank,loaded))
+        expect("map loading settles without an action", phone.readMap().searchPage)
+        phone.roots.addAll(listOf(blank,loaded))
+        expect("reload invalidates gesture", runCatching { phone.readMap(guarding=true) }.exceptionOrNull() is Retry)
+        phone.roots.add(loaded)
+        expect("new window id invalidates gesture", runCatching { phone.requireWindow(loaded.windowId+1) }.exceptionOrNull() is Retry)
+        phone.roots.add(fakeRoot("请完成验证",false))
+        expect("verification still stops on blank window", (runCatching { phone.readMap() }.exceptionOrNull() as? Halt)?.status=="NEEDS_HUMAN")
         expect("catalog", rows.size==5)
         expect("operator alias", Names.score(gx.name,gxTitle)==990)
         expect("station suffix", Names.score(station(5).name,gxTitle)==0)

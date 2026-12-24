@@ -92,11 +92,11 @@ internal class Android10Capture : Service() {
 
     // No display/surface while polling or navigating. Only request one frame for an OCR widget.
     @Suppress("DEPRECATION")
-    fun frame(owner: CollectorService): Bitmap {
+    fun frame(owner: CollectorService, windowId: Int): Bitmap {
         fun requireMap() {
-            if (current!==this || CollectorService.current!==owner || CollectorService.stopped ||
-                CollectorService.controlsVisible || owner.root()?.packageName?.toString()!=MAP)
-                throw Halt("INTERRUPTED","腾讯地图已离开前台或屏幕共享已停止")
+            if (current!==this || CollectorService.current!==owner)
+                throw Halt("INTERRUPTED","屏幕共享已停止")
+            owner.checkFrameWindow(windowId)
         }
         try {
             val session=checkNotNull(projection)
@@ -123,6 +123,7 @@ internal class Android10Capture : Service() {
                 } finally { display.release() }
             }
         } catch (e:Halt) { throw e }
+          catch (e:Retry) { throw e }
           catch (_:Exception) { throw Halt("INTERRUPTED","无法临时读取腾讯地图画面，请重新授权屏幕共享") }
         throw Halt("INTERRUPTED","等待腾讯地图画面超时")
     }

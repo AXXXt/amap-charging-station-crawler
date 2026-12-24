@@ -18,10 +18,15 @@ import android.view.View
 import android.widget.*
 import org.json.JSONObject
 import java.io.File
+import java.lang.ref.WeakReference
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 class MainActivity: Activity() {
+    companion object {
+        @Volatile private var visible=WeakReference<MainActivity>(null)
+        internal val resumed get()=visible.get()
+    }
     private val main=Handler(Looper.getMainLooper())
     private val catalog by lazy { catalog() }
     private val ink=Color.WHITE
@@ -234,12 +239,12 @@ class MainActivity: Activity() {
     }
     override fun onResume() {
         super.onResume()
-        CollectorService.controlsVisible=true
+        visible=WeakReference(this)
         refresh.run()
         if (CollectorService.running.get()) (content.parent as ScrollView).scrollTo(0,0)
     }
     override fun onPause() {
-        CollectorService.controlsVisible=false
+        if (resumed===this) visible=WeakReference(null)
         main.removeCallbacks(refresh);super.onPause()
     }
     override fun onSaveInstanceState(out:Bundle) {

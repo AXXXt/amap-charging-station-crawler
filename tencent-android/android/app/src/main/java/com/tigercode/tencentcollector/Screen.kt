@@ -3,6 +3,7 @@ package com.tigercode.tencentcollector
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
 import org.json.JSONArray
 import org.json.JSONObject
@@ -15,9 +16,9 @@ interface Phone {
     val debugNodes get()=false
     val highFrequency get()=false
     fun root(): AccessibilityNodeInfo?
-    fun capture(): Bitmap
-    fun gesture(x: Int, y: Int, endY: Int = y, ms: Long = 75)
-    fun back()
+    fun capture(windowId: Int): Bitmap
+    fun gesture(windowId: Int, x: Int, y: Int, endY: Int = y, ms: Long = 75)
+    fun back(windowId: Int)
     fun checkRunning() {}
     fun log(message: String) = println(message)
     fun foreground(): AccessibilityNodeInfo {
@@ -25,6 +26,34 @@ interface Phone {
         val r = root() ?: throw Halt("INTERRUPTED", "没有前台窗口，已停止")
         if (r.packageName?.toString() != MAP) throw Halt("INTERRUPTED", "腾讯地图不在前台，已停止")
         return r
+    }
+}
+
+// A relaunch can replace the window without ever changing the foreground package.
+internal fun Phone.requireWindow(expected: Int) {
+    if (foreground().windowId!=expected) {
+        if (highFrequency) throw Retry("腾讯地图窗口已重建，重新核对页面")
+        throw Halt("INTERRUPTED","腾讯地图窗口已切换")
+    }
+}
+
+// WelcomeActivity can expose a blank/partially populated tree before its map page is ready.
+// Observe only; never dismiss a prompt or use a pre-transition action during this grace period.
+internal fun Phone.readMap(guarding: Boolean=false): Screen {
+    val deadline=SystemClock.elapsedRealtime()+8_000
+    var waited=false
+    while (true) {
+        val screen=Screen.read(foreground())
+        if (!highFrequency) return screen
+        screen.safe(allowEmpty=true)
+        if (screen.width>0 && screen.height>0 && screen.knownPage) {
+            if (guarding && waited) throw Retry("腾讯地图重新加载，重新核对页面")
+            return screen
+        }
+        if (SystemClock.elapsedRealtime()>=deadline)
+            throw Halt("INTERRUPTED","无法确认腾讯地图页面，请手动检查")
+        waited=true
+        Thread.sleep(200)
     }
 }
 
@@ -52,6 +81,7 @@ class Node(val rect: Rect, val id: String, val cls: String, val text: String, va
 }
 
 class Screen(val all: List<Node>) {
+    val windowId get()=checkNotNull(all.first().source).windowId
     val nodes = all.filter { it.visible }
     val width = all.first().rect.width()
     val height = all.first().rect.height()
@@ -64,6 +94,7 @@ class Screen(val all: List<Node>) {
         nodes.none { it.desc.startsWith("收藏此地点") } && modify == null && editor == null
     val detail = nodes.any { it.desc.startsWith("收藏此地点") || it.desc.endsWith("，标题") } && modify == null && editor == null
     val searchPage get() = !detail && !tariff && !devices && (editor!=null || modify!=null || home!=null)
+    val knownPage get() = searchPage || detail || tariff || devices
     val address = nodes.firstOrNull { it.desc.startsWith("距你") && '，' in it.desc }?.desc?.substringAfter('，').orEmpty()
     val title: String get() {
         if (!detail) return ""
@@ -73,7 +104,8 @@ class Screen(val all: List<Node>) {
                 it.desc.isNotBlank() && !it.desc.contains('，') && ("充" in it.desc || "电站" in it.desc)
         }?.desc.orEmpty()
     }
-    val risks get() = nodes.any { risk.containsMatchIn(it.desc + " " + it.text) }
+    // Visible verification text can arrive before Android assigns bounds to its node.
+    val risks get() = all.any { 'V' in it.flags && risk.containsMatchIn(it.desc + " " + it.text) }
     val recommendations get() = nodes.any { "未找到符合结果" in it.label || "以下是可能相关结果" in it.label }
     // After backing out of a trusted drill-down, never continue against a different POI.
     internal fun recoveredDetail(verified: Boolean): Boolean {
@@ -82,9 +114,10 @@ class Screen(val all: List<Node>) {
         if (detail && !devices && !tariff && verified) return true
         throw Halt("INTERRUPTED","无法确认恢复页面，请手动检查腾讯地图")
     }
-    fun safe() {
+    fun safe(allowEmpty: Boolean=false) {
         if (risks) throw Halt("NEEDS_HUMAN", "出现验证或访问限制，请手动处理后重新开始")
-        if (height <= width) throw Halt("INTERRUPTED", "请使用竖屏")
+        if (allowEmpty && (width<=0 || height<=0)) return
+        if (height <= width || width<=0) throw Halt("INTERRUPTED", "请使用竖屏")
     }
     companion object {
         private val risk = Regex("人机验证|安全验证|请完成验证|身份验证|验证码|拖动滑块|滑动验证|(?:操作|请求|访问)(?:过于|太)?频繁|操作太快|访问受限|异常访问|账号存在风险")
@@ -95,7 +128,7 @@ class Screen(val all: List<Node>) {
                 val rect = Rect().also(a::getBoundsInScreen)
                 val flags = (if (a.isVisibleToUser) "V" else "") + (if (a.isClickable) "C" else "") +
                     (if (a.isScrollable) "S" else "") + (if (a.isEditable && !a.isPassword) "E" else "")
-                val n = Node(rect, a.viewIdResourceName.orEmpty().substringAfter(":id/"), a.className.toString().substringAfterLast('.'),
+                val n = Node(rect, a.viewIdResourceName.orEmpty().substringAfter(":id/"), a.className?.toString().orEmpty().substringAfterLast('.'),
                     if (a.isPassword) "" else a.text?.toString().orEmpty(), if (a.isPassword) "" else a.contentDescription?.toString().orEmpty(), flags, p, a)
                 list.add(n); p?.children?.add(n)
                 for (i in 0 until a.childCount) a.getChild(i)?.let { visit(it, n, depth + 1) }

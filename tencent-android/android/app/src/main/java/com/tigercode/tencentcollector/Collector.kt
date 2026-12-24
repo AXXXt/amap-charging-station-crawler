@@ -19,7 +19,7 @@ class Collector(private val phone: Phone, private val reader: Reader, private va
         phone.checkRunning()
         image?.let { return it }
         guard()
-        val frame=phone.capture()
+        val frame=phone.capture(page.windowId)
         image=frame
         guard()
         if (frame.width!=page.width || frame.height<page.height) throw Halt("INTERRUPTED","窗口尺寸发生变化")
@@ -48,17 +48,16 @@ class Collector(private val phone: Phone, private val reader: Reader, private va
             Thread.sleep(minOf(200L,left))
         }
     }
-    private fun inspect()=Screen.read(phone.foreground())
     private fun step(label: String, delay: Long=1050, timeout: Long=0, ready: (Screen)->Boolean={true}): Boolean {
         image?.recycle(); image=null
         waitMs(delay)
         val deadline=SystemClock.elapsedRealtime()+timeout
         while (true) {
-            page=inspect()
+            page=phone.readMap()
             if (page.risks || ready(page) || SystemClock.elapsedRealtime()>=deadline) break
             waitMs(420)
         }
-        phone.foreground()
+        phone.requireWindow(page.windowId)
         val stepNumber=++sequence
         if (phone.debugNodes) {
             val dump=JSONArray()
@@ -75,7 +74,8 @@ class Collector(private val phone: Phone, private val reader: Reader, private va
     }
     // Re-check the current screen just before every tap: OCR may take time and the user may have switched apps.
     private fun guard() {
-        val fresh=inspect(); fresh.safe()
+        val fresh=phone.readMap(guarding=true); fresh.safe()
+        if (phone.highFrequency && page.windowId!=fresh.windowId) throw Retry("腾讯地图窗口已重建，重新核对页面")
         if (fresh.width!=page.width || fresh.height!=page.height) throw Halt("INTERRUPTED","窗口尺寸发生变化")
         if (fresh.title!=page.title || (fresh.home!=null)!=(page.home!=null) ||
             (fresh.editor!=null)!=(page.editor!=null) || fresh.modify?.desc!=page.modify?.desc ||
@@ -95,15 +95,17 @@ class Collector(private val phone: Phone, private val reader: Reader, private va
             live.getBoundsInScreen(bounds)
             if (!bounds.contains(n.x,n.y) || live.contentDescription?.toString().orEmpty()!=n.desc) throw Retry("目标位置或文字已改变")
         }
-        phone.checkRunning()
-        if (n===page.home && live?.performAction(AccessibilityNodeInfo.ACTION_CLICK)==true) return
-        phone.gesture(n.x,n.y)
+        if (n===page.home) {
+            phone.requireWindow(page.windowId)
+            if (live?.performAction(AccessibilityNodeInfo.ACTION_CLICK)==true) return
+        }
+        phone.gesture(page.windowId,n.x,n.y)
     }
     private fun swipe(from: Double, to: Double, ms: Long=670) {
-        guard(); phone.gesture((page.width*.43).toInt(),(page.height*from).toInt(),(page.height*to).toInt(),ms)
+        guard(); phone.gesture(page.windowId,(page.width*.43).toInt(),(page.height*from).toInt(),(page.height*to).toInt(),ms)
     }
     private fun back(label: String) {
-        guard();phone.back();step(label,1150,4500) { it.detail || it.modify!=null || it.editor!=null || it.home!=null }
+        guard();phone.back(page.windowId);step(label,1150,4500) { it.detail || it.modify!=null || it.editor!=null || it.home!=null }
     }
     private fun openInput() {
         repeat(5) {
@@ -119,7 +121,7 @@ class Collector(private val phone: Phone, private val reader: Reader, private va
     }
     private fun edit(q: String, label: String, suggestions: Boolean): Boolean {
         val editor=page.editor ?: throw Retry("INPUT_NOT_OPENED")
-        guard(); phone.checkRunning(); editor.edit(q)
+        guard(); phone.requireWindow(page.windowId); editor.edit(q)
         val ok=step(label,1350,if (suggestions) 20000 else 4500) {
             it.editor?.text==q && if (suggestions) suggestionsLoaded(it) else it.search!=null
         }
@@ -355,7 +357,7 @@ class Collector(private val phone: Phone, private val reader: Reader, private va
                 attempt=n
                 try {
                     step(if(n==1) "腾讯地图起始页" else "重新核对页面",500,if (phone.highFrequency) 5000 else 0) {
-                        !phone.highFrequency || it.searchPage || it.detail || it.tariff || it.devices
+                        !phone.highFrequency || it.knownPage
                     }
                     val matched=result.has("tencent_name")
                     val resume=matched && resumeDetail()

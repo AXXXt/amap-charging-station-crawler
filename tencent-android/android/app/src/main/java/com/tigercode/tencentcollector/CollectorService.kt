@@ -2,14 +2,18 @@ package com.tigercode.tencentcollector
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.os.Build
 import android.os.SystemClock
+import android.util.Log
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import com.tigercode.tencentcollector.StopWindow.Phase
 import org.json.JSONArray
 import java.io.File
 import java.time.LocalDateTime
@@ -26,10 +30,10 @@ fun Context.store() = File(getExternalFilesDir(null) ?: filesDir,"runs")
 
 class CollectorService : AccessibilityService(), Phone {
     companion object {
+        private const val TAG="TencentCollector"
         @Volatile var current: CollectorService? = null
             private set
         val running = AtomicBoolean(false)
-        @Volatile var controlsVisible=false
         @Volatile var stopped=false
         @Volatile var progress=""
         @Volatile private var highSession: HighFrequencyService.Session?=null
@@ -60,40 +64,89 @@ class CollectorService : AccessibilityService(), Phone {
         checkPermit()
         if (delayed && collecting) throw Retry("连接已恢复，重新核对地图页面")
     }
-    // Never interact with another app. Once the user leaves the map, only the collector's
-    // own Stop button is available; returning to the map cannot replay a stale tap.
-    override fun foreground(): AccessibilityNodeInfo {
-        checkRunning()
-        val node=root()
-        if (!controlsVisible && node?.packageName?.toString()==MAP) return node
-        val gate=StopWindow(packageName)
-        var owner=node?.packageName?.toString()
-        while (gate.waiting(if (controlsVisible) packageName else owner,SystemClock.elapsedRealtime())) {
-            log("地图操作已暂停，请点“停止采集”。超时将自动结束。")
-            Thread.sleep(150)
-            checkRunning()
-            owner=root()?.packageName?.toString()
+    // Only a map window may reach an action. During network backoff a lease renewal may
+    // already be on the stack, so check the stop fence and heartbeat but never renew here.
+    private fun awaitWindow(phase: Phase, offlineMs: Long=0): AccessibilityNodeInfo? {
+        var node: AccessibilityNodeInfo?=null
+        val before=progress
+        var paused=false
+        val window=StopWindow(packageName,highFrequency,phase)
+        try {
+            window.await(offlineMs,if (offlineMs>0) ::checkPermit else ::checkRunning,readOwner={
+                node=if (MainActivity.resumed==null) root() else null
+                if (MainActivity.resumed!=null) { node=null; packageName } else node?.packageName?.toString()
+            },onPause={
+                paused=true
+                Log.i(TAG,"Waiting for foreground: $phase")
+                log(when {
+                    phase==Phase.BEFORE_TASK -> "等待返回采集应用或腾讯地图"
+                    highFrequency -> "已暂停操作，等待切回腾讯地图；如需结束请点“停止采集”。"
+                    else -> "地图操作已暂停，请点“停止采集”。超时将自动结束。"
+                })
+            })
+            checkPermit()
+        } catch (e:Retry) {
+            if (paused) Log.i(TAG,"Foreground changed during collection; discarding previous action")
+            throw e
+        } catch (e:Halt) {
+            if (paused) Log.i(TAG,"Foreground wait ended: $phase, ${e.status}")
+            throw e
         }
-        throw Halt("INTERRUPTED","腾讯地图已离开前台，采集已停止")
+        if (paused) { Log.i(TAG,"Foreground recovered: $phase"); progress=before }
+        return node?.takeIf { it.packageName?.toString()==MAP }
     }
+    override fun foreground(): AccessibilityNodeInfo =
+        checkNotNull(awaitWindow(if (collecting) Phase.COLLECT else Phase.MAP))
+
     private fun awaitMap() {
-        val deadline=SystemClock.elapsedRealtime()+12000
-        while (controlsVisible || root()?.packageName?.toString()!=MAP) {
+        awaitWindow(Phase.OPENING)
+        pause(1800)
+    }
+    // The Activity that received Start may have been recreated while the queue was empty.
+    // Never bring the map over another app or launch it twice if it is already foreground.
+    private fun launchMap(activity: Activity, intent: Intent, high: Boolean) {
+        val deadline=SystemClock.elapsedRealtime()+8_000
+        while (true) {
             checkRunning()
-            if (SystemClock.elapsedRealtime()>=deadline) throw Halt("INTERRUPTED","腾讯地图未打开，已停止")
-            Thread.sleep(250)
+            if (high && MainActivity.resumed==null && root()?.packageName?.toString()==MAP) return
+            val opened=CompletableFuture<Boolean?>()
+            mainExecutor.execute {
+                val host=if (high) MainActivity.resumed else activity
+                if (stopped || opened.isDone || host==null || host.isDestroyed || host.isFinishing || !host.hasWindowFocus())
+                    opened.complete(null)
+                else opened.complete(runCatching { host.startActivity(intent) }.isSuccess)
+            }
+            val launched=try { opened.get(5,TimeUnit.SECONDS) } finally { opened.cancel(false) }
+            checkPermit()
+            if (launched==true) return
+            if (launched==false || !high || SystemClock.elapsedRealtime()>=deadline)
+                throw Halt("INTERRUPTED","请保持采集应用在前台再开始")
+            Thread.sleep(150)
         }
-        foreground();pause(1800)
     }
     override fun root(): AccessibilityNodeInfo? {
         if (Build.VERSION.SDK_INT>=33) clearCache()
         return rootInActiveWindow
     }
-    override fun capture(): Bitmap {
-        foreground()
-        if (Build.VERSION.SDK_INT>=30) return accessibilityFrame()
-        val session=Android10Capture.current ?: throw Halt("INTERRUPTED","屏幕共享已停止")
-        return session.frame(this)
+    // Do not wait with a VirtualDisplay open or return a frame from a different window.
+    internal fun checkFrameWindow(windowId: Int) {
+        checkPermit()
+        val active=if (MainActivity.resumed==null) root() else null
+        if (active?.packageName?.toString()!=MAP || active.windowId!=windowId || MainActivity.resumed!=null) {
+            if (highFrequency && collecting) throw Retry("取帧时腾讯地图窗口已切换，重新核对页面")
+            throw Halt("INTERRUPTED","取帧时腾讯地图窗口已切换")
+        }
+    }
+    override fun capture(windowId: Int): Bitmap {
+        requireWindow(windowId)
+        val frame=if (Build.VERSION.SDK_INT>=30) {
+            try { accessibilityFrame() } catch (e:Halt) { checkFrameWindow(windowId); throw e }
+        } else {
+            val session=Android10Capture.current ?: throw Halt("INTERRUPTED","屏幕共享已停止")
+            session.frame(this,windowId)
+        }
+        try { checkFrameWindow(windowId);return frame }
+        catch (e:Exception) { frame.recycle();throw e }
     }
     @android.annotation.TargetApi(30)
     private fun accessibilityFrame(): Bitmap {
@@ -119,8 +172,8 @@ class CollectorService : AccessibilityService(), Phone {
             throw e.cause as? Halt ?: Halt("INTERRUPTED","无法临时读取电站画面")
         }
     }
-    override fun gesture(x: Int, y: Int, endY: Int, ms: Long) {
-        foreground()
+    override fun gesture(windowId: Int, x: Int, y: Int, endY: Int, ms: Long) {
+        requireWindow(windowId)
         val path=Path().apply { moveTo(x.toFloat(),y.toFloat()); if (endY!=y) lineTo(x.toFloat(),endY.toFloat()) }
         val gesture=GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path,0,ms)).build()
         val pending=CompletableFuture<Boolean>()
@@ -128,9 +181,13 @@ class CollectorService : AccessibilityService(), Phone {
             override fun onCompleted(gestureDescription: GestureDescription?) { pending.complete(true) }
             override fun onCancelled(gestureDescription: GestureDescription?) { pending.complete(false) }
         },null)
-        if (!started || !pending.get(4,TimeUnit.SECONDS)) throw Halt("INTERRUPTED","手势被中断")
+        if (!started || !pending.get(4,TimeUnit.SECONDS)) {
+            checkPermit()
+            if (highFrequency && collecting && started) throw Retry("手势被中断，重新核对页面")
+            throw Halt("INTERRUPTED","手势被中断")
+        }
     }
-    override fun back() { foreground(); if(!performGlobalAction(GLOBAL_ACTION_BACK)) throw Retry("系统返回失败") }
+    override fun back(windowId: Int) { requireWindow(windowId); if(!performGlobalAction(GLOBAL_ACTION_BACK)) throw Retry("系统返回失败") }
     private var prefix=""
     override fun log(message: String) { progress=prefix+message }
     private fun pause(ms:Long) {
@@ -157,19 +214,13 @@ class CollectorService : AccessibilityService(), Phone {
         }.apply()
     }
     /** No polling on startup. An empty remote queue must never fall back to a local batch. */
-    fun startTasks(activity: android.app.Activity, high: Boolean, tappedAt: Long) {
+    fun startTasks(activity: Activity, high: Boolean, tappedAt: Long) {
         val intent=packageManager.getLaunchIntentForPackage(MAP) ?: error("找不到腾讯地图")
         var mapOpened=false
         fun waitOffline(op:String, seconds:Long) {
             val action=when(op) { "result"->"重传暂存结果"; "renew"->"续租"; else->"重新连接" }
             log("高频采集 · 网络异常，${seconds} 秒后$action")
-            repeat((seconds*4).toInt()) {
-                checkPermit()
-                if (mapOpened && (controlsVisible || root()?.packageName?.toString()!=MAP))
-                    throw Halt("INTERRUPTED","重连期间腾讯地图已离开前台，请手动重新开始")
-                if (!mapOpened && !controlsVisible) throw Halt("INTERRUPTED","等待重连时请保持采集应用在前台")
-                Thread.sleep(250)
-            }
+            awaitWindow(if (mapOpened) Phase.MAP else Phase.BEFORE_TASK,seconds*1000)
         }
         val client=TaskClient(prefs(),high,::checkPermit,::waitOffline)
         if (!running.compareAndSet(false,true)) return
@@ -196,8 +247,12 @@ class CollectorService : AccessibilityService(), Phone {
                 fun nextTask(): org.json.JSONObject? {
                     while (true) {
                         checkRunning()
-                        if (high && mapOpened) Screen.read(foreground()).safe()
-                        if (high && !mapOpened && !controlsVisible) throw Halt("INTERRUPTED","请保持采集应用在前台等待")
+                        if (high) {
+                            // No action is pending. A blank launch tree need not end an idle session;
+                            // the first action still requires a fully recognized, safe page.
+                            val idle=if (mapOpened) foreground() else awaitWindow(Phase.BEFORE_TASK)
+                            idle?.let { Screen.read(it).safe(allowEmpty=true) }
+                        }
                         val next=try { client.claim() } catch (e:Halt) {
                             if (!high || e.status!="EXPIRED") throw e
                             continue
@@ -209,14 +264,7 @@ class CollectorService : AccessibilityService(), Phone {
                     }
                 }
                 var task=nextTask() ?: throw Halt("EMPTY","暂无待补采站点，未打开地图")
-                checkRunning()
-                val opened=CompletableFuture<Boolean>()
-                mainExecutor.execute {
-                    if (stopped || opened.isDone || activity.isDestroyed || !activity.hasWindowFocus()) opened.complete(false)
-                    else opened.complete(runCatching { activity.startActivity(intent) }.isSuccess)
-                }
-                val launched=try { opened.get(5,TimeUnit.SECONDS) } finally { opened.cancel(false) }
-                if (!launched) throw Halt("INTERRUPTED","请保持采集应用在前台再开始")
+                launchMap(activity,intent,high)
                 awaitMap()
                 mapOpened=true
                 check(folder.mkdirs())
@@ -275,7 +323,7 @@ class CollectorService : AccessibilityService(), Phone {
         },"tencent-tasks").start()
     }
 
-    fun startBatch(activity: android.app.Activity, start: Int, count: Int) {
+    fun startBatch(activity: Activity, start: Int, count: Int) {
         val intent=packageManager.getLaunchIntentForPackage(MAP) ?: error("找不到腾讯地图")
         if (!running.compareAndSet(false,true)) return
         stopped=false;interruption=null;prefix="";progress="等待腾讯地图打开"
@@ -317,20 +365,5 @@ class CollectorService : AccessibilityService(), Phone {
                 prefs().edit().putString("summary",progress).apply();running.set(false)
             }
         },"tencent-collector").start()
-    }
-}
-
-/** Allow a short trip through Recents/Home, then at most 30 seconds on our own controls. */
-internal class StopWindow(private val app: String) {
-    private var until: Long?=null
-    private var atControls=false
-    fun waiting(owner: String?, now: Long): Boolean {
-        if (owner==app) {
-            if (!atControls) { atControls=true;until=now+30_000 }
-        } else {
-            if (atControls || owner !in setOf(null,"com.android.systemui","com.miui.home","com.android.launcher3")) return false
-            if (until==null) until=now+5_000
-        }
-        return now < checkNotNull(until)
     }
 }

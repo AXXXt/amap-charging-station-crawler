@@ -45,6 +45,35 @@ object Checks {
         val gx=station(1);val yp=station(2);val hs=station(3);val xs=station(4)
         val gxTitle="云快充(示例甲园重卡充电站)"
         val good="$gxTitle,浏览过,充电站,商丘市-睢阳区-示例西路"
+        // Map 11.9 exposes the home hint and an underlying editor simultaneously.
+        run {
+            val root=node()
+            fun control(desc:String, left:Int, right:Int, flags:String="VC", cls:String="Button", id:String="", top:Int=137) =
+                Node(Rect(left,top,right,top+110),id,cls,"",desc,flags,root)
+            val home=control("搜索框",176,912,cls="FrameLayout",id="input_container",top=1477)
+            val covered=control("搜索输入框",176,904,"VCE","EditText",top=1514)
+            val back=control("搜索返回",49,137)
+            val cancel=control("搜索取消",871,1036)
+            val field=control("搜索输入框",143,772,"VC","EditText")
+            val editor=control("搜索输入框",143,772,"VCE","EditText")
+            val submit=control("搜索确认",871,1036)
+            val widgets=listOf(control("",0,1080,id="kuikly_container"),control("",0,1080,cls="RecyclerView"),
+                control("",0,1080,cls="RecyclerView"))
+            val start=Screen(listOf(root,covered,home)+widgets)
+            expect("open collapsed home first", start.searchPage && start.home===home && start.editor==null && !start.devices)
+            val typing=Screen(listOf(root,back,editor,submit))
+            expect("submit only real input", typing.editor===editor && typing.modify==null && typing.search===submit)
+            val first=node(good.replace(',', '，'),parent=root)
+            val listing=Screen(listOf(root,back,field,cancel,first)+widgets)
+            expect("continue from result bar", listing.searchPage && listing.modify===field && listing.search==null &&
+                listing.editor==null && !listing.devices && !listing.detail)
+            expect("verify first result", Names.best(listing,gx,false)?.node===first && Names.best(listing,xs,false)==null)
+            expect("keep legacy result bar", screen("搜索：示例甲园，点击可修改").modify!=null)
+            expect("not a bar without cancel", Screen(listOf(root,back,field)).modify==null)
+            val title=node("$gxTitle，标题",parent=root)
+            val detail=Screen(listOf(root,title,control("搜索输入框",176,759,"V","EditText")))
+            expect("inert detail field", detail.detail && !detail.searchPage && detail.modify==null)
+        }
         var now=0L
         fun window(phase:Phase=Phase.MAP)=StopWindow("collector",true,phase,{ now },{ now+=it;check(now<300_000) })
         val owners=listOf(null,"com.miui.home","collector","com.miui.securitycenter",MAP).iterator()
@@ -121,6 +150,7 @@ object Checks {
         expect("new window id invalidates gesture", runCatching { phone.requireWindow(loaded.windowId+1) }.exceptionOrNull() is Retry)
         phone.roots.add(fakeRoot("请完成验证",false))
         expect("verification still stops on blank window", (runCatching { phone.readMap() }.exceptionOrNull() as? Halt)?.status=="NEEDS_HUMAN")
+        checkMapPopups(::expect)
         expect("catalog", rows.size==5)
         expect("operator alias", Names.score(gx.name,gxTitle)==990)
         expect("station suffix", Names.score(station(5).name,gxTitle)==0)
@@ -305,6 +335,11 @@ object Checks {
         val pileOnly=recoveryPayload(wire.put("requested_fields",PILES))
         expect("piles only",pileOnly.has("guns") && !pileOnly.has("prices") && pileOnly.getInt("gunTotal")==1)
         expect("local only",!pileOnly.has("screenshot") && !pileOnly.toString().contains("ocr_confidence"))
+        val offline=checkNotNull(parseGunReading("设备编号TEST...0001","离网",.97f)).put("type","快充")
+        expect("offline raw label stays local",offline.getString("raw_status")=="离网")
+        wire.put("guns",org.json.JSONArray().put(offline))
+        val sent=recoveryPayload(wire).getJSONArray("guns").getJSONObject(0)
+        expect("offline accepted on the wire",sent.getString("status")=="离线" && !sent.has("raw_status"))
         val both=recoveryPayload(wire.put("requested_fields",BOTH))
         expect("both",both.has("prices") && both.has("guns") && both.getString("matchedName")=="示例异名")
         expect("bad guns",!recoveryPayload(wire.put("guns_valid",false)).has("guns"))

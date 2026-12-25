@@ -112,7 +112,8 @@ class Collector(private val phone: Phone, private val reader: Reader, private va
             if (page.editor!=null) return
             val box=page.modify ?: page.home
             if (box!=null) {
-                tap(box);step("点击搜索框",900,3500) { it.editor!=null }
+                val label=if (box===page.modify) "点击结果页顶部搜索框" else "点击首页搜索框"
+                tap(box);step(label,900,3500) { it.editor!=null }
             } else if (page.detail || page.tariff || (page.devices && widgets.gunHeader()!=null)) {
                 back("返回搜索页")
             } else throw Halt("INTERRUPTED","请从腾讯地图首页或搜索页开始，未识别当前页面")
@@ -122,11 +123,16 @@ class Collector(private val phone: Phone, private val reader: Reader, private va
     private fun edit(q: String, label: String, suggestions: Boolean): Boolean {
         val editor=page.editor ?: throw Retry("INPUT_NOT_OPENED")
         guard(); phone.requireWindow(page.windowId); editor.edit(q)
-        val ok=step(label,1350,if (suggestions) 20000 else 4500) {
-            it.editor?.text==q && if (suggestions) suggestionsLoaded(it) else it.search!=null
+        // Text and the submit control are published by Tencent Map on separate
+        // accessibility passes. Do not treat a temporarily missing button as a
+        // failed input; that used to leave the app on the search page and replay
+        // the whole search after two retries.
+        val typed=step(label,1350,if (suggestions) 20000 else 4500) {
+            it.editor?.text==q && if (suggestions) suggestionsLoaded(it) else true
         }
         if (page.editor?.text!=q) throw Retry("站名输入未确认")
-        return ok
+        if (suggestions) return typed
+        return step("等待搜索确认按钮",0,3500) { it.editor?.text==q && it.search!=null }
     }
     private fun suggestionsLoaded(s: Screen) = Names.cards(s,true).isNotEmpty() || s.nodes.any {
         it.label.contains("暂无搜索结果") || it.label.contains("未找到相关") || it.label=="查看全部结果" ||
@@ -269,6 +275,7 @@ class Collector(private val phone: Phone, private val reader: Reader, private va
             result.put("gun_total",expected).put("guns",JSONArray(guns.values)).put("gun_count",guns.size)
                 .put("states",JSONObject(guns.values.groupingBy { it.getString("status") }.eachCount())).put("guns_at",now)
             persist()
+            phone.log("充电枪第${i}页：已识别 ${guns.size}/$expected 把")
             idle=if (before==guns.size) idle+1 else 0
             if (guns.size>=expected || idle>=2 || i==80 || 'S' !in header.list.flags) break
             swipe(.835,.32,930);step("充电枪翻页${i+1}",1050)
@@ -353,10 +360,12 @@ class Collector(private val phone: Phone, private val reader: Reader, private va
         var status="RETRY_EXHAUSTED"
         try {
             if (Names.genericTarget(station.name)) throw Halt("SKIP_GENERIC","站名过于通用")
-            for (n in 1..2) {
+            var n=1
+            var popupResumes=0
+            while (n<=2) {
                 attempt=n
                 try {
-                    step(if(n==1) "腾讯地图起始页" else "重新核对页面",500,if (phone.highFrequency) 5000 else 0) {
+                    step(if(n==1 && popupResumes==0) "腾讯地图起始页" else "重新核对页面",500,if (phone.highFrequency) 5000 else 0) {
                         !phone.highFrequency || it.knownPage
                     }
                     val matched=result.has("tencent_name")
@@ -374,6 +383,11 @@ class Collector(private val phone: Phone, private val reader: Reader, private va
                     status=if (errors.length()==0 && pilesOk && pricesOk) "OK" else "PARTIAL"
                     back("完成返回搜索")
                     break
+                } catch(e: PopupChanged) {
+                    // A close invalidates the planned tap, swipe or OCR frame, not a completed field.
+                    if (++popupResumes>2) throw Halt("NEEDS_HUMAN","弹窗反复打断采集，请检查腾讯地图")
+                    result.getJSONArray("retries").put(e.message)
+                    phone.log("弹窗打断操作，重新核对原站点")
                 } catch(e: Retry) {
                     result.getJSONArray("retries").put(e.message);phone.log("需重试：${e.message}")
                     if (result.has("tencent_name") && (!phone.highFrequency || n==2)) {
@@ -383,11 +397,16 @@ class Collector(private val phone: Phone, private val reader: Reader, private va
                         try { waitMs(Random.nextLong(1800,2800)) }
                         catch (_: Retry) { /* A slow renew also requires the fresh read already scheduled below. */ }
                     }
+                    n++
                 }
             }
         } catch(e: Halt) {status=e.status;errors.put(e.message)}
           catch(e: Exception) {status="ERROR";errors.put(e.toString());e.printStackTrace()}
-        finally { image?.recycle();image=null;result.put("status",status).put("finished_at",now);persist() }
+        finally {
+            reader.clearLabels()
+            image?.recycle();image=null
+            result.put("status",status).put("finished_at",now);persist()
+        }
         return result
     }
 }

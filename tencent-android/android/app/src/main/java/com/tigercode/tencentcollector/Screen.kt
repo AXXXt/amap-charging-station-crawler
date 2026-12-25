@@ -9,6 +9,14 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 const val MAP = "com.tencent.map"
+
+/** Labels used by Tencent Map's search-submit control across app versions. */
+internal fun isTencentSearchAction(text: String, desc: String, id: String): Boolean {
+    val labels = listOf(desc, text).map { it.trim() }.filter { it.isNotEmpty() }
+    val ids = listOf(id, id.substringAfterLast('/'))
+    return labels.any { it == "搜索" || it == "搜索确认" || it == "确认搜索" || it == "搜索按钮" } ||
+        ids.any { it in setOf("search", "search_button", "search_confirm", "search_confirm_button") }
+}
 class Halt(val status: String, reason: String): Exception(reason)
 class Retry(reason: String): Exception(reason)
 
@@ -31,31 +39,18 @@ interface Phone {
 
 // A relaunch can replace the window without ever changing the foreground package.
 internal fun Phone.requireWindow(expected: Int) {
-    if (foreground().windowId!=expected) {
+    val current=foreground()
+    if (current.windowId!=expected) {
+        // A separate modal can appear between the page guard and the actual gesture.
+        if (MapPopup.detect(Screen.read(current))!=null) throw PopupChanged()
         if (highFrequency) throw Retry("腾讯地图窗口已重建，重新核对页面")
         throw Halt("INTERRUPTED","腾讯地图窗口已切换")
     }
 }
 
-// WelcomeActivity can expose a blank/partially populated tree before its map page is ready.
-// Observe only; never dismiss a prompt or use a pre-transition action during this grace period.
-internal fun Phone.readMap(guarding: Boolean=false): Screen {
-    val deadline=SystemClock.elapsedRealtime()+8_000
-    var waited=false
-    while (true) {
-        val screen=Screen.read(foreground())
-        if (!highFrequency) return screen
-        screen.safe(allowEmpty=true)
-        if (screen.width>0 && screen.height>0 && screen.knownPage) {
-            if (guarding && waited) throw Retry("腾讯地图重新加载，重新核对页面")
-            return screen
-        }
-        if (SystemClock.elapsedRealtime()>=deadline)
-            throw Halt("INTERRUPTED","无法确认腾讯地图页面，请手动检查")
-        waited=true
-        Thread.sleep(200)
-    }
-}
+// Always inspect the foreground for blockers before accepting even a known background page.
+internal fun Phone.readMap(guarding: Boolean=false): Screen =
+    awaitMapPage(guarding, read={ Screen.read(foreground()) }, click=::clickPopup)
 
 class Node(val rect: Rect, val id: String, val cls: String, val text: String, val desc: String,
            val flags: String, val parent: Node?, val source: AccessibilityNodeInfo? = null) {
@@ -85,16 +80,33 @@ class Screen(val all: List<Node>) {
     val nodes = all.filter { it.visible }
     val width = all.first().rect.width()
     val height = all.first().rect.height()
-    val editor = nodes.firstOrNull { 'E' in it.flags && it.desc == "搜索输入框" }
     val home = nodes.firstOrNull { it.id in setOf("input_text", "input_container") && it.desc == "搜索框" && 'C' in it.flags }
+    // Map 11.9 can expose a writable EditText underneath the collapsed home search box.
+    val editor = nodes.firstOrNull {
+        'E' in it.flags && it.desc == "搜索输入框" && (home == null || !Rect.intersects(home.rect, it.rect))
+    }
     val modify = nodes.firstOrNull { it.desc.startsWith("搜索：") && "点击可修改" in it.desc }
-    val search = nodes.firstOrNull { it.label == "搜索" && it.x > width*.75 && 'C' in it.flags }
+        // On the new result list the query is a clickable, read-only field between Back and Cancel.
+        ?: nodes.firstOrNull { field ->
+            home == null && editor == null && field.cls == "EditText" && field.desc == "搜索输入框" &&
+                'C' in field.flags && 'E' !in field.flags && field.y < height * .2 &&
+                nodes.any { it.desc == "搜索返回" && 'C' in it.flags && it.x < field.rect.left && it.y in field.rect.top until field.rect.bottom } &&
+                nodes.any { it.desc == "搜索取消" && 'C' in it.flags && it.x > field.rect.right && it.y in field.rect.top until field.rect.bottom }
+        }
+    // Tencent Map currently exposes the submit control as an android.widget.Button
+    // with contentDescription="搜索确认". Older builds used "搜索" and some
+    // builds expose the label as text or a search-button resource id instead.
+    // Keep the right-side position/clickability guard so the voice and back
+    // controls are never mistaken for submit.
+    val search = nodes.firstOrNull { it.x > width*.75 && 'C' in it.flags && isSearchAction(it) }
     val tariff = nodes.any { it.label == "分时段价格参考" }
-    val devices = nodes.any { it.id == "kuikly_container" } && nodes.count { it.recycler } >= 2 &&
-        nodes.none { it.desc.startsWith("收藏此地点") } && modify == null && editor == null
-    val detail = nodes.any { it.desc.startsWith("收藏此地点") || it.desc.endsWith("，标题") } && modify == null && editor == null
-    val searchPage get() = !detail && !tariff && !devices && (editor!=null || modify!=null || home!=null)
+    val searchPage = !tariff && (editor!=null || modify!=null || home!=null)
+    val devices = !searchPage && nodes.any { it.id == "kuikly_container" } && nodes.count { it.recycler } >= 2 &&
+        nodes.none { it.desc.startsWith("收藏此地点") }
+    val detail = !searchPage && nodes.any { it.desc.startsWith("收藏此地点") || it.desc.endsWith("，标题") }
     val knownPage get() = searchPage || detail || tariff || devices
+
+    private fun isSearchAction(n: Node): Boolean = isTencentSearchAction(n.text, n.desc, n.id)
     val address = nodes.firstOrNull { it.desc.startsWith("距你") && '，' in it.desc }?.desc?.substringAfter('，').orEmpty()
     val title: String get() {
         if (!detail) return ""
@@ -105,7 +117,7 @@ class Screen(val all: List<Node>) {
         }?.desc.orEmpty()
     }
     // Visible verification text can arrive before Android assigns bounds to its node.
-    val risks get() = all.any { 'V' in it.flags && risk.containsMatchIn(it.desc + " " + it.text) }
+    val risks = all.any { 'V' in it.flags && risk.containsMatchIn(it.desc + " " + it.text) }
     val recommendations get() = nodes.any { "未找到符合结果" in it.label || "以下是可能相关结果" in it.label }
     // After backing out of a trusted drill-down, never continue against a different POI.
     internal fun recoveredDetail(verified: Boolean): Boolean {
@@ -114,8 +126,11 @@ class Screen(val all: List<Node>) {
         if (detail && !devices && !tariff && verified) return true
         throw Halt("INTERRUPTED","无法确认恢复页面，请手动检查腾讯地图")
     }
-    fun safe(allowEmpty: Boolean=false) {
+    internal fun checkRisk() {
         if (risks) throw Halt("NEEDS_HUMAN", "出现验证或访问限制，请手动处理后重新开始")
+    }
+    fun safe(allowEmpty: Boolean=false) {
+        checkRisk()
         if (allowEmpty && (width<=0 || height<=0)) return
         if (height <= width || width<=0) throw Halt("INTERRUPTED", "请使用竖屏")
     }
@@ -127,7 +142,8 @@ class Screen(val all: List<Node>) {
                 if (depth > 65 || list.size >= 5000 || a.packageName?.toString() != MAP) return
                 val rect = Rect().also(a::getBoundsInScreen)
                 val flags = (if (a.isVisibleToUser) "V" else "") + (if (a.isClickable) "C" else "") +
-                    (if (a.isScrollable) "S" else "") + (if (a.isEditable && !a.isPassword) "E" else "")
+                    (if (a.isScrollable) "S" else "") + (if (a.isEditable && !a.isPassword) "E" else "") +
+                    (if (!a.isEnabled || a.isPassword) "D" else "")
                 val n = Node(rect, a.viewIdResourceName.orEmpty().substringAfter(":id/"), a.className?.toString().orEmpty().substringAfterLast('.'),
                     if (a.isPassword) "" else a.text?.toString().orEmpty(), if (a.isPassword) "" else a.contentDescription?.toString().orEmpty(), flags, p, a)
                 list.add(n); p?.children?.add(n)

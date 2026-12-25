@@ -133,6 +133,8 @@ class CollectorService : AccessibilityService(), Phone {
         checkPermit()
         val active=if (MainActivity.resumed==null) root() else null
         if (active?.packageName?.toString()!=MAP || active.windowId!=windowId || MainActivity.resumed!=null) {
+            if (active?.packageName?.toString()==MAP && MainActivity.resumed==null &&
+                MapPopup.detect(Screen.read(active))!=null) throw PopupChanged()
             if (highFrequency && collecting) throw Retry("取帧时腾讯地图窗口已切换，重新核对页面")
             throw Halt("INTERRUPTED","取帧时腾讯地图窗口已切换")
         }
@@ -183,6 +185,9 @@ class CollectorService : AccessibilityService(), Phone {
         },null)
         if (!started || !pending.get(4,TimeUnit.SECONDS)) {
             checkPermit()
+            val active=root()
+            if (active?.packageName?.toString()==MAP && MainActivity.resumed==null &&
+                MapPopup.detect(Screen.read(active))!=null) throw PopupChanged()
             if (highFrequency && collecting && started) throw Retry("手势被中断，重新核对页面")
             throw Halt("INTERRUPTED","手势被中断")
         }
@@ -251,7 +256,8 @@ class CollectorService : AccessibilityService(), Phone {
                 }
                 val queue=if (high) HighFrequencyQueue(client::claim,standby={ delay ->
                     val map=awaitWindow(Phase.STANDBY,delay)
-                    map?.let { Screen.read(it).safe(allowEmpty=true) }
+                    // A modal may have a landscape aspect ratio even in portrait. Only observe while idle.
+                    map?.let { Screen.read(it).checkRisk() }
                     map!=null
                 },openMap=::openMap,onEmpty={
                     prefix=""

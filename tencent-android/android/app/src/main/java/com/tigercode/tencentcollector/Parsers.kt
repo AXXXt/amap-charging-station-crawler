@@ -30,6 +30,19 @@ fun gunDisplayId(line: String): String? {
     return if (suffix.isEmpty()) prefix else "$prefix...$suffix"
 }
 
+private val gunStates=setOf("空闲","占用未充电","充电中","充电","占用","占用充电中","故障","离线","不可用","维护中","预约中","已预约","使用中","停用","未知")
+
+internal fun parseGunReading(idLine: String, rawState: String, confidence: Float): JSONObject? {
+    val id=gunDisplayId(idLine) ?: return null
+    // Tencent also displays 离网. Keep the label locally, but use the server's offline status for both queues.
+    val state=if (rawState=="离网") "离线" else rawState
+    if (confidence !in .90f..1f || state !in gunStates) return null
+    val masked="..." in id
+    return JSONObject().put("display_id",id).put("id_truncated",masked)
+        .put("id",if (masked) JSONObject.NULL else id).put("status",state).put("ocr_confidence",confidence.toDouble())
+        .apply { if (rawState!=state) put("raw_status",rawState) }
+}
+
 data class AllGunsTab(val node: Node, val total: Int, val selected: Boolean) {
     companion object {
         private val label=Regex("全部([0-9]{1,5})")
@@ -125,18 +138,16 @@ class Widgets(val s: Screen, private val bitmap: () -> Bitmap, private val reade
             val idNode = right.firstOrNull { it.w>w*.30 && it.y < status.y } ?: continue
             if (status.h < w*.17 || idNode.h < w*.031 || idNode.rect.top < list.rect.top) continue
             val idLine=read(idNode)
-            val id=gunDisplayId(idLine.value)
             val states=status.visibleChildren().filter { it.cls=="FrameLayout" }.sortedBy { it.y }.map { read(it) }
             val state=states.joinToString("") { it.value }
             val confidence=minOf(idLine.confidence,states.minOfOrNull { it.confidence } ?: 0f)
-            if (id==null || confidence<.90f || state !in setOf("空闲","占用未充电","充电中","充电","占用","占用充电中","故障","离线","不可用","维护中","预约中","已预约","使用中","停用","未知")) {
+            val gun=parseGunReading(idLine.value,state,confidence)
+            if (gun==null) {
                 rejected.add("${idLine.value} / $state ($confidence)"); continue
             }
             val kind=right.filter { it.x>idNode.x && it!==idNode && it.y<idNode.rect.bottom }.flatMap { it.visibleChildren() }
                 .map { text(it) }.firstOrNull { it.endsWith("充") }
-            val masked="..." in id
-            val gun=JSONObject().put("display_id",id).put("id_truncated",masked)
-                .put("id",if (masked) JSONObject.NULL else id).put("status",state).put("type",kind).put("ocr_confidence",confidence.toDouble())
+            gun.put("type",kind)
             for (n in right.filter { it.rect.top>=idNode.rect.bottom-2 }) {
                 val a=Regex("额定(功率|电压|电流)[：:]?(\\d+(?:\\.\\d+)?)(kW|KW|V|A)").matchEntire(text(n)) ?: continue
                 val key = mapOf("功率" to "power_kw","电压" to "voltage_v","电流" to "current_a").getValue(a.groupValues[1])

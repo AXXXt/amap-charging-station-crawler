@@ -124,6 +124,7 @@ internal class Android10Capture : Service() {
             }
         } catch (e:Halt) { throw e }
           catch (e:Retry) { throw e }
+          catch (e:PopupChanged) { throw e }
           catch (_:Exception) { throw Halt("INTERRUPTED","无法临时读取腾讯地图画面，请重新授权屏幕共享") }
         throw Halt("INTERRUPTED","等待腾讯地图画面超时")
     }

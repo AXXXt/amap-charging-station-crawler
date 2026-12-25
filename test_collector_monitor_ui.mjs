@@ -411,3 +411,101 @@ test('high-frequency round: per-field sources, active handoff, timer, and no pre
   assert.equal(app.ids.get('hf-round').hidden, true);
   assert.equal(app.ids.get('hf-progress').textContent, '');
 });
+
+function hfFixture(number = 13) {
+  const start = 1800000000;
+  const a = { poiId: 'a', name: '站甲', distanceMeters: 710 };
+  const b = { poiId: 'b', name: '站乙', distanceMeters: 810 };
+  return { checkedAt: start + 200, radiusMeters: 5000, historyAvailable: true,
+    centers: [{ id: 'base', name: '中心站', competitors: [a, b], excluded: [] }],
+    round: { number, startedAt: start, intervalSeconds: 1800, online: { BAIDU: true }, jobs: {
+      a: { status: 'RUNNING', stage: 'TENCENT', attempts: [{ platform: 'BAIDU', at: start + 120, outcome: 'TIMEOUT' }] },
+      b: { status: 'PENDING', stage: 'BAIDU' },
+    } }, history: [
+      { number: 12, startedAt: start - 1800, finishedAt: start - 1600, jobs: {
+        a: { status: 'PARTIAL', piles: { platform: 'AMAP', at: start - 1720, idle: 0, total: 12 } },
+      } },
+      { number: 11, startedAt: start - 3600, finishedAt: start - 3000, jobs: {
+        a: { status: 'COMPLETE', piles: { platform: 'TENCENT', at: start - 3410, idle: 7, total: 12 },
+          tariff: { platform: 'BAIDU', at: start - 3410, low: 0.6, high: 0.95 } },
+      } },
+    ] };
+}
+
+test('HF: independent historical fields never inflate live coverage; a pinned round survives polling and failures', async () => {
+  let data = hfFixture(), offline = false;
+  const app = createHarness({ hash: '#high-frequency', extraRoute(target, options, response) {
+    assert.equal(options.method, 'GET');
+    return offline ? response(503, {}) : response(200, data);
+  } });
+  const get = name => app.ids.get(name);
+  await app.login(); await new Promise(resolve => setImmediate(resolve));
+  const list = get('competitor-list');
+  assert.match(list.textContent, /0 \/ 12.*第12轮 · 高德.*0\.60–0\.95.*第11轮 · 百度.*腾讯补采.*站乙.*待首采/);
+  assert.doesNotMatch(list.textContent, /缺失|7 \/ 12/);
+  assert.match(get('hf-progress').textContent, /已处理 0 \/ 2 站.*两项齐全 0 站/);
+  assert.doesNotMatch(get('hf-workers').textContent, /空闲/);
+  assert.match(get('hf-context').textContent, /不计入本轮/);
+  get('hf-select').value = '12:1799998200';
+  await get('hf-select').dispatch('change');
+  assert.match(list.textContent, /站甲.*0 \/ 12.*未采到.*仍缺电价/);
+  assert.doesNotMatch(list.textContent, /0\.60|站乙|删除|补采/);
+  assert.equal(list.querySelector('.competitor-remove'), null);
+  assert.match(get('hf-workers').textContent, /历史回看.*空闲 0 \/ 12/);
+  data = hfFixture(14);
+  await app.refresh(); await new Promise(resolve => setImmediate(resolve));
+  assert.match(get('hf-progress').textContent, /第 12 轮/);
+  offline = true;
+  await app.refresh(); await new Promise(resolve => setImmediate(resolve));
+  assert.match(list.textContent, /站甲/);
+  assert.match(get('competitor-status').textContent, /保留上次/);
+  await get('hf-live').dispatch('click');
+  assert.match(get('hf-progress').textContent, /第 14 轮/);
+  assert.ok(list.querySelector('.competitor-remove'));
+  assert.equal(app.posts.length, 0);
+});
+
+test('HF: generating a report is explicit, pinned to the chosen round, text-only, and cleared on logout', async () => {
+  const sent = [];
+  let release;
+  const app = createHarness({ hash: '#high-frequency', extraRoute(target, options, response) {
+    if (options.method === 'GET') return response(200, hfFixture());
+    assert.equal(target.pathname, '/api/v1/collector-monitor/high-frequency/report');
+    const body = JSON.parse(options.body); sent.push(body);
+    const reply = response(200, { ...body, asOf: 1800000000, status: '已结束', summary: '仅本轮有效枪数',
+      pricing: { asOf: '12/23 09:00', summary: '电费持平，服务费上涨', rows: [
+        { station: '<a>站乙</a>', kind: '快充', source: '百度', period: '全天', elecFee: 0.4, serviceFee: 0,
+          totalPrice: 0.4, change: '服务费低 0.02' },
+      ] }, analysis: '<b>模型解读</b>', model: 'deepseek-v4.1-flash-1017' });
+    return sent.length === 1 ? reply : new Promise(resolve => { release = () => resolve(reply); });
+  } });
+  const get = name => app.ids.get(name);
+  await app.login(); await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(sent, []);
+  get('hf-select').value = '12:1799998200';
+  await get('hf-select').dispatch('change');
+  await get('hf-generate').dispatch('click');
+  assert.deepEqual(sent, [{ number: 12, startedAt: 1799998200 }]);
+  assert.equal(get('hf-report').hidden, false);
+  assert.match(get('hf-report-title').textContent, /第 12 轮/);
+  assert.equal(get('hf-analysis').textContent, '<b>模型解读</b>');
+  assert.equal(get('hf-analysis').children.length, 0);
+  assert.match(get('hf-price-summary').textContent, /服务费上涨/);
+  assert.match(get('hf-rate-rows').textContent, /<a>站乙<\/a>.*快充.*百度.*0\.400\.000\.40.*服务费低 0\.02/);
+  assert.equal(get('hf-rate-rows').querySelector('a'), null);
+  assert.match(get('hf-report-meta').textContent, /deepseek-v4.1-flash-1017/);
+  await app.refresh(); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(sent.length, 1);
+  await get('hf-live').dispatch('click');
+  assert.equal(get('hf-report').hidden, true);
+  const waiting = get('hf-generate').dispatch('click');
+  assert.equal(get('hf-generate').disabled, true);
+  await get('operator').dispatch('click');
+  release(); await waiting;
+  assert.equal(get('hf-report').hidden, true);
+  assert.equal(get('hf-statistics').textContent, '');
+  assert.equal(get('hf-price-summary').textContent, '');
+  assert.equal(get('hf-rate-rows').textContent, '');
+  assert.equal(get('hf-select').textContent, '');
+  assert.equal(app.posts.length, 0);
+});

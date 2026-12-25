@@ -136,15 +136,18 @@ function showTencent(data) {
     };
     const name = cell(row.name, '任务站点');
     if (row.matchedName && row.matchedName !== row.name) name.append(element('small', `腾讯：${row.matchedName}`));
-    const route = [row.platform, row.crossPlatform].filter(Boolean).map(key => platformNames[key]).join(' → ');
+    const route = row.afterTencent ? '百度 → 腾讯 → 高德'
+      : [row.platform, row.crossPlatform].filter(Boolean).map(key => platformNames[key]).concat('腾讯').join(' → ');
     cell(route, '来源').append(element('small', `批次 ${row.batch} / 第 ${row.roundNo} 轮`));
-    const reason = row.crossPlatform ? (row.reason === 'NO_MATCH' ? '跨端未匹配' :
+    const reason = row.crossPlatform && !row.afterTencent ? (row.reason === 'NO_MATCH' ? '跨端未匹配' :
       row.crossStatus === 4 ? '跨端失败' : '跨端未补齐') : txReasons[row.reason];
     cell(reason, '转入原因').append(element('small', txFields[row.missing]));
     const state = cell(txStates[row.status], '进度');
     if (row.status === 'FAILED') state.append(element('small', txOutcomes[row.outcome] || '无有效回传'));
     if (row.status === 'PARTIAL') state.append(element('small', `已补${txFields[row.filled]}`));
-    cell(txFields[row.remaining], '仍缺'); cell(row.device?.slice(-6) || '—', '设备尾号');
+    const gap = cell(txFields[row.afterTencent && row.crossStatus === 3 ? 0 : row.remaining], '仍缺');
+    if (row.afterTencent) gap.append(element('small', ['高德待领取', '高德已领取', '高德采集中', '高德已补齐', '高德未补齐'][row.crossStatus]));
+    cell(row.device?.slice(-6) || '—', '设备尾号');
     cell(at(row.updatedAt, roundTime), '更新于'); body.append(tr);
   }
   txPage = data.page;
@@ -324,7 +327,7 @@ function queueDetails(platform, report) {
     const phase = report[key];
     details.append(element('p', title + ' · 待领取 ' + digits(phase.pending) + ' 单，执行中 ' + digits(phase.running) + ' 单 · 阶段用时 ' + duration(phase.elapsedSeconds), 'cell-note digits'));
   }
-  details.append(element('p', '送往另一端的补采 · 本轮剩 ' + digits(report.currentCross) + ' 单，前轮遗留 ' + digits(report.previousCross) + ' 单。主任务结束估时按近 30 / 60 分钟实际完成量计算。', 'cell-note digits'));
+  details.append(element('p', '高德兜底 · 本轮剩 ' + digits(report.currentCross) + ' 单，前轮遗留 ' + digits(report.previousCross) + ' 单。主任务结束估时按近 30 / 60 分钟实际完成量计算。', 'cell-note digits'));
   details.open = queueExpanded.has(platform);
   summary.addEventListener('click', () => { if (details.open) queueExpanded.delete(platform); else queueExpanded.add(platform); });
   return details;
@@ -359,7 +362,10 @@ function renderOverview(ingestion) {
   $('outstanding-link').tabIndex = today ? 0 : -1;
   const platformBox = $('platform-overview');
   platformBox.replaceChildren();
-  for (const [platform, name] of Object.entries(platformNames)) {
+  const dispatch = ingestion?.fixedDispatch;
+  const primaryLabels = dispatch?.unified || !ingestion ? { BAIDU: '百度首采' }
+    : { BAIDU: '原百度分区', AMAP: '原高德分区（百度接手）' };
+  for (const [platform, name] of Object.entries(primaryLabels)) {
     const daily = ingestion?.platforms?.[platform]?.today;
     const coverage = ingestion?.roundCoverage?.platforms?.[platform];
     const times = ingestion?.rounds?.[platform];
@@ -396,14 +402,14 @@ function renderOverview(ingestion) {
   }
   const crossBox = $('cross-rows');
   crossBox.replaceChildren();
-  for (const [platform, name] of Object.entries(platformNames)) {
-    const target = platform === 'BAIDU' ? '高德' : '百度';
-    const actual = ingestion?.supplement?.[platform]?.today;
+  {
+    const platform = 'BAIDU';
+    const actual = dispatch?.fallbackToday ?? ingestion?.supplement?.BAIDU?.today;
     const tasks = ingestion?.supplementTasks?.[platform];
     const row = element('div', null, 'cross-row');
     row.dataset.origin = platform;
     const direction = element('div', null, 'cross-direction');
-    direction.append(element('strong', name + ' → ' + target), element('span', name + '任务交给' + target + '采集', 'cell-note'));
+    direction.append(element('strong', '腾讯 → 高德'), element('span', '仅补腾讯仍缺的电价或枪位', 'cell-note'));
     row.append(direction);
     for (const [label, value, unit] of [['今日补采入库', actual?.stations, '站'], ['待领取', tasks?.pending, '单'], ['采集中', tasks?.running, '单'], ['今日失败', tasks?.failedToday, '单']]) {
       const metric = element('div', null, 'cross-metric');
@@ -417,7 +423,7 @@ function renderOverview(ingestion) {
   setText('yesterday-summary', yesterday ? digits(yesterday.stations) + ' 站有新数据 · ' + digits(yesterday.outstanding) + ' 站未入库 · ' + digits(yesterday.snapshots) + ' 条记录' : '昨日统计暂不可用');
   const breakdown = $('yesterday-breakdown');
   breakdown.replaceChildren();
-  for (const [platform, name] of Object.entries(platformNames)) {
+  for (const [platform, name] of Object.entries(primaryLabels)) {
     const stats = ingestion?.platforms?.[platform]?.yesterday;
     breakdown.append(element('p', name + '：' + digits(stats?.stations) + ' / ' + digits(stats?.stationsInScope) + ' 站入库，' + digits(stats?.outstanding) + ' 站未入库，' + digits(stats?.snapshots) + ' 条记录', 'digits'));
   }
@@ -633,6 +639,8 @@ function clearCompetitors() {
   if ($('competitor-dialog').open) $('competitor-dialog').close();
   setText('competitor-description', '');
   $('hf-round').hidden = true;
+  intervalDirty = intervalSaving = false;
+  setText('hf-interval-status', '');
   for (const id of ['hf-progress', 'hf-timer', 'hf-workers']) setText(id, '');
   $('competitor-list').replaceChildren();
   $('competitor-list').inert = false;
@@ -783,7 +791,56 @@ function updateRoundTimer() {
   setText('hf-timer', text);
 }
 
+let intervalDirty = false, intervalSaving = false;
+function renderInterval() {
+  const round = competitorData?.round;
+  const readonly = !connected || demoMode || previewMode || snapshot?.preview;
+  $('hf-interval-form').hidden = !round || Boolean(hfSelected);
+  if (!round) return;
+  const input = $('hf-interval');
+  if (!intervalDirty) input.value = String(round.intervalSeconds / 60);
+  input.disabled = Boolean(readonly || intervalSaving);
+  $('hf-interval-save').disabled = input.disabled || !intervalDirty;
+}
+$('hf-interval').addEventListener('input', () => {
+  intervalDirty = true;
+  setText('hf-interval-status', '');
+  renderInterval();
+});
+$('hf-interval-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  if ($('hf-interval-save').disabled || !isCompetitorPage() || hfSelected || $('competitor-list').inert) return;
+  const minutes = Number($('hf-interval').value);
+  if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) {
+    setText('hf-interval-status', '请输入 1–1440 之间的整数。');
+    return;
+  }
+  const serial = ++competitorSerial;
+  intervalSaving = competitorBusy = true;
+  renderInterval();
+  setText('hf-interval-status', '保存中…');
+  try {
+    const saved = await request('/high-frequency/interval', { method: 'POST', body: { minutes } });
+    if (serial !== competitorSerial) return;
+    Object.assign(competitorData.round, saved);
+    intervalDirty = false;
+    setText('hf-interval-status', '已保存');
+    renderCompetitorStatus();
+    nextCompetitorCheck = 0;
+  } catch (error) {
+    if (serial !== competitorSerial) return;
+    if (error.status === 401) { logout(); showAuth(); return; }
+    setText('hf-interval-status', '保存未确认，请刷新核对或重试。');
+  } finally {
+    if (serial === competitorSerial) {
+      intervalSaving = competitorBusy = false;
+      renderInterval();
+    }
+  }
+});
+
 function renderRound(round) {
+  renderInterval();
   $('hf-round').hidden = !round;
   if (!round) return;
   updateHfControls();
@@ -829,7 +886,7 @@ function renderCompetitorStatus() {
   const count = new Set(centers.flatMap(center => center.competitors.map(s => s.poiId))).size;
   renderRound(hfRound());
   const explanation = hfSelected ? '正在回看历史记录，名单操作仅在实时视图可用。'
-    : data?.round?.number ? '每 30 分钟一轮，百度首采，腾讯补缺，高德兜底。' : '首轮前显示最近入库记录。';
+    : data?.round?.number ? `每 ${data.round.intervalSeconds / 60} 分钟一轮，百度首采，腾讯补缺，高德兜底。` : '首轮前显示最近入库记录。';
   setText('finding', data ? `${digits(centers.length)} 个自营站，${data.radiusMeters / 1000} 公里内共 ${digits(count)} 个竞品站。${explanation}`
     : '查看自营站周边 5 公里内的重卡竞品站点及采集情况。');
   if (!connected || failure) return;
@@ -865,7 +922,7 @@ async function loadCompetitors(automatic = false) {
 
 async function changeCompetitor(change) {
   const list = $('competitor-list');
-  if (!change || hfSelected || list.inert || !connected || !isCompetitorPage() || previewMode || snapshot?.preview) return;
+  if (!change || intervalSaving || hfSelected || list.inert || !connected || !isCompetitorPage() || previewMode || snapshot?.preview) return;
   const serial = ++competitorSerial; // An earlier GET must not put a removed row back.
   competitorBusy = list.inert = true;
   message('competitor-status', '正在保存名单…');
@@ -1419,7 +1476,7 @@ function renderDevices(view, ingestion, operations) {
   const pending = devices.filter(d => d.command?.status === 'QUEUED').length;
   setText('device-summary', operations ? `${devices.length} 个采集客户端 · ${online} 个心跳在线 · ${pending} 个指令待回执` : '等待设备数据');
   setText('device-window', `近 ${intervalMinutes} 分钟速度`);
-  setText('device-foot', '百度开始设备调度，高德开始重点站点详情采集。心跳超过 90 秒标记超时；速度按正式站点的实际入库快照折算（站次/小时）。'
+  setText('device-foot', '固定采集：百度首采，腾讯补缺，高德兜底。心跳超过 90 秒标记超时；速度按正式站点的实际入库快照折算（站次/小时）。'
     + (view?.inventoryError ? ' 手机名单读取失败。' : ''));
   for (const body of [...table.tBodies]) body.remove();
   const body = table.createTBody();
@@ -1757,7 +1814,7 @@ function render() {
   setText('page-title', competitorPage ? '高频采集' : devicesPage ? '采集设备' : '采集监控台');
   setText('finding', devicesPage ? '查看设备速度、心跳与运行状态，逐台启停采集。'
     : today ? `今日 ${digits(today.stations)} 个站点已有新数据，${digits(today.outstanding)} 个站点尚未入库。`
-      : '百度与高德采集的今日覆盖、轮次和跨端补采情况。');
+      : '固定站点由百度首采，腾讯补缺，高德兜底。');
   renderOverview(ingestion);
   renderOutstanding();
   drawTrend(ingestion);
@@ -1765,8 +1822,8 @@ function render() {
   if (!operations) olderEvents = [];
   renderRecovery(operations);
   let note = '今日覆盖按站点去重，速度按执行采集的 App 统计；同站多次入库计入站次。';
-  const cross = ingestion?.supplement;
-  if (cross) note += ` 今日补采入库 · 百度 → 高德 ${digits(cross.BAIDU.today.stations)} 站 · 高德 → 百度 ${digits(cross.AMAP.today.stations)} 站。`;
+  const dispatch = ingestion?.fixedDispatch;
+  if (dispatch) note += ` 今日补采入库 · 腾讯 ${digits(dispatch.tencentToday.stations)} 站 · 高德 ${digits(dispatch.fallbackToday?.stations)} 站。速度图仅统计百度与高德。`;
   const unclassified = measure(ingestion?.speed?.unclassified, intervalMinutes);
   if (unclassified?.snapshots) note += ` 另有 ${digits(unclassified.snapshots)} 条正式站点快照的采集端待核实。`;
   const outside = measure(ingestion?.outside, intervalMinutes);
@@ -1774,7 +1831,7 @@ function render() {
     note += ` 名单外快照近 ${intervalMinutes} 分钟 ${digits(outside.snapshots)} 条 / ${digits(outside.stations)} 站，今日 ${digits(ingestion.outside.today.snapshots)} 条 / ${digits(ingestion.outside.today.stations)} 站。`;
   }
   if (ingestion?.unassignedStations) note += ` ${digits(ingestion.unassignedStations)} 个站点归属待核实，今日收到 ${digits(ingestion.unassigned.today.snapshots)} 条快照。`;
-  if (ingestion && !ingestion.total) note += ' 未能核实两个平台均有唯一活动批次。';
+  if (ingestion && !ingestion.total) note += ' 未能核实固定站点名单和活动批次。';
   if (competitorPage) {
     renderCompetitorStatus();
     note = '可回看最近 12 轮。枪数每轮重采，分时电价可复用当日有效记录，展示各时段的总价范围。在线表示近 3 分钟内连接过高频队列。';

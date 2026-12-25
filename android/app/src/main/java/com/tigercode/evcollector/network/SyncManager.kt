@@ -98,7 +98,7 @@ class SyncManager(
                 if (priorityStationMode &&
                     (registerResponse.priorityStationScopes?.get("AMAP_MIN240_647") ?: 0) <= 0
                 ) {
-                    throw IllegalStateException("服务器尚未提供高德重点站点循环范围，请先更新服务器")
+                    throw IllegalStateException("服务器尚未提供高德兜底范围，请先更新服务器")
                 }
                 if (highFrequency && registerResponse.features?.get("highFrequency") != 1) {
                     AppPreferences.setScanning(context, false)
@@ -141,7 +141,7 @@ class SyncManager(
                     }
                 }
                 failureTitle = "页面恢复失败"
-                if (!highFrequency) engine.prepareForRemoteTask()
+                if (!highFrequency && !priorityStationMode) engine.prepareForRemoteTask()
                 failureTitle = "同步失败"
                 // A stop racing the claim must still receive the token before cancellation.
                 currentCoroutineContext().ensureActive()
@@ -188,6 +188,7 @@ class SyncManager(
                     val message = when (claim.reason) {
                         "NONFORMAL_BAIDU_COMPLETED" -> "百度名单外任务已完成；待高德端完成转入补采"
                         "NONFORMAL_COMPLETED" -> "本批名单外站点及高德补采已结束"
+                        "AMAP_WAITING_FOR_TENCENT" -> "固定站点 · 等待腾讯转入缺项"
                         "NONFORMAL_WAITING_FOR_BAIDU" -> "等待百度转入名单外补采任务"
                         "NONFORMAL_NOT_STARTED" -> "请先在百度端建立名单外采集批次"
                         "NONFORMAL_APP_UPDATE_REQUIRED" -> "请更新App和服务端后使用名单外入口"
@@ -210,7 +211,7 @@ class SyncManager(
                 )
                 leaseRenewJob = startLeaseRenewal(activeApi, deviceCode, collectionMode, task, leaseLost)
                 try {
-                    if (highFrequency) engine.prepareForRemoteTask()
+                    if (highFrequency || priorityStationMode) engine.prepareForRemoteTask()
                     failureTitle = "采集失败"
                     val taskStartedAt = System.currentTimeMillis()
                     // The fixed station entry always uses the existing detail flow,

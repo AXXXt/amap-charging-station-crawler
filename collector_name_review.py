@@ -5,7 +5,7 @@ import pymysql
 
 import collector_map_names as maps
 from collector_monitor import DAY_SECONDS, SCOPES, midnight, name_review_version
-from priority_station_scopes import NAME_REVIEW_TABLE as TABLE
+from priority_station_scopes import NAME_REVIEW_TABLE as TABLE, fixed_count
 from site_exploration_bridge import quote_identifier
 
 LOCK = 'collector_monitor_station_name_review_v1'
@@ -40,21 +40,23 @@ def eligible_list(cursor, table):
     cursor.execute('SELECT UNIX_TIMESTAMP() AS cutoff')
     cutoff = int(cursor.fetchone()['cutoff'])
     day = midnight(cutoff)
-    cursor.execute("SELECT id,scope_key FROM station_monitor_batch WHERE status='ACTIVE' AND scope_key IN (%s,%s)", tuple(SCOPES))
+    cursor.execute("SELECT id,scope_key,station_count FROM station_monitor_batch WHERE status='ACTIVE' AND scope_key IN (%s,%s)", tuple(SCOPES))
     batches = {platform: [] for platform in SCOPES.values()}
-    for row in cursor.fetchall():
+    active = cursor.fetchall()
+    for row in active:
         batches[SCOPES[row['scope_key']]].append(row['id'])
-    if any(len(ids) != 1 for ids in batches.values()):
+    unified = len(active) == 1 and batches['BAIDU'] and active[0]['station_count'] == fixed_count()
+    if not unified and any(len(ids) != 1 for ids in batches.values()):
         raise ReviewConflict('MONITOR_STATION_LIST_UNAVAILABLE')
-    batch_ids = tuple(ids[0] for ids in batches.values())
+    batch_ids = tuple(row['id'] for row in active)
     cursor.execute(f"""SELECT s.source_key,s.station_name,s.batch_id,b.scope_key
         FROM station_monitor_batch_station s JOIN station_monitor_batch b ON b.id=s.batch_id
-        WHERE s.batch_id IN (%s,%s) AND NOT EXISTS (
+        WHERE s.batch_id IN %s AND NOT EXISTS (
            SELECT 1 FROM station_monitor_batch_station other
-           WHERE other.batch_id IN (%s,%s) AND other.source_key=s.source_key AND other.batch_id<>s.batch_id
-        ) AND NOT EXISTS (SELECT 1 FROM {table} h WHERE h.source_key=s.source_key
+           WHERE other.batch_id IN %s AND other.source_key=s.source_key AND other.batch_id<>s.batch_id
+        ) AND NOT EXISTS (SELECT 1 FROM {table} h WHERE h.source_key=s.source_key AND COALESCE(h.task_id,'') NOT LIKE 'HF-%%'
                           AND h.received_at >= %s AND h.received_at <= %s)
-        ORDER BY s.batch_id,s.sequence_no""", (*batch_ids, *batch_ids, day - 2 * DAY_SECONDS, cutoff))
+        ORDER BY s.batch_id,s.sequence_no""", (batch_ids, batch_ids, day - 2 * DAY_SECONDS, cutoff))
     rows = [{'sourceKey': r['source_key'], 'name': r['station_name'] or '未登记站名', 'oldName': r['station_name'],
              'platform': SCOPES[r['scope_key']], 'batchId': r['batch_id']} for r in cursor.fetchall()]
     return rows, name_review_version({'dayStart':day, 'batches':batches}, rows)
@@ -99,7 +101,7 @@ def submit(connect, history_table, version, job, background, invalidate):
 
 def still_missing(table):
     # Use the database clock and Shanghai midnight again at write time, including the current second.
-    return f"""NOT EXISTS (SELECT 1 FROM {table} h WHERE h.source_key=s.source_key
+    return f"""NOT EXISTS (SELECT 1 FROM {table} h WHERE h.source_key=s.source_key AND COALESCE(h.task_id,'') NOT LIKE 'HF-%%'
         AND h.received_at BETWEEN UNIX_TIMESTAMP()-MOD(UNIX_TIMESTAMP()+28800,86400)-172800 AND UNIX_TIMESTAMP())"""
 
 
@@ -173,7 +175,7 @@ def recovery_after_rename(cur, table, job, rows):
     args = (job, *keys)
     cur.execute(f"""SELECT i.source_key, MIN(h.received_at) AS recovered FROM {TABLE} i
         JOIN {table} h ON h.source_key=i.source_key COLLATE utf8mb4_general_ci AND h.received_at>i.checked_at
-            AND h.received_at<=UNIX_TIMESTAMP() WHERE {where} GROUP BY i.source_key""", args)
+            AND h.received_at<=UNIX_TIMESTAMP() AND COALESCE(h.task_id,'') NOT LIKE 'HF-%%' WHERE {where} GROUP BY i.source_key""", args)
     recovered = {r['source_key']: int(r['recovered']) for r in cur.fetchall()}
     last_claim = "GREATEST(COALESCE(TIMESTAMPDIFF(SECOND,'1970-01-01 00:00:00',t.started_at),0),COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(t.progress,'$._monitorClaimAt')) AS UNSIGNED),0))"
     cur.execute(f"""SELECT i.source_key,t.status,{last_claim} AS claimed FROM {TABLE} i

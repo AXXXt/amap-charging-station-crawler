@@ -28,7 +28,7 @@
     <div class="title-row">
       <div>
         <h1 id="page-title">采集监控台</h1>
-        <p id="finding">百度与高德采集的入库、覆盖和恢复情况。</p>
+        <p id="finding">固定站点由百度首采，腾讯补缺，高德兜底。</p>
       </div>
       <div class="sync-tools">
         <span id="sync-state" class="sync-state" role="status" data-tone="neutral">等待登录</span>
@@ -82,7 +82,7 @@
         <a class="stale-entry" id="stale-link" href="#outstanding?days=3"><span><strong>近三天未入库</strong></span><span class="text-link"><span class="digits" id="stale-count">—</span> 站 <span aria-hidden="true">→</span></span></a>
         <section class="speeds" aria-labelledby="speed-title">
           <div class="panel-head">
-            <div><h3 id="speed-title">真实入库速度</h3><p id="speed-window">近 30 分钟 · 实际采集端</p></div>
+            <div><h3 id="speed-title">真实入库速度</h3><p id="speed-window">近 30 分钟 · 百度与高德</p></div>
             <div id="window-picker" class="tab-row" role="group" aria-label="入库速度统计窗口">
               <button type="button" data-window="10" aria-pressed="false">近 10 分钟</button>
               <button type="button" data-window="30" aria-pressed="true">近 30 分钟</button>
@@ -168,10 +168,10 @@
       </section>
 
       <section class="panel round-overview" aria-labelledby="round-title">
-        <div class="panel-head"><div><h2 id="round-title">采集轮次与补采</h2><p>按原任务归属查看今日覆盖与轮次用时</p></div></div>
-        <div class="platform-overview" id="platform-overview" aria-label="各平台今日覆盖与轮次耗时"></div>
+        <div class="panel-head"><div><h2 id="round-title">采集轮次与补采</h2><p>固定名单全部由百度首采，缺失的电价或枪位交腾讯补采，仍有缺项再交高德。</p></div></div>
+        <div class="platform-overview" id="platform-overview" aria-label="固定站点今日覆盖与轮次耗时"></div>
         <div class="supplement-overview">
-          <div class="overview-subhead"><h3>跨端补采</h3><p>补采入库已计入上方今日站点数</p></div>
+          <div class="overview-subhead"><h3>高德兜底</h3><p>腾讯与高德的入库均已计入今日覆盖</p></div>
           <div class="cross-rows" id="cross-rows"></div>
           <p class="section-note">待领取、采集中包含上一轮的未结束补采；失败按今日结束的任务计数。</p>
         </div>
@@ -179,11 +179,11 @@
           <summary><span>昨日入库 <span class="digits" id="yesterday-date">—</span></span><span class="digits" id="yesterday-summary">等待入库数据</span><span class="detail-action">查看明细</span></summary>
           <div id="yesterday-breakdown" class="yesterday-breakdown"></div>
         </details>
-        <p class="panel-foot" id="collection-note">今日与昨日覆盖均按北京时间自然日和本期正式名单统计。百度、高德分别从本批次第一次开轮起计数。每轮耗时包含休息和暂停，结束时仍可能有站点未入库。</p>
+        <p class="panel-foot" id="collection-note">今日与昨日覆盖均按北京时间自然日和本期正式名单统计。轮次从百度统一名单首次开轮起计数。每轮耗时包含休息和暂停，结束时仍可能有站点未入库。</p>
       </section>
       <section class="panel tx-panel" aria-labelledby="tx-title">
         <div class="panel-head">
-          <div><h2 id="tx-title">腾讯补采</h2><p>已有数据先入库。有跨端任务时，等高德、百度都结束后，腾讯只补剩余缺项。待领取和采集中含往轮，其余按今日结束计。</p></div>
+          <div><h2 id="tx-title">腾讯补采</h2><p>百度已有数据先入库。腾讯只补缺项，仍缺的部分由高德兜底。待领取和采集中含往轮，其余按今日结束计。</p></div>
           <select id="tx-filter" aria-label="筛选腾讯补采状态" disabled>
             <option value="">全部状态</option><option value="PENDING">待领取</option><option value="RUNNING">采集中</option>
             <option value="COMPLETE">已补齐</option><option value="PARTIAL">部分补回</option>
@@ -223,7 +223,7 @@
             <tbody><tr><td class="table-empty" colspan="7">等待设备数据</td></tr></tbody>
           </table>
         </div>
-        <div id="device-foot" class="panel-foot">百度开始设备调度，高德开始重点站点详情采集。速度按实际入库快照折算。</div>
+        <div id="device-foot" class="panel-foot">固定采集：百度首采，腾讯补缺，高德兜底。速度按实际入库快照折算。</div>
       </div>
     </section>
     <section id="high-frequency-view" hidden aria-labelledby="page-title">
@@ -242,6 +242,15 @@
           </div>
         </div>
         <div class="hf-detail"><span id="hf-context"></span><span id="hf-timer"></span></div>
+        <form id="hf-interval-form" class="hf-interval" hidden>
+          <label for="hf-interval">高频间隔</label>
+          <div class="hf-controls">
+            <input type="number" id="hf-interval" min="1" max="1440" step="1" required inputmode="numeric" aria-describedby="hf-interval-help">
+            <span>分钟</span><button type="submit" id="hf-interval-save" disabled>保存间隔</button>
+          </div>
+          <span class="quiet" id="hf-interval-help">1–1440 分钟，从本轮开始计时。未结束不重叠，不影响固定采集。</span>
+          <span id="hf-interval-status" role="status"></span>
+        </form>
       </section>
       <section id="hf-report" class="panel" aria-labelledby="hf-report-title" hidden>
         <div class="panel-head">

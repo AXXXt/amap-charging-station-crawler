@@ -254,17 +254,18 @@ class CollectorService : AccessibilityService(), Phone {
                     launchMap(activity,intent,high)
                     awaitMap()
                 }
-                val queue=if (high) HighFrequencyQueue(client::claim,standby={ delay ->
+                // Both queues wait for upstream work, but TaskClient stays pinned to the mode selected at start.
+                val queue=HighFrequencyQueue(client::claim,standby={ delay ->
                     val map=awaitWindow(Phase.STANDBY,delay)
                     // A modal may have a landscape aspect ratio even in portrait. Only observe while idle.
                     map?.let { Screen.read(it).checkRisk() }
                     map!=null
                 },openMap=::openMap,onEmpty={
                     prefix=""
-                    progress="高频采集 · 等待百度转入缺项，已处理 $finished 站"
-                }) else null
-                var task=queue?.next() ?: client.claim() ?: throw Halt("EMPTY","暂无待补采站点，未打开地图")
-                if (!high) openMap()
+                    val mode=if (high) "高频采集" else "固定采集"
+                    progress="$mode · 等待百度转入缺项，已处理 $finished 站，齐全 $complete 站"
+                })
+                var task=queue.next()
                 check(folder.mkdirs())
                 prefs().edit().putString("last",batch).apply()
                 Names.loadCatalog(catalog())
@@ -298,14 +299,9 @@ class CollectorService : AccessibilityService(), Phone {
                             log("该站任务已过期，保留本机记录，继续等待下一站")
                         }
                         val gap=Random.nextLong(2500,4500)
-                        if (queue!=null) task=queue.next(gap)
-                        else {
-                            pause(gap);foreground()
-                            task=client.claim() ?: break
-                        }
+                        task=queue.next(gap)
                     }
                 }
-                progress="本次补采结束：处理 $finished 站，已齐全 $complete 站，仍缺 ${finished-complete} 站"
             } catch(e:Exception) {
                 phase=when ((e as? Halt)?.status) {
                     "STOPPED","FLEET_STOPPED" -> "STOPPED"

@@ -94,6 +94,39 @@ class Recovery(unittest.TestCase):
         row = self.sql(f'SELECT * FROM {self.bridge.result_table} WHERE source_key=%s', (station_source_key(station),))[0]
         return row, json.loads(row['result_payload'])
 
+    def test_drain_both_partitions_and_read_unified_monitor(self):
+        import collector_monitor
+        import collector_name_review
+        scopes = scheduler.priority_station_scopes
+        cfg = self.bridge.db_config
+        self.primary(1, status='PENDING')
+        self.sql("UPDATE station_monitor_task SET available_at='2020-01-01'")
+        task, _ = scheduler.claim(cfg, {'id': 'bd'}, scopes.BAIDU)
+        self.assertEqual('T-1', task['id'])
+        self.assertIsNone(scheduler.claim(cfg, {'id': 'am'}, scopes.AMAP)[0])
+        self.assertIsNone(scheduler.claim(cfg, {'id': 'bd2'}, scopes.BAIDU)[0])
+        self.sql("UPDATE station_monitor_task SET status='FAILED'")
+        with self.assertRaisesRegex(RuntimeError, 'PRIORITY_STATION_RESULTS_MISSING'):
+            scheduler.claim(cfg, {'id': 'bd'}, scopes.BAIDU)
+        self.assertEqual(2, len(self.sql("SELECT * FROM station_monitor_batch WHERE id IN (1,2) AND status='ACTIVE'")))
+        stations = [(r['source_key'], r['source_station_id'], r['source_key'])
+                    for group in scopes.load_scopes().values() for r in group['stations']]
+        with tx.transaction(self.bridge) as (_, cur):
+            cur.executemany(f'INSERT INTO {self.bridge.result_table} (source_key,source_station_id,observation_id) '
+                            'VALUES (%s,%s,%s)', stations)
+        task, _ = scheduler.claim(cfg, {'id': 'bd'}, scopes.BAIDU)
+        self.assertIsNotNone(task)
+        self.assertEqual(2, len(self.sql("SELECT * FROM station_monitor_batch WHERE id IN (1,2) AND status='DRAINED'")))
+        active = self.sql("SELECT scope_key,station_count FROM station_monitor_batch WHERE id>3 AND status='ACTIVE'")
+        self.assertEqual([dict(scope_key=scopes.BAIDU, station_count=1218)], active)
+        stats = collector_monitor.read_ingestion(lambda: scheduler._conn(cfg), self.bridge.dynamic_history_table)
+        self.assertTrue(stats['fixedDispatch']['unified'])
+        self.assertEqual(1218, stats['roundCoverage']['total']['stationsInScope'])
+        with tx.transaction(self.bridge) as (_, cur):
+            rows, version = collector_name_review.eligible_list(cur, self.bridge.dynamic_history_table)
+        self.assertEqual(1218, len(rows))
+        self.assertEqual(version, collector_monitor.list_outstanding(stats, days=3)['listVersion'])
+
     def test_first_save_counts_then_only_prices_same_second(self):
         self.primary(1, status='RUNNING')
         self.upload(1, BUSY)
@@ -200,15 +233,18 @@ class Recovery(unittest.TestCase):
         with tx.transaction(self.bridge) as (_, cur):
             row = scheduler._locked_row(cur, f'T-{i}')
             scheduler._finish_primary(cur, row, scheduler._now(), 'FAILED', {}, 'NO_VALID_RESULT', 'NO_VALID_RESULT')
-            cross_id = row['result_summary']['crossPlatformTaskId']
-            cur.execute('UPDATE station_monitor_supplement_task SET status=%s WHERE local_task_id=%s',
-                        (status, cross_id))
+            # Reproduce pre-upgrade cross-end rows, including their original direction.
+            cross_id = tx.cross.enqueue(cur, row, 'TX_GAP_3', NOW, after_tencent=True)
+            target = 'BAIDU_MIN240_499' if row['batch_id'] == 1 else 'AMAP_MIN240_647'
+            cur.execute("""UPDATE station_monitor_supplement_task SET status=%s,attempt=%s,
+                           lease_expires_at=%s,target_scope_key=%s,reason='NO_VALID_RESULT' WHERE local_task_id=%s""",
+                        (status, int(status != 0), NOW+3600, target, cross_id))
         return scheduler.get_task(self.bridge.db_config, cross_id)
 
     def cross_upload(self, task, payload, when=NOW):
         self.bridge.upsert_result(task, task['id'], task['source_station_id'], 'cross', payload, when, when)
 
-    def test_real_retry_then_cross_no_match_then_tencent(self):
+    def test_real_retry_then_tencent_no_match_then_amap_once(self):
         self.primary(1, status='RUNNING')
         self.sql("""UPDATE station_monitor_task SET attempt=1,max_attempts=2,lease_device_id='phone',
                     lease_token='primary',lease_expires_at=UTC_TIMESTAMP()+INTERVAL 1 HOUR""")
@@ -221,19 +257,46 @@ class Recovery(unittest.TestCase):
             self.sql("""UPDATE station_monitor_task SET status='RUNNING',attempt=2,lease_device_id='phone',
                         lease_token='primary',lease_expires_at=UTC_TIMESTAMP()+INTERVAL 1 HOUR""")
             scheduler.complete(self.bridge.db_config, 'T-1', 'phone', 'primary', {'skipReason': 'NO_MATCH'})
-            cross_id = self.sql('SELECT local_task_id FROM station_monitor_supplement_task')[0]['local_task_id']
-            for state in (0, 1, 2):
-                self.sql("""UPDATE station_monitor_supplement_task SET status=%s,lease_device_id='other',
-                            lease_token='second',lease_expires_at=UNIX_TIMESTAMP()+3600""", (state,))
-                tx.scan(self.bridge, NOW+20*(state+1))
-                self.assertIsNone(self.claim(NOW+20*(state+1)))
-                self.assertFalse(self.sql('SELECT * FROM station_monitor_tencent_task'))
-            scheduler.complete(self.bridge.db_config, cross_id, 'other', 'second', {'skipReason': 'NO_MATCH'})
-        tx.scan(self.bridge, NOW+80)
-        row = tx.report(self.bridge, NOW+80)['rows'][0]
-        self.assertEqual((row['platform'], row['crossPlatform'], row['crossStatus'], row['reason']),
-                         ('AMAP', 'BAIDU', 4, 'NO_MATCH'))
-        self.assertEqual(self.claim(NOW+80)['missing'], tx.BOTH)
+            self.assertFalse(self.sql('SELECT * FROM station_monitor_supplement_task'))
+        tx.scan(self.bridge, NOW+20)
+        task = self.claim(NOW+20)
+        self.assertEqual(tx.BOTH, task['missing'])
+        self.assertEqual('FAILED', self.submit(task, NOW+21, outcome='NO_MATCH')['status'])
+        self.assertEqual('FAILED', self.submit(task, NOW+22, outcome='NO_MATCH')['status'])
+        cfg = self.bridge.db_config
+        fallback, reason = scheduler.claim(cfg, {'id': 'amap'}, 'AMAP_MIN240_647')
+        self.assertEqual('CROSS_PLATFORM_CLAIMED', reason)
+        self.assertEqual(3, fallback['crossPlatform']['missing'])
+        scheduler.complete(cfg, fallback['id'], 'amap', fallback['leaseToken'], {'skipReason': 'NO_MATCH'})
+        tx.scan(self.bridge, NOW+60)
+        self.assertIsNone(self.claim(NOW+60))
+        self.assertIsNone(scheduler.claim(cfg, {'id': 'amap'}, 'AMAP_MIN240_647')[0])
+        self.assertEqual([{'status':4, 'attempt':1}], self.sql('SELECT status,attempt FROM station_monitor_supplement_task'))
+
+    def test_partial_tencent_keeps_tariff_and_amap_fills_only_piles(self):
+        self.primary(1, 2)
+        tx.scan(self.bridge, NOW)
+        self.assertEqual(tx.PILES, self.submit(self.claim(), guns=[], gunTotal=0)['remaining'])
+        cfg = self.bridge.db_config
+        fallback, _ = scheduler.claim(cfg, {'id': 'amap'}, 'AMAP_MIN240_647')
+        self.assertEqual(tx.PILES, fallback['crossPlatform']['missing'])
+        self.cross_upload(scheduler.get_task(cfg, fallback['id']), {**PRIMARY_FEE, **BUSY}, NOW+1)
+        scheduler.complete(cfg, fallback['id'], 'amap', fallback['leaseToken'], {})
+        row, payload = self.latest()
+        self.assertEqual(('8','0'), (row['fast_total'], row['fast_available']))
+        self.assertEqual('0.90', payload['fastPrices'][0]['totalPrice'])
+        self.assertEqual([1,2], [tx.observed(r) for r in self.sql(f'SELECT * FROM {self.bridge.dynamic_history_table} ORDER BY id')])
+        result = tx.report(self.bridge, NOW+2)['rows'][0]
+        self.assertEqual((True, 3), (result['afterTencent'], result['crossStatus']))
+
+    def test_park_old_unclaimed_then_reuse_id_only_after_tencent(self):
+        self.primary(1, 2)
+        old = self.enqueue_cross(1)
+        tx.scan(self.bridge, NOW)
+        self.assertIsNone(scheduler.claim(self.bridge.db_config, {'id':'amap'}, 'AMAP_MIN240_647')[0])
+        self.submit(self.claim(), outcome='NO_MATCH')
+        self.assertEqual([{'local_task_id':old['id'], 'reason':'TX_GAP_3', 'status':0}],
+                         self.sql('SELECT local_task_id,reason,status FROM station_monitor_supplement_task'))
 
     def test_merge_both_directions_failed_partial_and_same_second(self):
         self.primary(1, batch=2)
@@ -294,7 +357,7 @@ class Recovery(unittest.TestCase):
         self.sql('UPDATE station_monitor_batch SET current_round=3 WHERE id=1')
         tx.initialize(self.bridge)
         tx.scan(self.bridge, NOW+25)
-        self.assertIsNone(self.claim(NOW+25))
+        self.assertEqual(3, self.claim(NOW+25)['id'])
         self.sql('UPDATE station_monitor_supplement_task SET status=4,finished_at=%s', (NOW+30,))
         tx.scan(self.bridge, NOW+50)
         self.assertEqual({r['id']:r['missing'] for r in tx.report(self.bridge, NOW+50)['rows']}, {1: 1, 3: 3})

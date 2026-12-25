@@ -298,15 +298,44 @@ class HighFrequencyTest(unittest.TestCase):
         self.act(amap, 'fail')
         self.assertEqual('PARTIAL', self.view()['jobs'][task['stationId']]['status'])
 
-    def test_schedule_fast_round_waits_twenty_minutes_and_new_round_has_no_old_piles(self):
+    def test_interval_auth_range_persistence_and_reschedule(self):
+        def save(value, headers=self.ui):
+            return self.client.post(MONITOR+'/interval', headers=headers, json={'minutes': value})
+        self.assertEqual(401, save(2, {}).status_code)
+        for value in (True, 0, 1441, 3.5, '10'):
+            self.assertEqual(422, save(value).status_code)
+        self.assertEqual(600, self.view()['intervalSeconds'])
+        self.assertEqual(86400, save(1440).json()['intervalSeconds'])
+        self.assertEqual(0, self.view()['number'])
+        task = self.claim()
+        self.assertEqual(86400, self.view()['intervalSeconds'])
+        self.clock.return_value += 80
+        self.assertEqual(60, save(1).json()['intervalSeconds'])
+        self.assertEqual(task['id'], self.claim()['id'])  # idempotent lease, no overlap
+        self.upload(task, {**PILES, **PRICE})
+        self.act(task, 'complete')
+        self.assertEqual(START+80, self.view()['nextAt'])
+        self.assertEqual(START+900, save(15).json()['nextAt'])
+        self.assertIsNone(self.claim())
+        self.assertEqual(900, self.view()['intervalSeconds'])
+        save(1)
+        self.assertEqual(1, self.view()['number'])
+        self.assertIsNotNone(self.claim())
+        with closing(api.mobile_conn()) as conn:
+            hf.stop(conn, START+81)
+        save(5)
+        self.assertTrue(self.view()['stopped'])
+        self.assertIsNone(self.view()['nextAt'])
+
+    def test_schedule_fast_round_waits_until_ten_minutes_and_new_round_has_no_old_piles(self):
         t = self.claim()
-        for elapsed in (230, 450, 600):
+        for elapsed in (100, 250, 400):
             self.clock.return_value = START + elapsed
             self.act(t, 'progress')
         self.upload(t, {**PILES, **PRICE})
         self.act(t, 'complete')
-        self.assertEqual(self.view()['nextAt'], START+1800)
-        self.clock.return_value = START + 1799
+        self.assertEqual(self.view()['nextAt'], START+600)
+        self.clock.return_value = START + 599
         self.assertIsNone(self.claim())
         self.clock.return_value += 1
         self.assertIsNone(self.claim('AMAP'))

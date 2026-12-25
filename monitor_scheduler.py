@@ -643,11 +643,12 @@ def close_active_batches(db_config):
 
 def create_batch(db_config, size=DEFAULT_BATCH_SIZE, target_rounds=DEFAULT_TARGET_ROUNDS,
                  interval_minutes=DEFAULT_INTERVAL_MINUTES, city="", collection_mode="DETAIL",
-                 reuse_batch_ids=None, all_stations=None, scope_key=""):
-    init_tables(db_config)
+                 reuse_batch_ids=None, all_stations=None, scope_key="", *, batch_transaction=None):
+    if batch_transaction is None:
+        init_tables(db_config)
     now = _now()
     code = "MON-" + datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S") + "-" + secrets.token_hex(3)
-    conn = _conn(db_config)
+    conn = batch_transaction or _conn(db_config)
     try:
         if all_stations is None:
             all_stations = FULL_LIBRARY_MODE
@@ -711,7 +712,54 @@ def create_batch(db_config, size=DEFAULT_BATCH_SIZE, target_rounds=DEFAULT_TARGE
         conn.rollback()
         raise
     finally:
-        conn.close()
+        if batch_transaction is None:
+            conn.close()
+
+
+def _drain_formal_batches(conn):
+    """Called under the Baidu creation lock. Keep old IDs, counters and leases intact.
+
+    Both legacy partitions are now read exclusively by Baidu. Never start a
+    second legacy round. Archive together, leaving their late recovery jobs
+    addressable, before creating the single 1218-member batch.
+    """
+    with conn.cursor() as cursor:
+        cursor.execute("""SELECT id,scope_key,current_round,station_count FROM station_monitor_batch
+                        WHERE status='ACTIVE' AND scope_key IN (%s,%s) ORDER BY id FOR UPDATE""",
+                       (priority_station_scopes.BAIDU, priority_station_scopes.AMAP))
+        rows = cursor.fetchall()
+        if not rows:
+            return None
+        if len(rows) == 1 and rows[0]['scope_key'] == priority_station_scopes.BAIDU and (
+                rows[0]['station_count'] == priority_station_scopes.fixed_count()):
+            return rows[0]['id']
+        if len({r['scope_key'] for r in rows}) != len(rows):
+            raise RuntimeError('AMBIGUOUS_FORMAL_BATCHES')
+        # A delayed retry must not block ready work in the other partition.
+        now = _now()
+        waiting = None
+        for row in rows:
+            if not row['current_round']:
+                return row['id']
+            cursor.execute("""SELECT status,available_at FROM station_monitor_task
+                WHERE batch_id=%s AND round_no=%s AND status IN ('PENDING','LEASED','RUNNING')
+                ORDER BY (status='PENDING' AND available_at<=%s) DESC LIMIT 1""",
+                (row['id'], row['current_round'], now))
+            active = cursor.fetchone()
+            if active:
+                if active['status'] == 'PENDING' and _as_utc(active['available_at']) <= _as_utc(now):
+                    return row['id']
+                waiting = row['id']
+        if waiting:
+            return waiting
+        for row in rows:
+            cursor.execute("""UPDATE station_monitor_round SET status='COMPLETED',finished_at=%s,updated_at=%s
+                            WHERE batch_id=%s AND round_no=%s AND status='RUNNING'""",
+                           (now, now, row['id'], row['current_round']))
+            cursor.execute("UPDATE station_monitor_batch SET status='DRAINED',finished_at=%s,updated_at=%s WHERE id=%s",
+                           (now, now, row['id']))
+        # create_batch commits these changes together with the new roster.
+        return None
 
 
 def _ensure_active_batch(db_config, scope_key=""):
@@ -729,9 +777,12 @@ def _ensure_active_batch(db_config, scope_key=""):
                 previous = cursor.fetchone()
                 if previous:
                     return int(previous["id"])
-        batch_id = _active_batch_id(db_config, scope_key)
+        batch_id = (_drain_formal_batches(lock_conn) if scope_key == priority_station_scopes.BAIDU
+                    else _active_batch_id(db_config, scope_key))
         if batch_id:
             return batch_id
+        if scope_key == priority_station_scopes.BAIDU:
+            return create_batch(db_config, scope_key=scope_key, batch_transaction=lock_conn)
         return create_batch(db_config, scope_key=scope_key)
     finally:
         try:
@@ -823,6 +874,11 @@ def _start_next_round(db_config, batch_id):
                         "WHERE id=%s AND status<>'COMPLETED'",
                         (now, now, current_round_row["id"]),
                     )
+                if batch.get("scope_key") in priority_station_scopes.EXPECTED_SCOPES and (
+                        batch["scope_key"] == priority_station_scopes.AMAP or
+                        batch.get("station_count") != priority_station_scopes.fixed_count()):
+                    conn.commit()
+                    return None  # The next Baidu claim retires both legacy partitions together.
                 if current_round and current_round_row and current_round_row.get("started_at"):
                     interval = batch.get("target_interval_minutes")
                     interval_minutes = int(DEFAULT_INTERVAL_MINUTES if interval is None else interval)
@@ -896,6 +952,8 @@ def _claim_primary_task(cursor, device, batch_id, round_no, now):
     ).strftime("%Y-%m-%d %H:%M:%S")
     # started_at stays the first claim. Preserve the actual retry lease separately for monitor diagnostics.
     progress_value = _json_object(row.get("progress"))
+    if row.get("scope_key") == priority_station_scopes.AMAP:
+        progress_value["_fixedExecutor"] = "BAIDU"  # legacy partition, not an AMap receipt
     progress_value["_monitorClaimAt"] = supplements.unix_time(now)
     if row.get("attempt"):
         progress_value["_monitorRetryAt"] = progress_value["_monitorClaimAt"]
@@ -910,30 +968,12 @@ def _claim_primary_task(cursor, device, batch_id, round_no, now):
     return row
 
 
-def _lock_dispatch_order(cursor, scope_key, now):
-    # The no-op upsert takes an exclusive row lock, including on first use.
-    # Keeping this lock through the lease commit shares one turn across workers
-    # and phones. INSERT IGNORE could deadlock on duplicate-key lock upgrades.
-    cursor.execute(
-        "INSERT INTO station_monitor_dispatch_turn (scope_key,next_kind,updated_at) "
-        "VALUES (%s,'PRIMARY',%s) ON DUPLICATE KEY UPDATE next_kind=next_kind",
-        (scope_key, now),
-    )
-    cursor.execute(
-        "SELECT next_kind FROM station_monitor_dispatch_turn WHERE scope_key=%s FOR UPDATE",
-        (scope_key,),
-    )
-    if cursor.fetchone()["next_kind"] == "SUPPLEMENT":
-        return ("SUPPLEMENT", "PRIMARY")
-    return ("PRIMARY", "SUPPLEMENT")
-
-
 def claim(db_config, device, scope_key=""):
     init_tables(db_config)
     _reap_expired(db_config)
     if scope_key in (nonformal.BAIDU_SCOPE, nonformal.AMAP_SCOPE) and not nonformal.capable(device):
         return None, "NONFORMAL_APP_UPDATE_REQUIRED"
-    if scope_key == nonformal.AMAP_SCOPE:
+    if scope_key in (nonformal.AMAP_SCOPE, priority_station_scopes.AMAP):
         conn = _conn(db_config)
         try:
             with conn.cursor() as cursor:
@@ -946,61 +986,32 @@ def claim(db_config, device, scope_key=""):
             conn.close()
         if row:
             return task_payload(row), "CROSS_PLATFORM_CLAIMED"
+        if scope_key == priority_station_scopes.AMAP:
+            return None, "AMAP_WAITING_FOR_TENCENT"
         status = nonformal_status(db_config)
         if status and status["status"] == "COMPLETED":
             return None, "NONFORMAL_COMPLETED"
         return None, "NONFORMAL_WAITING_FOR_BAIDU"
-    alternating = scope_key == "AMAP_MIN240_647"
-    if scope_key in supplements.SCOPES and not alternating:
-        conn = _conn(db_config)
-        try:
-            with conn.cursor() as cursor:
-                extra = supplements.claim(cursor, device, scope_key, _now(), secrets.token_urlsafe(24))
-            conn.commit()
-            if extra:
-                return task_payload(extra), "CROSS_PLATFORM_CLAIMED"
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
     try:
         batch_id = _ensure_active_batch(db_config, scope_key)
     except RuntimeError as error:
         if str(error) != "NO_ELIGIBLE_MONITOR_STATIONS":
             raise
-        if not alternating:
-            return None, "ALL_BATCHES_COMPLETED"
-        batch_id = None
+        return None, "ALL_BATCHES_COMPLETED"
     for _ in range(4):
-        # Advance main rounds before taking the dispatch lock; rollover has its
-        # own batch transaction. Incoming supplements remain usable on their own.
+        # Rollover serializes on the batch, not on the mobile connection.
         round_no = _start_next_round(db_config, batch_id) if batch_id is not None else None
-        if round_no is None and not alternating:
+        if round_no is None:
             return None, "NONFORMAL_BAIDU_COMPLETED" if scope_key == nonformal.BAIDU_SCOPE else "QUEUE_EMPTY"
         now = _now()
         conn = _conn(db_config)
         try:
             conn.begin()
             with conn.cursor() as cursor:
-                order = _lock_dispatch_order(cursor, scope_key, now) if alternating else ("PRIMARY",)
-                for kind in order:
-                    if kind == "SUPPLEMENT":
-                        row = supplements.claim(cursor, device, scope_key, now, secrets.token_urlsafe(24))
-                        reason = "CROSS_PLATFORM_CLAIMED"
-                    else:
-                        row = _claim_primary_task(cursor, device, batch_id, round_no, now) if round_no is not None else None
-                        reason = "MONITOR_CLAIMED"
-                    if row is not None:
-                        if alternating:
-                            # Flip only after a real lease, and in the same
-                            # transaction. An empty/delayed lane never idles a phone.
-                            cursor.execute(
-                                "UPDATE station_monitor_dispatch_turn SET next_kind=%s,updated_at=%s WHERE scope_key=%s",
-                                ("SUPPLEMENT" if kind == "PRIMARY" else "PRIMARY", now, scope_key),
-                            )
-                        conn.commit()
-                        return task_payload(row), reason
+                row = _claim_primary_task(cursor, device, batch_id, round_no, now)
+                if row is not None:
+                    conn.commit()
+                    return task_payload(row), "MONITOR_CLAIMED"
                 if round_no is not None:
                     cursor.execute(
                         "SELECT COUNT(*) AS active_count FROM station_monitor_task "
@@ -1258,6 +1269,14 @@ def _has_valid_task_result(cursor, row):
         cursor.execute("SELECT price_json,pile_json FROM site_exploration_charging_station_dynamic_history "
                        "WHERE task_id=%s AND source_key=%s", (row["local_task_id"], row["source_key"]))
         return any(nonformal.valid_snapshot(snapshot) for snapshot in cursor.fetchall())
+    if row.get("_supplement") and (gap := supplements.metadata(row).get("missing")):
+        # Only the fields still missing after Tencent matter for this attempt.
+        import tencent_recovery as tx
+        cursor.execute(f"SELECT {tx.FIELDS} FROM site_exploration_charging_station_dynamic_history h "
+                       "WHERE h.task_id=%s AND h.source_key=%s", (row["local_task_id"], row["source_key"]))
+        for snapshot in cursor.fetchall():
+            gap &= ~tx.observed(snapshot)
+        return not gap
     cursor.execute(
         "SELECT current_price,pile_total,pile_idle,pile_busy,pile_unknown,price_json "
         "FROM site_exploration_charging_station_dynamic_history "
@@ -1280,9 +1299,8 @@ def _has_valid_task_result(cursor, row):
     if has_amap_tariff:
         if row.get("_supplement"):
             return row.get("target_scope_key") == "AMAP_MIN240_647"
-        cursor.execute("SELECT scope_key FROM station_monitor_batch WHERE id=%s", (row["batch_id"],))
-        batch = cursor.fetchone()
-        return bool(batch and batch.get("scope_key") == "AMAP_MIN240_647")
+        # A former AMap list is no longer evidence of an AMap attempt.
+        return False
     return False
 
 
@@ -1382,14 +1400,13 @@ def complete(db_config, task_id, device_id, lease_token, result_summary):
             supported = _supports_supplement(cursor, row)
             valid = _has_valid_task_result(cursor, row) if supported else None
             can_retry = int(row.get("attempt") or 0) < int(row.get("max_attempts") or MAX_ATTEMPTS)
-            # Baidu's incomplete uploads go straight to the existing one-shot
-            # Amap supplement. NO_MATCH and reported execution errors retain
-            # their retry, as do all Amap and legacy task policies.
+            # Both former lists are claimed by Baidu. Let Tencent inspect the
+            # committed snapshots; retain search/execution retries.
             skip_incomplete_retry = False
             if can_retry and supported and not valid and skip_reason != "NO_MATCH":
                 cursor.execute("SELECT scope_key FROM station_monitor_batch WHERE id=%s", (row["batch_id"],))
                 batch = cursor.fetchone()
-                skip_incomplete_retry = bool(batch and batch.get("scope_key") == "BAIDU_MIN240_499")
+                skip_incomplete_retry = bool(batch and batch.get("scope_key") in priority_station_scopes.EXPECTED_SCOPES)
             legacy_retry = not supported and skip_reason == "NO_MATCH" and not _json_object(row.get("progress")).get("_noMatchRetryScheduled") and _has_historical_data(db_config, row.get("source_key"))
             if can_retry and ((supported and not valid and not skip_incomplete_retry) or legacy_retry):
                 reason = "NO_MATCH_RETRY" if skip_reason == "NO_MATCH" else "NO_VALID_RESULT_RETRY"

@@ -31,6 +31,7 @@ class Cursor:
         sql = sql.replace('%s', '?').replace(' FOR UPDATE SKIP LOCKED', '').replace(' FOR UPDATE', '')
         sql = sql.replace('INSERT IGNORE', 'INSERT OR IGNORE')
         sql = sql.replace('ON DUPLICATE KEY UPDATE next_kind=next_kind', 'ON CONFLICT(scope_key) DO NOTHING')
+        sql = sql.replace("JSON_EXTRACT(h.pile_json,'$[*].status')", "NULL").replace('JSON_LENGTH(h.pile_json)', 'json_array_length(h.pile_json)')
         self.raw.execute(sql, args)
         return self
 
@@ -181,12 +182,30 @@ class CrossPlatformTests(unittest.TestCase):
         self.sql('INSERT INTO site_exploration_charging_station_dynamic_history(task_id,source_key,current_price,pile_total,pile_idle,pile_busy,pile_unknown,price_json) VALUES(?,?,?,?,?,?,?,?)',
                  (task, source, price, total, idle, busy, unknown, json.dumps(tariff) if tariff is not None else None))
 
-    def exhausted(self, batch=11, summary=None):
+    def unified(self, batch=11):
+        # One-member fixture for the consolidated, continuing Baidu list.
+        self.sql("UPDATE station_monitor_batch SET scope_key='BAIDU_MIN240_499' WHERE id=?", (batch,))
+        self.enterContext(patch.object(scheduler.priority_station_scopes, 'fixed_count', return_value=1))
+        self.enterContext(patch.object(scheduler, '_ensure_active_batch', return_value=batch))
+
+    def after_tencent(self, batch=11, gap=2):
+        self.assertFalse(self.sql('SELECT id FROM station_monitor_supplement_task WHERE origin_task_id=?', (f'task-{batch}',)))
+        conn = scheduler._conn({})
+        try:
+            with conn.cursor() as cursor:
+                extra.enqueue(cursor, self.task(batch), f'TX_GAP_{gap}', self.now, after_tencent=True)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def exhausted(self, batch=11, summary=None, gap=2):
+        self.unified(batch)
         self.sql('UPDATE station_monitor_task SET attempt=2 WHERE local_task_id=?', (f'task-{batch}',))
-        return self.complete(batch, summary)
+        self.complete(batch, summary)
+        self.after_tencent(batch, gap)
 
     def claim_extra(self, batch=11):
-        target = extra.SCOPES['AMAP_MIN240_647' if batch == 11 else 'BAIDU_MIN240_499']
+        target = 'AMAP_MIN240_647'
         payload, reason = scheduler.claim({}, {'id': 'target-device'}, target)
         self.assertEqual('CROSS_PLATFORM_CLAIMED', reason)
         self.assertEqual(1, payload['attempt'])
@@ -194,16 +213,18 @@ class CrossPlatformTests(unittest.TestCase):
         self.assertEqual(0, payload['maxRecoveryAttempts'])
         return payload
 
-    def test_no_match_retries_once_without_historical_data_then_transfers_both_directions(self):
+    def test_no_match_retries_once_without_historical_data_then_waits_for_tencent(self):
         for batch in (10, 11):
+            self.unified(batch)
             first = self.complete(batch, {'skipReason': 'NO_MATCH'})
             self.assertEqual('PENDING', self.task(batch)['status'])
             self.assertFalse(self.sql('SELECT * FROM station_monitor_supplement_task WHERE origin_task_id=?', (f'task-{batch}',)))
             self.tick()
-            scope = 'BAIDU_MIN240_499' if batch == 10 else 'AMAP_MIN240_647'
+            scope = 'BAIDU_MIN240_499'
             second, reason = scheduler.claim({}, {'id': 'source-device'}, scope)
             self.assertEqual(2, second['attempt'])
             self.complete(batch, {'skipReason': 'NO_MATCH'}, second['leaseToken'])
+            self.after_tencent(batch)
             payload = self.claim_extra(batch)
             self.assertEqual(extra.SCOPES[scope], payload['crossPlatform']['targetScopeKey'])
             self.assertEqual(f'poi-{batch}', payload['stationId'])
@@ -212,6 +233,7 @@ class CrossPlatformTests(unittest.TestCase):
             scheduler.complete({}, payload['id'], 'target-device', payload['leaseToken'], {'skipReason': 'NO_MATCH'})
 
     def test_baidu_incomplete_upload_transfers_after_first_attempt(self):
+        self.unified(10)
         self.snapshot(task='task-10', source='source-10', total=0, idle=0, busy=0)
         self.complete(batch=10, summary={'stations': 1})
         task = self.task(10)
@@ -221,8 +243,9 @@ class CrossPlatformTests(unittest.TestCase):
         self.assertFalse(summary['effectiveResult'])
         self.assertEqual('NO_VALID_RESULT', summary['samePlatformRetrySkipped'])
         self.assertEqual(1, summary['stations'])
+        self.after_tencent(10)
         self.assertEqual('AMAP_MIN240_647', self.supplement()['target_scope_key'])
-        self.assertEqual('NO_VALID_RESULT', self.supplement()['reason'])
+        self.assertEqual('TX_GAP_2', self.supplement()['reason'])
         self.assertEqual(1, len(self.sql('SELECT * FROM site_exploration_charging_station_dynamic_history')))
         self.assertEqual(2, self.sql('SELECT current_round FROM station_monitor_batch WHERE id=10')[0]['current_round'])
         self.claim_extra(batch=10)
@@ -231,7 +254,7 @@ class CrossPlatformTests(unittest.TestCase):
         self.complete(batch=10, summary={'skipped': True})
         self.assertEqual('COMPLETED', self.task(10)['status'])
         self.assertEqual(1, self.task(10)['attempt'])
-        self.assertEqual('NO_VALID_RESULT', self.supplement()['reason'])
+        self.assertFalse(self.sql('SELECT * FROM station_monitor_supplement_task'))
         self.assertFalse(self.sql('SELECT * FROM site_exploration_charging_station_dynamic_history'))
 
     def test_baidu_valid_upload_finishes_without_transfer(self):
@@ -275,9 +298,9 @@ class CrossPlatformTests(unittest.TestCase):
         self.assertEqual('COMPLETED', self.task(10)['status'])
         self.assertEqual(1, self.task(10)['attempt'])
         self.assertEqual('PENDING', self.task(11)['status'])
-        self.assertEqual('NO_VALID_RESULT', self.supplement()['reason'])
+        self.assertFalse(self.sql('SELECT * FROM station_monitor_supplement_task'))
         self.assertEqual(0, self.retire_incomplete_retries())
-        self.assertEqual(1, len(self.sql('SELECT * FROM station_monitor_supplement_task')))
+        self.assertFalse(self.sql('SELECT * FROM station_monitor_supplement_task'))
         self.assertEqual(1, self.sql('SELECT completed_count FROM station_monitor_round WHERE id=100')[0]['completed_count'])
         self.assertEqual(1, len(self.sql('SELECT * FROM site_exploration_charging_station_dynamic_history')))
 
@@ -320,21 +343,22 @@ class CrossPlatformTests(unittest.TestCase):
         self.assertEqual(0, self.sql('SELECT completed_count FROM station_monitor_round WHERE id=100')[0]['completed_count'])
 
     def test_missing_card_error_is_retried_even_if_client_says_non_retryable(self):
+        self.unified()
         first = scheduler.fail({}, 'task-11', 'source-device', 'lease', 'COLLECTION_FAILED', '详情首页数据不完整（实时电价）', False)
         self.assertEqual(1, first['attempt'])
         self.assertEqual('PENDING', self.task()['status'])
         self.tick()
-        payload, _ = scheduler.claim({}, {'id': 'source-device'}, 'AMAP_MIN240_647')
+        payload, _ = scheduler.claim({}, {'id': 'source-device'}, 'BAIDU_MIN240_499')
         scheduler.fail({}, 'task-11', 'source-device', payload['leaseToken'], 'MISSING_PILE_STATUS', 'no piles', False)
-        self.assertEqual('MISSING_STATION_DATA', self.supplement()['reason'])
+        self.assertEqual('FAILED', self.task()['status'])
+        self.assertFalse(self.sql('SELECT * FROM station_monitor_supplement_task'))
 
-    def test_completed_or_skipped_without_result_gets_original_retry_then_one_supplement(self):
+    def test_former_amap_list_also_waits_for_tencent_without_incomplete_retry(self):
         self.complete(summary={'collected': 1})
-        self.assertEqual('PENDING', self.task()['status'])
-        self.tick()
-        payload, _ = scheduler.claim({}, {'id': 'source-device'}, 'AMAP_MIN240_647')
-        self.complete(summary={'skipped': True}, lease=payload['leaseToken'])
-        self.assertEqual('NO_VALID_RESULT', self.supplement()['reason'])
+        self.assertEqual('COMPLETED', self.task()['status'])
+        self.assertFalse(json.loads(self.task()['result_summary'])['effectiveResult'])
+        self.assertFalse(self.sql('SELECT * FROM station_monitor_supplement_task'))
+        self.assertIsNone(scheduler._start_next_round({}, 11))
 
     def test_partial_or_invalid_snapshots_do_not_count_as_effective_result(self):
         cases = [dict(price=''), dict(total=0, idle=0, busy=0), dict(idle=11), dict(unknown=1), dict(price='NaN'), dict(idle=-1), dict(busy=0)]
@@ -348,6 +372,7 @@ class CrossPlatformTests(unittest.TestCase):
                 conn.close()
 
     def test_valid_zero_price_and_zero_idle_are_accepted_without_tou_record(self):
+        self.unified()
         self.snapshot(price='0', idle=0, busy=10)
         self.complete()
         self.assertEqual('COMPLETED', self.task()['status'])
@@ -375,16 +400,16 @@ class CrossPlatformTests(unittest.TestCase):
         self.complete(batch=10)
         self.assertEqual('COMPLETED', self.task(10)['status'])
         self.assertFalse(json.loads(self.task(10)['result_summary'])['effectiveResult'])
-        self.assertEqual('NO_VALID_RESULT', self.supplement()['reason'])
+        self.assertFalse(self.sql('SELECT * FROM station_monitor_supplement_task'))
 
     def test_baidu_to_amap_supplement_accepts_tariff_without_live_counts(self):
-        self.exhausted(batch=10)
+        self.exhausted(batch=10, gap=1)
         payload = self.claim_extra(batch=10)
         self.snapshot(task=payload['id'], source='source-10', total=0, idle=0, busy=0, tariff=self.tariff())
         scheduler.complete({}, payload['id'], 'target-device', payload['leaseToken'], {'collected': 1})
         self.assertEqual(extra.COMPLETED, self.supplement()['status'])
 
-    def test_amap_to_baidu_supplement_still_requires_live_counts(self):
+    def test_amap_pile_gap_cannot_be_satisfied_by_tariff(self):
         self.exhausted()
         payload = self.claim_extra()
         self.snapshot(task=payload['id'], total=0, idle=0, busy=0, tariff=self.tariff())
@@ -395,7 +420,7 @@ class CrossPlatformTests(unittest.TestCase):
         self.snapshot(task='old-task', total=0, idle=0, busy=0, tariff=self.tariff())
         self.snapshot(source='another-station', total=0, idle=0, busy=0, tariff=self.tariff())
         self.complete()
-        self.assertEqual('PENDING', self.task()['status'])
+        self.assertFalse(json.loads(self.task()['result_summary'])['effectiveResult'])
 
     def test_empty_malformed_or_wrong_platform_tariffs_are_not_accepted(self):
         cases = [{}, {'priceSchedulePlatform': 'AMAP', 'fastPrices': [{}]}, self.tariff('BAIDU'),
@@ -417,7 +442,7 @@ class CrossPlatformTests(unittest.TestCase):
         self.snapshot(task='old-task')
         self.snapshot(source='another-station')
         self.exhausted()
-        self.assertEqual('NO_VALID_RESULT', self.supplement()['reason'])
+        self.assertEqual('TX_GAP_2', self.supplement()['reason'])
 
     def test_reported_failure_after_valid_upload_is_completed_without_transfer(self):
         self.snapshot()
@@ -431,13 +456,13 @@ class CrossPlatformTests(unittest.TestCase):
         self.assertEqual('FAILED', self.task()['status'])
         self.assertFalse(self.sql('SELECT * FROM station_monitor_supplement_task'))
 
-    def test_primary_rollover_and_old_round_supplement_in_both_directions(self):
+    def test_primary_rollover_and_old_round_fallback_for_both_lists(self):
         for batch, scope in ((10, 'BAIDU_MIN240_499'), (11, 'AMAP_MIN240_647')):
             with self.subTest(scope=scope):
                 self.exhausted(batch)
                 old_round = self.sql('SELECT status FROM station_monitor_round WHERE id=?', (batch * 10,))[0]
                 self.assertEqual('COMPLETED', old_round['status'])
-                primary, reason = scheduler.claim({}, {'id': 'source-device'}, scope)
+                primary, reason = scheduler.claim({}, {'id': 'source-device'}, 'BAIDU_MIN240_499')
                 self.assertEqual('MONITOR_CLAIMED', reason)
                 next_task = self.sql('SELECT batch_id,source_key,round_no FROM station_monitor_task WHERE local_task_id=?',
                                      (primary['id'],))[0]
@@ -461,11 +486,11 @@ class CrossPlatformTests(unittest.TestCase):
         next_task = self.sql('SELECT available_at FROM station_monitor_task WHERE batch_id=11 AND round_no=2')[0]
         expected = (scheduler._as_utc(self.now) + timedelta(minutes=30)).strftime('%Y-%m-%d %H:%M:%S')
         self.assertEqual(expected, str(next_task['available_at']))
-        payload, reason = scheduler.claim({}, {'id': 'source-device'}, 'AMAP_MIN240_647')
+        payload, reason = scheduler.claim({}, {'id': 'source-device'}, 'BAIDU_MIN240_499')
         self.assertIsNone(payload)
         self.assertEqual('QUEUE_EMPTY', reason)
         self.tick(1800)
-        payload, reason = scheduler.claim({}, {'id': 'source-device'}, 'AMAP_MIN240_647')
+        payload, reason = scheduler.claim({}, {'id': 'source-device'}, 'BAIDU_MIN240_499')
         self.assertEqual('MONITOR_CLAIMED', reason)
         self.assertIsNotNone(payload)
         self.assertEqual(extra.PENDING, self.supplement()['status'])
@@ -473,7 +498,7 @@ class CrossPlatformTests(unittest.TestCase):
     def test_finite_batch_drains_old_round_supplements_before_closing(self):
         self.sql('UPDATE station_monitor_batch SET target_rounds=2 WHERE id=11')
         self.exhausted()
-        primary, reason = scheduler.claim({}, {'id': 'source-device'}, 'AMAP_MIN240_647')
+        primary, reason = scheduler.claim({}, {'id': 'source-device'}, 'BAIDU_MIN240_499')
         self.assertEqual('MONITOR_CLAIMED', reason)
         self.snapshot(task=primary['id'])
         scheduler.complete({}, primary['id'], 'source-device', primary['leaseToken'], {'collected': 1})
@@ -503,7 +528,7 @@ class CrossPlatformTests(unittest.TestCase):
     def test_old_round_supplement_follows_parent_batch_pause_and_resume(self):
         self.exhausted()
         self.sql("UPDATE station_monitor_batch SET status='PAUSED' WHERE id=11")
-        payload, _ = scheduler.claim({}, {'id': 'target-device'}, 'BAIDU_MIN240_499')
+        payload, _ = scheduler.claim({}, {'id': 'target-device'}, 'AMAP_MIN240_647')
         self.assertIsNone(payload)
         self.assertEqual(extra.PENDING, self.supplement()['status'])
         self.assertIsNone(scheduler._start_next_round({}, 11))
@@ -515,7 +540,7 @@ class CrossPlatformTests(unittest.TestCase):
         self.sql('UPDATE station_monitor_batch SET target_rounds=2 WHERE id=11')
         self.exhausted()
         self.claim_extra()
-        primary, reason = scheduler.claim({}, {'id': 'source-device'}, 'AMAP_MIN240_647')
+        primary, reason = scheduler.claim({}, {'id': 'source-device'}, 'BAIDU_MIN240_499')
         self.assertEqual('MONITOR_CLAIMED', reason)
         self.snapshot(task=primary['id'])
         scheduler.complete({}, primary['id'], 'source-device', primary['leaseToken'], {'collected': 1})
@@ -529,7 +554,7 @@ class CrossPlatformTests(unittest.TestCase):
     def test_supplement_requires_consistent_origin_batch_and_round(self):
         self.exhausted()
         self.sql('UPDATE station_monitor_supplement_task SET origin_batch_id=10')
-        payload, _ = scheduler.claim({}, {'id': 'target-device'}, 'BAIDU_MIN240_499')
+        payload, _ = scheduler.claim({}, {'id': 'target-device'}, 'AMAP_MIN240_647')
         self.assertIsNone(payload)
         self.assertEqual(extra.PENDING, self.supplement()['status'])
         self.assertEqual(0, self.supplement()['attempt'])
@@ -561,7 +586,7 @@ class CrossPlatformTests(unittest.TestCase):
             self.complete()
         conn = scheduler._conn({})
         with conn.cursor() as cursor:
-            extra.enqueue(cursor, self.task(), 'NO_VALID_RESULT', self.now)
+            extra.enqueue(cursor, self.task(), 'TX_GAP_2', self.now, after_tencent=True)
         conn.commit()
         conn.close()
         self.assertEqual(1, len(self.sql('SELECT * FROM station_monitor_supplement_task')))
@@ -589,7 +614,7 @@ class CrossPlatformTests(unittest.TestCase):
         self.exhausted()
         self.claim_extra()
         self.tick(extra.LEASE_SECONDS + 1)
-        scheduler.claim({}, {'id': 'target-device'}, 'BAIDU_MIN240_499')
+        scheduler.claim({}, {'id': 'target-device'}, 'AMAP_MIN240_647')
         self.assertEqual(2, scheduler._start_next_round({}, 11))
         self.assertEqual(extra.FAILED, self.supplement()['status'])
         self.assertEqual(1, self.supplement()['attempt'])
@@ -604,7 +629,7 @@ class CrossPlatformTests(unittest.TestCase):
 
     def test_supplement_is_not_claimed_by_its_original_platform(self):
         self.exhausted()
-        payload, reason = scheduler.claim({}, {'id': 'source-device'}, 'AMAP_MIN240_647')
+        payload, reason = scheduler.claim({}, {'id': 'source-device'}, 'BAIDU_MIN240_499')
         self.assertEqual('MONITOR_CLAIMED', reason)
         self.assertNotIn('crossPlatform', payload)
         self.assertEqual(0, self.supplement()['attempt'])
@@ -619,9 +644,18 @@ class CrossPlatformApiTests(unittest.TestCase):
             with patch.object(api_server.monitor_scheduler, 'claim', return_value=(payload, 'CROSS_PLATFORM_CLAIMED')), \
                  patch.object(api_server, '_with_daily_tariff', side_effect=lambda task, platform: dict(task, cachePlatform=platform)) as cache, \
                  patch.object(api_server, '_update_monitor_device_task'):
-                result = api_server._mobile_claim_allowed(api_server.MobileClaimRequest(mode=mode, deviceCode='test'), {'id': 'device'})
+                result = api_server._mobile_claim_allowed(api_server.MobileClaimRequest(mode=mode, deviceCode='test'),
+                    {'id': 'device', 'capabilities': json.dumps({'targetPackage': 'com.baidu.baidumap' if target.startswith('BAIDU') else 'com.autonavi.minimap'})})
             self.assertEqual(target.split('_')[0], result['task']['cachePlatform'])
             cache.assert_called_once_with(payload, target.split('_')[0])
+
+    def test_wrong_platform_cannot_take_a_primary(self):
+        import api_server
+        device = {'id': 'amap', 'capabilities': json.dumps({'targetPackage': 'com.autonavi.minimap'})}
+        with patch.object(scheduler, 'claim') as claim, self.assertRaises(api_server.HTTPException) as err:
+            api_server._mobile_claim_allowed(api_server.MobileClaimRequest(mode='MONITOR_BAIDU_MIN240_499', deviceCode='test'), device)
+        self.assertEqual(403, err.exception.status_code)
+        claim.assert_not_called()
 
     def test_stop_never_refunds_or_requeues_supplemental_attempt(self):
         import fleet_control

@@ -245,8 +245,10 @@ class SupplementRestartReleaseTests(unittest.TestCase):
         self.assertEqual(before, self.rows())
         self.assertTrue(all(row['attempt'] == 0 for row in before.values()))
 
-    def test_released_supplement_can_be_claimed_again_once_in_both_directions(self):
-        expected = {scope: self.seed(scope, target=scope) for scope in ('AMAP_MIN240_647', 'BAIDU_MIN240_499')}
+    def test_released_post_tencent_fallback_can_be_claimed_again_once(self):
+        expected = {scope: self.seed(scope, target=scope) for scope in ('AMAP_MIN240_647',)}
+        self.conn.raw.execute("UPDATE station_monitor_supplement_task SET reason='TX_GAP_2'")
+        self.conn.commit()
         protected = self.protected_rows()
         fleet_control.release_mysql_leases(self.conn, self.now, self.owner, refund_supplements=True)
         for scope, task_id in expected.items():

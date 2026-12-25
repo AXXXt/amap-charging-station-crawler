@@ -219,6 +219,8 @@ class MysqlTransactions(unittest.TestCase):
         execute("INSERT INTO station_monitor_batch_station VALUES (10,'entry','刚入库',1),(11,'rename','旧名字',2),(11,'claimed','已领取',3),(11,'failure','接口异常',4)")
         execute("INSERT INTO station_monitor_task VALUES (11,2,'rename','前轮行','DONE',NULL),(11,1,'rename','旧名字','PENDING',NULL),(11,1,'claimed','已领取','RUNNING',NULL)")
         execute('ALTER TABLE station_monitor_task ADD started_at DATETIME, ADD progress JSON, ADD round_id INT, ADD local_task_id VARCHAR(64) COLLATE utf8mb4_general_ci')
+        execute('ALTER TABLE station_monitor_batch ADD station_count INT DEFAULT 1')
+        execute('ALTER TABLE history ADD task_id VARCHAR(64) COLLATE utf8mb4_general_ci')
         # Recreate a formal batch from its frozen roster before and after a confirmed name change.
         execute("""CREATE TABLE site_exploration_charging_station_result (
             source_key CHAR(64) PRIMARY KEY, source_station_id VARCHAR(20), city TEXT, district TEXT,
@@ -257,13 +259,14 @@ class MysqlTransactions(unittest.TestCase):
         self.assertEqual(['档案原名'], [i['name'] for i in page['items']])
         self.assertEqual(0, monitor.read_catalog_page(connect, monitor.DEFAULT_RESULT_TABLE, 'tasks', 1, '%')['total'])
 
-        def rebuilt_name(platform):
-            roster = {"scope": {"collector": platform, "count": 1, "stations": [
-                {"source_key": "rename", "source_station_id": "poi1", "station_name": "旧名字"}]}}
+        def rebuilt_name():
+            roster = {scopes.BAIDU: {"collector": "BAIDU", "count": 0, "stations": []},
+                      scopes.AMAP: {"collector": "AMAP", "count": 1, "stations": [
+                          {"source_key": "rename", "source_station_id": "poi1", "station_name": "旧名字"}]}}
             with patch.object(scopes, 'load_scopes', return_value=roster), closing(connect()) as conn:
-                return scopes.candidate_rows(conn, 'scope')[0]['matched_station_name']
+                return scopes.candidate_rows(conn, scopes.BAIDU)[0]['matched_station_name']
 
-        self.assertEqual('旧名字', rebuilt_name('AMAP'))
+        self.assertEqual('旧名字', rebuilt_name())
         self.assertIsNone(review.latest(connect,1))
         with closing(connect()) as c, c.cursor() as cur:
             _,version = review.eligible_list(cur,'history')
@@ -283,7 +286,7 @@ class MysqlTransactions(unittest.TestCase):
                     review.submit(connect,'history',version,'b'*32,queue,invalidate)
                 def resolver(row,platform):
                     if row['source_key']=='entry':
-                        execute('INSERT INTO history VALUES (%s, UNIX_TIMESTAMP())',('entry',))
+                        execute('INSERT INTO history(source_key,received_at) VALUES (%s, UNIX_TIMESTAMP())',('entry',))
                     if row['source_key']=='failure':
                         raise maps.MapFailure('地图查询失败')
                     return 'CHANGED','新'+row['station_name'],'已核对编号'
@@ -298,8 +301,9 @@ class MysqlTransactions(unittest.TestCase):
             self.assertEqual({'entry':'刚入库','rename':'新旧名字','claimed':'新已领取','failure':'接口异常'},names)
             names={r['status']:r['station_name'] for r in execute('SELECT * FROM station_monitor_task')}
             self.assertEqual({'DONE':'前轮行','PENDING':'新旧名字','RUNNING':'已领取'},names)
-            self.assertEqual('新旧名字', rebuilt_name('AMAP'))
-            self.assertEqual('旧名字', rebuilt_name('BAIDU'))
+            with closing(connect()) as c, c.cursor() as cur:
+                self.assertEqual('新旧名字', scopes._verified_names(cur, 'AMAP')['rename'])
+            self.assertEqual('旧名字', rebuilt_name())  # no AMap alias in Baidu's unified roster
             self.assertEqual(2,invalidate.call_count)
             with self.assertRaisesRegex(review.ReviewConflict,'LIST_CHANGED'):
                 review.submit(connect,'history',version,'c'*32,queue,invalidate)
@@ -336,7 +340,7 @@ class MysqlTransactions(unittest.TestCase):
         execute(supplements.CREATE_TABLE_SQL)
         execute("ALTER TABLE station_monitor_task ADD finished_at DATETIME, ADD available_at DATETIME, ADD attempt INT DEFAULT 0, ADD max_attempts INT DEFAULT 2, ADD last_error VARCHAR(1000), ADD lease_device_id VARCHAR(64), ADD result_summary JSON")
         execute("ALTER TABLE station_monitor_batch_station ADD city TEXT, ADD station_address TEXT")
-        execute("ALTER TABLE history ADD id INT AUTO_INCREMENT PRIMARY KEY, ADD task_id VARCHAR(64) COLLATE utf8mb4_general_ci, ADD device_id VARCHAR(64), ADD price_json JSON, ADD current_price VARCHAR(64), ADD pile_idle INT, ADD pile_busy INT, ADD pile_json JSON")
+        execute("ALTER TABLE history ADD id INT AUTO_INCREMENT PRIMARY KEY, ADD device_id VARCHAR(64), ADD price_json JSON, ADD current_price VARCHAR(64), ADD pile_idle INT, ADD pile_busy INT, ADD pile_json JSON")
         stamp = execute('SELECT UNIX_TIMESTAMP()-45 AS t')[0]['t']
         execute(f'UPDATE {review.TABLE} SET checked_at=%s WHERE job_id=%s', (stamp, job))
         def states():

@@ -9,6 +9,9 @@ SCOPE_MODES = {
     "MONITOR_BAIDU_MIN240_499": "BAIDU_MIN240_499",
     "MONITOR_AMAP_MIN240_647": "AMAP_MIN240_647",
 }
+BAIDU = "BAIDU_MIN240_499"
+AMAP = "AMAP_MIN240_647"
+# These keys identify the signed-off source lists, not two independent dispatch queues.
 EXPECTED_SCOPES = {
     "BAIDU_MIN240_499": ("BAIDU", "DETAIL", 1080),
     "AMAP_MIN240_647": ("AMAP", "DETAIL", 138),
@@ -19,7 +22,7 @@ EXPECTED_SCOPES = {
 def load_scopes():
     path = Path(__file__).resolve().parent / "config" / "priority_station_scopes.json"
     scopes = json.loads(path.read_text(encoding="utf-8"))["scopes"]
-    all_pois = set()
+    all_pois, all_keys = set(), set()
     for key, (collector, mode, count) in EXPECTED_SCOPES.items():
         scope = scopes[key]
         stations = scope["stations"]
@@ -28,15 +31,21 @@ def load_scopes():
         if (scope["collector"] != collector or scope["collection_mode"] != mode
                 or scope["count"] != count or len(stations) != count
                 or len(pois) != count or len(keys) != count
-                or "" in pois or "" in keys or all_pois.intersection(pois)
+                or "" in pois or "" in keys or all_pois.intersection(pois) or all_keys.intersection(keys)
                 or any(not station["station_name"].strip() for station in stations)):
             raise RuntimeError(f"INVALID_PRIORITY_STATION_SCOPE: {key}")
         all_pois.update(pois)
+        all_keys.update(keys)
     return scopes
 
 
+def fixed_count():
+    return sum(scope["count"] for scope in load_scopes().values())
+
+
 def scope_counts():
-    return {key: scope["count"] for key, scope in load_scopes().items()}
+    # Older AMap clients require a nonzero *eligible* pool before polling.
+    return {BAIDU: fixed_count(), AMAP: fixed_count()}
 
 
 def _verified_names(cursor, platform):
@@ -53,7 +62,9 @@ def _verified_names(cursor, platform):
 
 def candidate_rows(conn, scope_key):
     scope = load_scopes()[scope_key]
-    stations = scope["stations"]
+    if scope_key != BAIDU:
+        raise ValueError("AMAP_FALLBACK_ONLY")
+    stations = scope["stations"] + load_scopes()[AMAP]["stations"]
     keys = [station["source_key"] for station in stations]
     with conn.cursor() as cursor:
         cursor.execute(
@@ -64,7 +75,7 @@ def candidate_rows(conn, scope_key):
         )
         rows = {row["source_key"]: row for row in cursor.fetchall()}
         verified_names = _verified_names(cursor, scope["collector"])
-    if len(rows) != scope["count"]:
+    if len(rows) != fixed_count():
         raise RuntimeError(f"PRIORITY_STATION_RESULTS_MISSING: {scope_key}")
     candidates = []
     for station in stations:

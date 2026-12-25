@@ -886,6 +886,21 @@ class SiteExplorationBridge:
         requested_name = str(source_payload.get("name") or task["keyword"] or "")
         matched_name = str(payload.get("stationName") or requested_name)
         formal_key = task.get("_formal_source_key") if isinstance(task, dict) else None
+        gap = (task.get("cross_platform") or {}).get("missing") if formal_key else None
+        if gap:
+            # The server-side lease, not the client, decides which groups are
+            # still missing. Do not overwrite or re-count Baidu/Tencent data.
+            payload = dict(payload)
+            if not gap & 1:
+                for field in ("currentPrice", "fastPrices", "slowPrices", "priceTrendTitle", "uniformPriceConfirmed",
+                              "priceScheduleMode", "priceSchedulePlatform", "priceScheduleCapturedAt"):
+                    payload.pop(field, None)
+            if not gap & 2:
+                for prefix in ("fast", "super", "slow"):
+                    for suffix in ("Available", "Total", "Power"):
+                        payload.pop(prefix + suffix, None)
+                for field in ("chargingPiles", "chargingPileTotal", "chargingPileCount", "pileStatusSource"):
+                    payload.pop(field, None)
         source_key = recovery_key or formal_key or station_source_key(source_station_id, matched_name or requested_name)
         if recovery_key:
             collection_source = "TENCENT"
@@ -922,7 +937,7 @@ class SiteExplorationBridge:
                 else now_value
             )
             origin = (task.get("cross_platform") or {}).get("originTaskId", task["id"]) if formal_key else None
-            dynamic_only = bool(recovery_key) or str(task["id"]).startswith("HF-")
+            dynamic_only = bool(recovery_key or gap) or str(task["id"]).startswith("HF-")
             merged_payload = self._merge_latest_result_payload(
                 conn, source_key, payload, recovery=dynamic_only, formal_origin=origin,
             )

@@ -298,6 +298,16 @@ test('RESTART stays disabled on an old client while START and STOP remain availa
   assert.equal(app.posts.length, 0);
 });
 
+test('formal fallback rows show the new order and no remaining gap after AMap succeeds', async () => {
+  const app = createHarness({ tencent(target, response) {
+    return response(200, { counts: { PARTIAL: 1 }, page: 1, pages: 1, total: 1, scannedAt: 123, now: 130,
+      rows: [{ name: '甲站', platform: 'BAIDU', crossPlatform: 'AMAP', afterTencent: true, crossStatus: 3,
+        batch: 6, roundNo: 1, reason: 'GAP', missing: 3, remaining: 2, filled: 1, status: 'PARTIAL', updatedAt: 129 }] });
+  }});
+  await app.login(); await new Promise(resolve => setImmediate(resolve));
+  assert.match(app.ids.get('tx-body').textContent, /百度 → 腾讯 → 高德.*部分补回已补分时电价无高德已补齐/);
+});
+
 test('Tencent recovery shows distinct names, missing fields, filters and clears on logout', async () => {
   const filters = [];
   const app = createHarness({ tencent(target, response) {
@@ -508,4 +518,34 @@ test('HF: generating a report is explicit, pinned to the chosen round, text-only
   assert.equal(get('hf-rate-rows').textContent, '');
   assert.equal(get('hf-select').textContent, '');
   assert.equal(app.posts.length, 0);
+});
+
+test('HF: interval survives refresh and cannot be edited in history', async () => {
+  const ids = [...html.matchAll(/\sid="([^"]+)"/g)].map(m => m[1]);
+  assert.equal(new Set(ids).size, ids.length);
+  const data = hfFixture(), sent = [];
+  data.round.intervalSeconds = 600;
+  const app = createHarness({ hash: '#high-frequency', extraRoute(target, options, response) {
+    if (options.method === 'GET') return response(200, data);
+    assert.equal(target.pathname, '/api/v1/collector-monitor/high-frequency/interval');
+    const body = JSON.parse(options.body);
+    sent.push(body);
+    data.round.intervalSeconds = body.minutes * 60;
+    return response(200, { intervalSeconds: data.round.intervalSeconds, nextAt: null });
+  } });
+  const get = name => app.ids.get(name);
+  await app.login(); await new Promise(resolve => setImmediate(resolve));
+  const input = get('hf-interval'), form = get('hf-interval-form');
+  assert.equal(input.value, '10');
+  input.value = '1.5'; await input.dispatch('input'); await form.dispatch('submit');
+  assert.equal(sent.length, 0);
+  input.value = '17'; await input.dispatch('input'); await app.refresh();
+  assert.equal(input.value, '17');
+  await form.dispatch('submit');
+  assert.deepEqual(sent, [{ minutes: 17 }]);
+  assert.equal(get('hf-interval-save').disabled, true);
+  assert.equal(get('hf-interval-status').textContent, '已保存');
+  get('hf-select').value = '12:1799998200'; await get('hf-select').dispatch('change');
+  assert.equal(form.hidden, true);
+  await form.dispatch('submit'); assert.equal(sent.length, 1);
 });

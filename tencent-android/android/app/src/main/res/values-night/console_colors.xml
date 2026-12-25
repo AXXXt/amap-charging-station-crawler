@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="console_ground">#111312</color>
+    <color name="console_paper">#1B1E1D</color>
+    <color name="console_edge">#363C39</color>
+    <color name="console_ink">#F2F5F3</color>
+    <color name="console_muted">#B8C3BD</color>
+    <color name="console_border">#57615E</color>
+    <color name="console_positive">#80DCAF</color>
+    <color name="console_error">#FFA89D</color>
+    <color name="console_warning">#FFC688</color>
+    <color name="console_accent">#8ADDB7</color>
+    <color name="console_on_accent">#073624</color>
+</resources>

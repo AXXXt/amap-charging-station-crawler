@@ -23,7 +23,7 @@ from tencent_recovery import TARIFF, PILES, BOTH
 
 PLATFORMS = ('BAIDU', 'TENCENT', 'AMAP')
 MODES = {f'MONITOR_{p}_HIGH_FREQUENCY': p for p in ('BAIDU', 'AMAP')}
-INTERVAL, LEASE, HARD_LIMIT, OFFLINE = 1800, 300, 900, 180
+INTERVAL, LEASE, HARD_LIMIT, OFFLINE = 600, 300, 900, 180
 
 
 def init_schema(conn):
@@ -35,9 +35,25 @@ def init_schema(conn):
     conn.execute('CREATE INDEX IF NOT EXISTS hf_outbox_station ON hf_outbox(station_id)')
 
 
+def _schedule(state):
+    # Recompute the old 30-minute deadline on upgrade and when an operator
+    # changes the cadence. Never open a round from a monitor read or write.
+    state.setdefault('intervalSeconds', INTERVAL)
+    if state.get('finishedAt') and not state.get('stopped'):
+        state['nextAt'] = max(state['finishedAt'], state['startedAt'] + state['intervalSeconds'])
+    return state
+
+
+def set_interval(conn, minutes):
+    with _change(conn) as state:
+        state['intervalSeconds'] = minutes * 60
+        _schedule(state)
+        return dict(intervalSeconds=state['intervalSeconds'], nextAt=state.get('nextAt'))
+
+
 def _read(conn):
     row = conn.execute('SELECT state FROM hf_current WHERE id=1').fetchone()
-    return json.loads(row[0]) if row else {'number': 0, 'seen': {}, 'jobs': {}}
+    return _schedule(json.loads(row[0]) if row else {'number': 0, 'seen': {}, 'jobs': {}})
 
 
 @contextmanager
@@ -74,7 +90,8 @@ def _open(state, roster, now):
 
 def _finish(state, now):
     if state['jobs'] and not state.get('finishedAt') and not any(j['stage'] for j in state['jobs'].values()):
-        state.update(finishedAt=now, nextAt=max(now, state['startedAt'] + INTERVAL))
+        state['finishedAt'] = now
+        _schedule(state)
 
 
 def _advance(conn, job, outcome, now):
@@ -377,7 +394,7 @@ def view(conn, now):
     pending = conn.execute('SELECT COUNT(*) FROM hf_outbox').fetchone()[0]
     public = {k: state.get(k) for k in ('number', 'startedAt', 'finishedAt', 'nextAt', 'stopped')}
     return dict(**public, jobs=history.visible_jobs(state), history=state.get('history', []),
-                pendingWrites=pending, intervalSeconds=INTERVAL,
+                pendingWrites=pending, intervalSeconds=state['intervalSeconds'],
                 tencentWorker=_tx_view(state, now),
                 online={p: now - state['seen'].get(p, 0) < OFFLINE for p in PLATFORMS})
 

@@ -1,0 +1,99 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout android:id="@+id/console" xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:background="@color/console_ground" android:orientation="vertical">
+
+    <LinearLayout style="@style/ConsoleRow" android:minHeight="58dp" android:paddingHorizontal="18dp">
+        <ImageView android:layout_width="28dp" android:layout_height="28dp"
+            android:importantForAccessibility="no" android:src="@drawable/console_pin" />
+        <TextView style="@style/ConsoleHeading" android:layout_marginStart="8dp"
+            android:text="腾讯采集" android:textSize="22sp" />
+        <TextView android:id="@+id/version_text" style="@style/ConsoleText" android:layout_width="wrap_content" />
+    </LinearLayout>
+
+    <com.google.android.material.tabs.TabLayout
+        android:id="@+id/console_tabs" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:background="@color/console_ground" app:tabMode="fixed" app:tabGravity="fill"
+        app:tabIndicatorFullWidth="false" app:tabIndicatorColor="@color/console_accent"
+        app:tabTextColor="@color/console_muted" app:tabSelectedTextColor="@color/console_accent">
+        <com.google.android.material.tabs.TabItem android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="采集" />
+        <com.google.android.material.tabs.TabItem android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="工具" />
+        <com.google.android.material.tabs.TabItem android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="日志" />
+        <com.google.android.material.tabs.TabItem android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="设置" />
+    </com.google.android.material.tabs.TabLayout>
+
+    <FrameLayout android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1"
+        android:layout_margin="10dp" android:background="@drawable/console_sheet" android:clipToOutline="true">
+
+        <ScrollView android:id="@+id/collect_page" style="@style/ConsolePage">
+            <LinearLayout style="@style/ConsoleBody">
+                <TextView android:id="@+id/run_state" style="@style/ConsoleTitle" android:textSize="21sp" />
+                <LinearLayout style="@style/ConsoleRow" android:layout_marginTop="16dp">
+                    <LinearLayout style="@style/ConsoleFlex">
+                        <TextView style="@style/ConsoleText" android:text="无障碍服务" />
+                        <TextView android:id="@+id/accessibility_summary" style="@style/ConsoleInfo" android:textSize="16sp" />
+                    </LinearLayout>
+                    <View android:layout_width="1dp" android:layout_height="36dp" android:background="@color/console_edge" />
+                    <LinearLayout style="@style/ConsoleFlex" android:paddingStart="20dp">
+                        <TextView style="@style/ConsoleText" android:text="任务服务" />
+                        <TextView android:id="@+id/task_summary" style="@style/ConsoleInfo" android:textSize="16sp" />
+                    </LinearLayout>
+                </LinearLayout>
+                <Button android:id="@+id/connect" style="@style/ConsoleButton" android:text="开启无障碍服务" />
+                <TextView android:id="@+id/consent_note" style="@style/ConsoleInfo" android:visibility="gone"
+                    android:text="Android 10：开始前请确认系统屏幕共享。仅按需识别腾讯地图，不保存图片。可从通知栏停止。" />
+                <TextView android:id="@+id/progress_text" style="@style/ConsoleInfo" android:maxLines="3" android:ellipsize="end" />
+                <Button android:id="@+id/stop" style="@style/ConsoleDanger" android:visibility="gone" android:text="停止本机采集" />
+                <View style="@style/ConsoleRule" />
+                <LinearLayout style="@style/ConsoleRow">
+                    <TextView style="@style/ConsoleHeading" android:text="5 公里竞品" />
+                    <TextView style="@style/ConsoleText" android:layout_width="wrap_content" android:text="间隔由监控台设置" />
+                </LinearLayout>
+                <TextView style="@style/ConsoleInfo" android:text="采集电桩状态和分时电价，缺项时依次补采。" />
+                <LinearLayout style="@style/ConsoleRow" android:layout_marginTop="20dp">
+                    <TextView style="@style/ConsoleStep" android:text="百度首采" />
+                    <ImageView style="@style/ConsoleArrow" />
+                    <TextView style="@style/ConsoleCurrentStep" android:text="腾讯补采" />
+                    <ImageView style="@style/ConsoleArrow" />
+                    <TextView style="@style/ConsoleStep" android:text="高德兜底" />
+                </LinearLayout>
+                <Button android:id="@+id/start_high_frequency_button" style="@style/ConsolePrimary" android:text="开始高频采集" />
+
+                <View style="@style/ConsoleRule" />
+                <LinearLayout style="@style/ConsoleRow">
+                    <LinearLayout style="@style/ConsoleFlex">
+                        <TextView style="@style/ConsoleTitle" android:text="固定站点采集" />
+                        <TextView style="@style/ConsoleInfo" android:text="补齐百度缺项，仍缺的转高德兜底" />
+                    </LinearLayout>
+                    <Button android:id="@+id/start_collect_button" style="@style/ConsoleRowButton"
+                        android:text="开始" android:contentDescription="开始固定站点采集" />
+                </LinearLayout>
+                <View style="@style/ConsoleRule" />
+                <TextView style="@style/ConsoleText" android:text="同一台手机请只运行一个采集端。开始高频或固定采集后，可在本页待命，收到任务再打开地图。请保持解锁。" />
+            </LinearLayout>
+        </ScrollView>
+        <ScrollView android:id="@+id/tools_page" style="@style/ConsolePage" android:visibility="gone">
+            <LinearLayout android:id="@+id/tools" style="@style/ConsoleBody" />
+        </ScrollView>
+        <ScrollView android:id="@+id/log_page" style="@style/ConsolePage" android:visibility="gone">
+            <LinearLayout style="@style/ConsoleBody">
+                <TextView style="@style/ConsoleTitle" android:text="采集记录" />
+                <TextView android:id="@+id/last_run" style="@style/ConsoleInfo" android:textIsSelectable="true" />
+                <View style="@style/ConsoleRule" />
+                <TextView style="@style/ConsoleTitle" android:text="最近一次 · 本机存档" />
+                <Button android:id="@+id/export_results" style="@style/ConsoleButton" android:text="导出本次结果" />
+            </LinearLayout>
+        </ScrollView>
+        <ScrollView android:id="@+id/settings_page" style="@style/ConsolePage" android:visibility="gone">
+            <LinearLayout style="@style/ConsoleBody">
+                <TextView style="@style/ConsoleTitle" android:text="任务服务" />
+                <TextView style="@style/ConsoleInfo" android:text="任务采集只回传匹配站名和补采数据。本地采集不上传。" />
+                <Button android:id="@+id/settings" style="@style/ConsoleButton" android:text="任务服务设置" />
+                <View style="@style/ConsoleRule" />
+                <TextView style="@style/ConsoleTitle" android:text="设备权限" />
+                <Button android:id="@+id/permissions" style="@style/ConsoleButton" android:text="管理无障碍服务" />
+            </LinearLayout>
+        </ScrollView>
+    </FrameLayout>
+</LinearLayout>

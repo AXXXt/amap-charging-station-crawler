@@ -8,13 +8,14 @@ from __future__ import annotations
 import json
 import uuid
 import nonformal_collection as nonformal
+import priority_station_scopes as formal
 from datetime import datetime, timezone
 
 TABLE = "station_monitor_supplement_task"
 PREFIX = "XPL-"
 SCOPES = {
     "BAIDU_MIN240_499": "AMAP_MIN240_647",
-    "AMAP_MIN240_647": "BAIDU_MIN240_499",
+    "AMAP_MIN240_647": "AMAP_MIN240_647",  # legacy primary drained by Baidu
     nonformal.BAIDU_SCOPE: nonformal.AMAP_SCOPE,
 }
 PENDING, LEASED, RUNNING, COMPLETED, FAILED = range(5)
@@ -90,6 +91,7 @@ def metadata(row):
         "originRoundId": int(row["origin_round_id"]),
         "targetScopeKey": row["target_scope_key"],
         "reason": row["reason"],
+        **({"missing": int(row["reason"][-1])} if row["reason"] in ("TX_GAP_1", "TX_GAP_2", "TX_GAP_3") else {}),
         "maxAttempts": 1,
     }
 
@@ -107,13 +109,17 @@ def get_row(cursor, task_id, lock=False, skip_locked=False):
     return decode({**row, **identity}) if identity else None
 
 
-def enqueue(cursor, origin, reason, now):
+def enqueue(cursor, origin, reason, now, *, after_tencent=False):
     """Use the caller's transaction so terminal handling and enqueue are atomic."""
     if origin.get("_supplement"):
         return None
     cursor.execute("SELECT scope_key,status FROM station_monitor_batch WHERE id=%s", (origin["batch_id"],))
     batch = cursor.fetchone()
-    target = SCOPES.get(batch.get("scope_key")) if batch and batch.get("status") == "ACTIVE" else None
+    if not batch or batch["status"] not in ("ACTIVE", "DRAINED"):
+        return None
+    if batch["scope_key"] in formal.EXPECTED_SCOPES and not after_tencent:
+        return None  # Tencent's committed-snapshot scanner owns the second stage.
+    target = SCOPES.get(batch["scope_key"])
     if not target:
         return None
     stamp = unix_time(now)
@@ -125,6 +131,12 @@ def enqueue(cursor, origin, reason, now):
         (task_id, origin["local_task_id"], origin["batch_id"], origin["round_id"], target,
          reason, stamp, stamp, stamp),
     )
+    if after_tencent:
+        # Reuse a never-leased handoff parked by scan() during rollout.
+        cursor.execute(f"""UPDATE {TABLE} SET target_scope_key=%s,reason=%s,status=0,
+                         available_at=%s,updated_at=%s,finished_at=0 WHERE origin_task_id=%s
+                         AND reason='MOVED_TO_TENCENT' AND attempt=0""",
+                       (target, reason, stamp, stamp, origin["local_task_id"]))
     return task_id
 
 
@@ -169,7 +181,8 @@ def claim(cursor, device, scope_key, now, token):
         "JOIN station_monitor_batch b ON b.id=s.origin_batch_id "
         "JOIN station_monitor_round r ON r.id=s.origin_round_id AND r.batch_id=b.id "
         "WHERE s.target_scope_key=%s AND s.status=0 AND s.attempt=0 AND s.available_at<=%s "
-        "AND b.status='ACTIVE' AND r.round_no<=b.current_round "
+        "AND b.status IN ('ACTIVE','DRAINED') AND r.round_no<=b.current_round "
+        "AND (b.scope_key NOT IN ('BAIDU_MIN240_499','AMAP_MIN240_647') OR s.reason IN ('TX_GAP_1','TX_GAP_2','TX_GAP_3')) "
         "AND r.status IN ('RUNNING','COMPLETED') ORDER BY s.available_at,s.id LIMIT 20",
         (scope_key, stamp),
     )

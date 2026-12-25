@@ -8,6 +8,7 @@ import sqlite3
 import time
 import collector_diagnostics as diagnostics
 import collector_health
+import priority_station_scopes
 import fleet_control
 import device_control
 import re
@@ -127,7 +128,7 @@ def read_ingestion(connect, history_table, result_table=DEFAULT_RESULT_TABLE):
             # Count receipts from each current round's formal task IDs, including
             # receipts before midnight. Supplement IDs are in a separate table.
             cursor.execute(f"""
-                SELECT b.id AS batch_id, b.scope_key, s.source_key, s.station_name,
+                SELECT b.id AS batch_id, b.scope_key, b.station_count, s.source_key, s.station_name,
                        s.city, s.station_address, s.sequence_no, r.id AS round_id,
                        TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', r.started_at) AS round_started_at,
                        COUNT(h.id) AS round_snapshots
@@ -138,7 +139,7 @@ def read_ingestion(connect, history_table, result_table=DEFAULT_RESULT_TABLE):
                   LEFT JOIN {table} h ON h.task_id = t.local_task_id AND h.source_key = t.source_key
                                       AND h.received_at > 0 AND h.received_at < %s
                  WHERE b.status = 'ACTIVE' AND b.scope_key IN (%s, %s)
-                 GROUP BY b.id, b.scope_key, s.source_key, s.station_name,
+                 GROUP BY b.id, b.scope_key, b.station_count, s.source_key, s.station_name,
                           s.city, s.station_address, s.sequence_no, r.id, r.started_at
             """, (cutoff, *SCOPES))
             membership = cursor.fetchall()
@@ -152,7 +153,10 @@ def read_ingestion(connect, history_table, result_table=DEFAULT_RESULT_TABLE):
                 LEFT JOIN station_monitor_task t ON t.local_task_id = h.task_id AND t.source_key = h.source_key
                 LEFT JOIN station_monitor_batch b ON b.id = t.batch_id
             """
-            scope = "b.scope_key"
+            primary_scope = """CASE WHEN b.scope_key='AMAP_MIN240_647'
+                         AND JSON_UNQUOTE(JSON_EXTRACT(t.progress,'$._fixedExecutor'))='BAIDU'
+                         THEN 'BAIDU_MIN240_499' ELSE b.scope_key END"""
+            scope = primary_scope
             supplement_batch = "NULL"
             if has_supplements:
                 task_joins += """
@@ -162,8 +166,8 @@ def read_ingestion(connect, history_table, result_table=DEFAULT_RESULT_TABLE):
                         AND origin.source_key = h.source_key
                     LEFT JOIN station_monitor_batch ob ON ob.id = origin.batch_id
                 """
-                scope = """CASE WHEN s.local_task_id IS NULL THEN b.scope_key
-                           WHEN ob.scope_key IN (%s, %s) AND s.target_scope_key <> ob.scope_key
+                scope = f"""CASE WHEN s.local_task_id IS NULL THEN {primary_scope}
+                           WHEN ob.scope_key IN (%s, %s) AND (s.target_scope_key <> ob.scope_key OR s.reason IN ('TX_GAP_1','TX_GAP_2','TX_GAP_3'))
                            THEN s.target_scope_key END"""
                 supplement_batch = "origin.batch_id"
             scope_args = tuple(SCOPES) if has_supplements else ()
@@ -174,13 +178,13 @@ def read_ingestion(connect, history_table, result_table=DEFAULT_RESULT_TABLE):
                        {supplement_batch} AS supplement_batch, h.price_json, h.current_price, h.pile_idle, h.pile_busy,
                        JSON_LENGTH(h.pile_json) AS pile_items, JSON_EXTRACT(h.pile_json, '$[*].status') AS pile_statuses
                   FROM {table} h {task_joins}
-                 WHERE h.received_at >= %s AND h.received_at < %s
+                 WHERE COALESCE(h.task_id,'') NOT LIKE 'HF-%%' AND h.received_at >= %s AND h.received_at < %s
             """, (*scope_args, earliest, cutoff))
             receipts = cursor.fetchall()
             cursor.execute(f"""
                 SELECT h.source_key, h.device_id, {scope} AS collector_scope, MAX(h.received_at) AS received_at
                   FROM {table} h {task_joins}
-                 WHERE h.received_at > 0 AND h.received_at < %s
+                 WHERE COALESCE(h.task_id,'') NOT LIKE 'HF-%%' AND h.received_at > 0 AND h.received_at < %s
                  GROUP BY h.source_key, h.device_id, collector_scope
             """, (*scope_args, cutoff))
             latest = cursor.fetchall()
@@ -188,7 +192,7 @@ def read_ingestion(connect, history_table, result_table=DEFAULT_RESULT_TABLE):
             supplement_tasks = None
             if has_supplements:
                 cursor.execute("""
-                    SELECT b.id AS batch_id, b.scope_key, s.target_scope_key,
+                    SELECT b.id AS batch_id, b.scope_key, b.status AS batch_status, s.target_scope_key,
                            SUM(s.status = 0) AS pending,
                            SUM(s.status IN (1, 2)) AS running,
                            SUM(s.status = 4 AND s.finished_at >= %s AND s.finished_at < %s) AS failed_today
@@ -196,11 +200,12 @@ def read_ingestion(connect, history_table, result_table=DEFAULT_RESULT_TABLE):
                       JOIN station_monitor_supplement_task s ON s.origin_batch_id = b.id
                       JOIN station_monitor_task origin ON origin.local_task_id = s.origin_task_id
                            AND origin.batch_id = b.id AND origin.round_id = s.origin_round_id
-                     WHERE b.status = 'ACTIVE' AND b.scope_key IN (%s, %s)
-                       AND s.target_scope_key IN (%s, %s) AND s.target_scope_key <> b.scope_key
+                     WHERE b.status IN ('ACTIVE','DRAINED') AND b.scope_key IN (%s, %s)
+                       AND s.target_scope_key IN (%s, %s) AND s.reason <> 'MOVED_TO_TENCENT'
+                       AND (s.target_scope_key <> b.scope_key OR s.reason IN ('TX_GAP_1','TX_GAP_2','TX_GAP_3'))
                        AND s.created_at < %s
                        AND (s.status IN (0, 1, 2) OR (s.finished_at >= %s AND s.finished_at < %s))
-                     GROUP BY b.id, b.scope_key, s.target_scope_key
+                     GROUP BY b.id, b.scope_key, b.status, s.target_scope_key
                 """, (midnight(cutoff), cutoff, *SCOPES, *SCOPES, cutoff, midnight(cutoff), cutoff))
                 supplement_tasks = cursor.fetchall()
             catalogs = catalog_sizes(cursor, result_table)
@@ -230,8 +235,9 @@ def summarize_round_coverage(membership, confirmed, ready):
             stats["outstanding"] -= 1
             stats["snapshots"] += row["round_snapshots"]
     total = None
-    if all(stats is not None for stats in platforms.values()):
-        total = {key: sum(stats[key] for stats in platforms.values())
+    expected = [platforms[p] for p in PLATFORMS if confirmed[p] or not ready[p]]
+    if expected and all(stats is not None for stats in expected):
+        total = {key: sum(stats[key] for stats in expected)
                  for key in ("stations", "stationsInScope", "outstanding", "snapshots")}
     return {"platforms": platforms, "total": total}
 
@@ -263,9 +269,13 @@ def summarize_supplement_tasks(rows, batches, ready):
     for row in rows:
         owner = SCOPES.get(row["scope_key"])
         target = SCOPES.get(row["target_scope_key"])
-        if owner and target and target != owner and row["batch_id"] in batches[owner]:
+        if not owner or (row["batch_id"] not in batches[owner] and row.get('batch_status') != 'DRAINED'):
+            continue
+        if target == "AMAP" or (owner == "AMAP" and target == "BAIDU"):
+            # Old, already leased AMap → Baidu jobs remain separately attributable.
+            lane = "BAIDU" if target == "AMAP" else "AMAP"
             for output, field in (("pending", "pending"), ("running", "running"), ("failedToday", "failed_today")):
-                result[owner][output] += int(row[field] or 0)
+                result[lane][output] += int(row[field] or 0)
     return result
 
 
@@ -279,6 +289,12 @@ def summarize_ingestion(cutoff, membership, receipts, latest, has_supplements, *
         if row["source_key"]:
             members[platform].add(row["source_key"])
     ready = {platform: len(batches[platform]) == 1 for platform in PLATFORMS}
+    # A unified batch has no separate AMap primary. An old, incomplete pair
+    # must still raise an availability warning instead of hiding lost stations.
+    unified = (ready['BAIDU'] and not batches['AMAP'] and
+               membership[0].get('station_count') == priority_station_scopes.fixed_count())
+    if unified:
+        ready['AMAP'] = True
     overlap = set.intersection(*members.values())
     confirmed = {platform: members[platform] - overlap if ready[platform] else set() for platform in PLATFORMS}
     ownership = {key: platform for platform, keys in confirmed.items() for key in keys}
@@ -291,6 +307,7 @@ def summarize_ingestion(cutoff, membership, receipts, latest, has_supplements, *
     collector_rows = defaultdict(list)
     by_device = defaultdict(list)
     supplement_rows = defaultdict(list)
+    fallback_rows, tencent_rows = [], []
     for row in receipts:
         stamp = row["received_at"]
         if stamp < min(yesterday_start, trend_start) or stamp >= cutoff:
@@ -303,8 +320,11 @@ def summarize_ingestion(cutoff, membership, receipts, latest, has_supplements, *
         # Tencent contributes to station coverage, but is separately metered.
         # Do not label it as an unknown AMap/Baidu client or inflate their rates.
         if (row.get("device_id") or "").startswith("tx-"):
+            tencent_rows.append(row)
             continue
         collector = SCOPES.get(row["collector_scope"])
+        if collector == 'AMAP' and row.get('supplement_batch') is not None:
+            fallback_rows.append(row)
         collector_rows[collector].append(row)
         by_device[row["device_id"] or ""].append((collector, row))
         if collector and stamp >= trend_start:
@@ -389,6 +409,8 @@ def summarize_ingestion(cutoff, membership, receipts, latest, has_supplements, *
     return {
         "cutoff": cutoff, "dayStart": today_start, "yesterdayStart": yesterday_start,
         "batches": {p: sorted(batches[p]) for p in PLATFORMS},
+        "fixedDispatch": {"unified": unified, "tencentToday": today(tencent_rows),
+                          "fallbackToday": today(fallback_rows) if has_supplements else None},
         "platforms": {p: section(platform_rows[p], len(confirmed[p])) if ready[p] else None for p in PLATFORMS},
         "total": section(all_formal_rows, len(ownership)) if all_ready else None,
         "roundCoverage": summarize_round_coverage(membership, confirmed, ready),

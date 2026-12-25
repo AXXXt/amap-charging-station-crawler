@@ -299,7 +299,7 @@ class NonformalSchedulerTests(unittest.TestCase):
         self.assertNotEqual("PENDING", self.task(20)["status"])
         self.sql("UPDATE station_monitor_task SET status='PENDING',attempt=0 WHERE local_task_id='task-11'")
         formal, _ = scheduler.claim({}, dict(id="formal-device"), "AMAP_MIN240_647")
-        self.assertEqual("task-11", formal["id"])
+        self.assertIsNone(formal)  # fixed AMap only claims post-Tencent gaps
         special, reason = scheduler.claim({}, self.device(), nf.AMAP_SCOPE)
         self.assertEqual("CROSS_PLATFORM_CLAIMED", reason)
         self.assertTrue(special["requirePileDetails"])

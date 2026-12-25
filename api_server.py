@@ -2112,6 +2112,8 @@ def mobile_register(request: MobileRegisterRequest):
         "heartbeatIntervalSeconds": 15,
         "taskPollIntervalSeconds": 5,
         "priorityStationScopes": priority_station_scopes.scope_counts(),
+        "fixedPrimaryCounts": {priority_station_scopes.BAIDU: priority_station_scopes.fixed_count(),
+                               priority_station_scopes.AMAP: 0},
         "features": {nonformal_collection.CAPABILITY: 1, "highFrequency": int(bool(site_exploration_bridge.enabled))},
     }
 
@@ -2352,6 +2354,22 @@ def collector_monitor_competitors(response: Response, x_collector_monitor_key: O
     _require_collector_monitor_key(x_collector_monitor_key)
     response.headers["Cache-Control"] = "no-store"
     return _competitor_view()
+
+
+class HighFrequencyIntervalRequest(BaseModel):
+    minutes: int = Field(strict=True, ge=1, le=1440)
+
+
+@app.post("/api/v1/collector-monitor/high-frequency/interval")
+def collector_monitor_interval(request: HighFrequencyIntervalRequest, response: Response,
+                               x_collector_monitor_key: Optional[str] = Header(None)):
+    _require_collector_monitor_key(x_collector_monitor_key)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        with closing(mobile_conn()) as conn:
+            return high_frequency.set_interval(conn, request.minutes)
+    except sqlite3.Error:
+        raise HTTPException(503, 'HF_QUEUE_UNAVAILABLE')
 
 
 @app.post("/api/v1/collector-monitor/high-frequency/report")
@@ -3047,6 +3065,10 @@ def _mobile_claim_allowed(request, device):
         scope_key = nonformal_collection.MODES.get(mode) or priority_station_scopes.SCOPE_MODES.get(mode, "")
         if mode != "MONITOR" and not scope_key:
             raise HTTPException(400, detail="UNKNOWN_MONITOR_SCOPE")
+        if scope_key in priority_station_scopes.EXPECTED_SCOPES:
+            expected = priority_station_scopes.EXPECTED_SCOPES[scope_key][0]
+            if collector_monitor.device_platform(device) != expected:
+                raise HTTPException(403, 'FIXED_PLATFORM_MISMATCH')
         task, reason = monitor_scheduler.claim(DB_CONFIG, device, scope_key=scope_key)
         if task is not None:
             tariff_scope = task["crossPlatform"]["targetScopeKey"] if task.get("crossPlatform") else scope_key

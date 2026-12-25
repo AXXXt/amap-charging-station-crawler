@@ -86,6 +86,7 @@ class MonitorClaimTariffTests(unittest.TestCase):
         mocks.enter_context(patch.object(api_server.time, "time", return_value=NOW))
 
     def claim(self, mode):
+        self.device["capabilities"] = json.dumps({"targetPackage": "com.baidu.baidumap" if "BAIDU" in mode else "com.autonavi.minimap"})
         request = self.api.MobileClaimRequest(mode=mode, deviceCode=self.device["device_code"])
         return self.api.mobile_claim_task(request, authorization="Bearer test-token")
 

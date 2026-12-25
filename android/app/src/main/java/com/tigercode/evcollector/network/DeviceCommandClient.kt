@@ -78,7 +78,7 @@ object DeviceCommandClient {
                     val label = when (mode) {
                         "AMAP_DISPATCH" -> "设备调度"
                         "AMAP_HOURLY" -> "重点站点小时监控"
-                        else -> "重点站点详情采集"
+                        else -> "固定站点 · 高德兜底"
                     }
                     AppPreferences.setRemoteStatus(app, "已启动$label")
                     AppPreferences.appendLog(app, "收到开始指令，已启动$label")

@@ -95,7 +95,7 @@ internal class CollectorConsole(
             !scanning -> ""
             AppPreferences.isHighFrequency(activity) -> "5 公里高频 · 高德兜底"
             AppPreferences.isNonformalMode(activity) -> "名单外站点 · 高德补采"
-            AppPreferences.isMonitorMode(activity) && AppPreferences.isPriorityStationMode(activity) -> "重点站点详情"
+            AppPreferences.isMonitorMode(activity) && AppPreferences.isPriorityStationMode(activity) -> "固定站点 · 高德兜底"
             AppPreferences.isMonitorMode(activity) -> "重点站点小时监控"
             else -> "普通采集"
         }

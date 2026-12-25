@@ -132,8 +132,10 @@ def scan(bridge, now):
         if not cur.fetchone()['acquired']:
             return  # connection close releases the session lock after commit
         expire(cur, now)
+        cross.expire(cur, now)
         cur.execute("""SELECT id,current_round,scope_key,status FROM station_monitor_batch
-                    WHERE scope_key IN (%s,%s) AND (status='ACTIVE' OR id IN
+                    WHERE scope_key IN (%s,%s) AND (status='ACTIVE' OR (status='DRAINED' AND id NOT IN
+                    (SELECT batch_id FROM station_monitor_tencent_cursor)) OR id IN
                     (SELECT batch_id FROM station_monitor_tencent_cursor WHERE closed=0))""", tuple(SCOPES))
         for batch in cur.fetchall():
             batch_id, current = batch['id'], batch['current_round']
@@ -151,8 +153,13 @@ def scan(bridge, now):
                     WHERE r.batch_id=%s AND x.status IN (0,1,2)""", (batch_id,))
                 start = min(cur.fetchone()['oldest'] or current, current)
                 first, opened = current, now
+            # Pre-upgrade, unclaimed AMap/Baidu handoffs cannot jump the new
+            # queue. Keep their IDs for reuse if Tencent still leaves a gap.
+            cur.execute("""UPDATE station_monitor_supplement_task SET status=4,reason='MOVED_TO_TENCENT',
+                        finished_at=%s,updated_at=%s WHERE origin_batch_id=%s AND status=0 AND attempt=0
+                        AND reason NOT IN ('TX_GAP_1','TX_GAP_2','TX_GAP_3')""", (now, now, batch_id))
             cur.execute(f"""SELECT t.id,t.round_no,t.local_task_id,t.source_key,t.status,t.result_summary,t.last_error,
-                    x.local_task_id AS cross_id,x.status AS cross_status,x.result_summary AS cross_summary,
+                    IF(x.reason='MOVED_TO_TENCENT',NULL,x.local_task_id) AS cross_id,x.status AS cross_status,x.result_summary AS cross_summary,
                     x.last_error AS cross_error
                 FROM station_monitor_round r JOIN station_monitor_task t ON t.round_id=r.id AND t.batch_id=r.batch_id
                 LEFT JOIN station_monitor_supplement_task x ON x.origin_task_id=t.local_task_id
@@ -165,8 +172,7 @@ def scan(bridge, now):
             tasks, owners = [], {}
             deferred = None
             for task in cur.fetchall():
-                # _finish_primary and enqueue are one transaction. Do not treat
-                # an unfinished cross-end attempt as an empty observation.
+                # A pre-upgrade handoff may still be leased. Wait for its receipt.
                 if task['cross_id'] and task['cross_status'] not in (cross.COMPLETED, cross.FAILED):
                     deferred = min(deferred or current, task['round_no'])
                     continue
@@ -201,7 +207,7 @@ def scan(bridge, now):
                     cur.execute(f"UPDATE {TABLE} SET status='SUPERSEDED',updated_at=%s WHERE origin_id=%s", (now, active['origin_id']))
                 cur.execute(f"""INSERT INTO {TABLE}(origin_id,source_key,platform,reason,missing,remaining,created_at,updated_at)
                             VALUES(%s,%s,%s,%s,%s,%s,%s,%s)""",
-                            (task['id'], task['source_key'], SCOPES[batch['scope_key']], why, missing, missing, now, now))
+                            (task['id'], task['source_key'], 'BAIDU', why, missing, missing, now, now))
             cur.execute("""INSERT INTO station_monitor_tencent_cursor(batch_id,round_no,first_round,opened_at,scanned_at,closed)
                         VALUES(%s,%s,%s,%s,%s,%s)
                         ON DUPLICATE KEY UPDATE round_no=VALUES(round_no),scanned_at=VALUES(scanned_at),closed=VALUES(closed)""",
@@ -251,10 +257,10 @@ def refresh_gap(cur, bridge, row, now):
         JOIN station_monitor_batch b ON b.id=t.batch_id
         LEFT JOIN station_monitor_supplement_task x ON x.origin_task_id=t.local_task_id
         WHERE t.source_key=%s AND b.scope_key IN (%s,%s) AND
-        (t.id>=%s OR (b.scope_key<>%s AND b.status='ACTIVE' AND t.round_no=b.current_round
+        (t.id>=%s OR (b.id<>%s AND b.status='ACTIVE' AND t.round_no=b.current_round
                       AND COALESCE(t.finished_at,t.created_at)>=%s))""",
         (row['source_key'], *SCOPES, row['origin_id'],
-         next(scope for scope, platform in SCOPES.items() if platform == row['platform']), task['created_at']))
+         task['batch_id'], task['created_at']))
     ids = {task['local_task_id']}
     for pair in cur.fetchall():
         ids.add(pair['local_task_id'])
@@ -421,6 +427,8 @@ def action(bridge, req, op, now):
         cur.execute(f"""UPDATE {TABLE} SET status=%s,filled=%s,remaining=%s,outcome=%s,matched_name=%s,
                     expires_at=0,updated_at=%s WHERE origin_id=%s""",
                     (status, filled, remaining, req.outcome, req.matchedName, now, req.taskId))
+        if remaining:
+            cross.enqueue(cur, task, f'TX_GAP_{remaining}', now, after_tencent=True)
         return {'status': status, 'filled': filled, 'remaining': remaining}
 
 
@@ -446,7 +454,8 @@ def report(bridge, now, status='', page=1):
         cur.execute(f"""SELECT q.origin_id AS id,t.station_name AS name,t.batch_id AS batch,t.round_no AS roundNo,
                 q.platform,q.status,q.reason,q.missing,q.remaining,q.filled,q.device_id AS device,
                 q.matched_name AS matchedName,q.outcome,q.updated_at AS updatedAt,
-                x.target_scope_key AS crossScope,x.status AS crossStatus
+                IF(x.reason='MOVED_TO_TENCENT',NULL,x.target_scope_key) AS crossScope,x.status AS crossStatus,
+                x.reason IN ('TX_GAP_1','TX_GAP_2','TX_GAP_3') AS afterTencent
                 FROM {TABLE} q JOIN station_monitor_task t ON t.id=q.origin_id
                 LEFT JOIN station_monitor_supplement_task x ON x.origin_task_id=t.local_task_id WHERE {scope}
                 AND (%s='' OR q.status=%s) ORDER BY q.updated_at DESC,q.origin_id DESC LIMIT %s OFFSET %s""",

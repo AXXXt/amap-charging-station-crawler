@@ -56,7 +56,7 @@
                 <View style="@style/ConsoleRule" />
                 <LinearLayout style="@style/ConsoleRow">
                     <TextView style="@style/ConsoleHeading" android:text="5 公里竞品" />
-                    <TextView style="@style/ConsoleText" android:layout_width="wrap_content" android:text="每 30 分钟一轮" />
+                    <TextView style="@style/ConsoleText" android:layout_width="wrap_content" android:text="间隔由监控台设置" />
                 </LinearLayout>
                 <TextView style="@style/ConsoleInfo" android:text="采集电桩状态和分时电价，缺项时依次补采。" />
                 <LinearLayout style="@style/ConsoleRow" android:layout_marginTop="20dp">
@@ -71,11 +71,11 @@
                 <View style="@style/ConsoleRule" />
                 <LinearLayout style="@style/ConsoleRow">
                     <LinearLayout style="@style/ConsoleFlex">
-                        <TextView style="@style/ConsoleTitle" android:text="普通采集" />
-                        <TextView style="@style/ConsoleInfo" android:text="按服务端分配的任务采集" />
+                        <TextView style="@style/ConsoleTitle" android:text="固定站点采集" />
+                        <TextView style="@style/ConsoleInfo" android:text="仅兜底腾讯补采后仍缺项的站点" />
                     </LinearLayout>
-                    <Button android:id="@+id/start_collect_button" style="@style/ConsoleRowButton"
-                        android:text="开始" android:contentDescription="开始普通采集" />
+                    <Button android:id="@+id/start_monitor_detail_button" style="@style/ConsoleRowButton"
+                        android:text="开始" android:contentDescription="开始固定站点采集" />
                 </LinearLayout>
                 <View style="@style/ConsoleRule" />
                 <LinearLayout style="@style/ConsoleRow">
@@ -104,7 +104,7 @@
                 <TextView style="@style/ConsoleTitle" android:text="专项采集" />
                 <Button android:id="@+id/start_henan_collect_button" style="@style/ConsoleButton" android:text="采集河南重卡站点" />
                 <Button android:id="@+id/start_monitor_collect_button" style="@style/ConsoleButton" android:text="重点站点小时监控" />
-                <Button android:id="@+id/start_monitor_detail_button" style="@style/ConsoleButton" android:text="采集重点站点详情" />
+                <Button android:id="@+id/start_collect_button" style="@style/ConsoleButton" android:text="开始普通调度采集" />
 
                 <View style="@style/ConsoleRule" />
                 <TextView style="@style/ConsoleTitle" android:text="本机扫描" />

@@ -534,6 +534,11 @@ dialog .form-error { color: var(--danger); }
 .hf-summary, .hf-detail, #hf-workers, .hf-controls { display: flex; align-items: center; gap: 6px 18px; flex-wrap: wrap; }
 .hf-summary, .hf-detail { justify-content: space-between; }
 .hf-controls { gap: 8px; }
+.hf-interval { display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--rule); font-size: 13px; }
+.hf-interval label { font-weight: 600; }
+#hf-interval { width: 82px; min-height: 36px; background: var(--surface); border: 1px solid var(--control); border-radius: 6px; padding: 6px 8px; font: inherit; color: var(--ink); }
+#hf-interval-status { color: var(--accent); }
+.hf-interval .hf-controls { width: auto; }
 .hf-controls select { max-width: 100%; font-variant-numeric: tabular-nums; }
 .hf-detail, #hf-workers { margin-top: 6px; color: var(--muted); font-size: 13px; }
 #hf-timer, .hf-historical { color: var(--accent); font-weight: 550; }

@@ -1,0 +1,1004 @@
+diff --git a/api_server.py b/api_server.py
+index 32049f8..ee70713 100644
+--- a/api_server.py
++++ b/api_server.py
+@@ -1952,4 +1952,6 @@ def mobile_register(request: MobileRegisterRequest):
+         "taskPollIntervalSeconds": 5,
+         "priorityStationScopes": priority_station_scopes.scope_counts(),
++        "fixedPrimaryCounts": {priority_station_scopes.BAIDU: priority_station_scopes.fixed_count(),
++                               priority_station_scopes.AMAP: 0},
+         "features": {nonformal_collection.CAPABILITY: 1, "highFrequency": int(bool(site_exploration_bridge.enabled))},
+     }
+@@ -2185,4 +2187,20 @@ def collector_monitor_competitors(response: Response, x_collector_monitor_key: O
+
+
++class HighFrequencyIntervalRequest(BaseModel):
++    minutes: int = Field(strict=True, ge=1, le=1440)
++
++
++@app.post("/api/v1/collector-monitor/high-frequency/interval")
++def collector_monitor_interval(request: HighFrequencyIntervalRequest, response: Response,
++                               x_collector_monitor_key: Optional[str] = Header(None)):
++    _require_collector_monitor_key(x_collector_monitor_key)
++    response.headers["Cache-Control"] = "no-store"
++    try:
++        with closing(mobile_conn()) as conn:
++            return high_frequency.set_interval(conn, request.minutes)
++    except pymysql.MySQLError:
++        raise HTTPException(503, 'HF_QUEUE_UNAVAILABLE')
++
++
+ @app.post("/api/v1/collector-monitor/high-frequency/report")
+ def collector_monitor_hf_report(request: high_frequency_report.ReportRequest, response: Response,
+@@ -2888,4 +2906,8 @@ def _mobile_claim_allowed(request, device):
+         if mode != "MONITOR" and not scope_key:
+             raise HTTPException(400, detail="UNKNOWN_MONITOR_SCOPE")
++        if scope_key in priority_station_scopes.EXPECTED_SCOPES:
++            expected = priority_station_scopes.EXPECTED_SCOPES[scope_key][0]
++            if collector_monitor.device_platform(device) != expected:
++                raise HTTPException(403, 'FIXED_PLATFORM_MISMATCH')
+         task, reason = monitor_scheduler.claim(DB_CONFIG, device, scope_key=scope_key)
+         if task is not None:
+diff --git a/collector-monitor/index.html b/collector-monitor/index.html
+index 8b2de64..092af72 100644
+--- a/collector-monitor/index.html
++++ b/collector-monitor/index.html
+@@ -29,5 +29,5 @@
+       <div>
+         <h1 id="page-title">采集监控台</h1>
+-        <p id="finding">百度与高德采集的入库、覆盖和恢复情况。</p>
++        <p id="finding">固定站点由百度首采，腾讯补缺，高德兜底。</p>
+       </div>
+       <div class="sync-tools">
+@@ -83,5 +83,5 @@
+         <section class="speeds" aria-labelledby="speed-title">
+           <div class="panel-head">
+-            <div><h3 id="speed-title">真实入库速度</h3><p id="speed-window">近 30 分钟 · 实际采集端</p></div>
++            <div><h3 id="speed-title">真实入库速度</h3><p id="speed-window">近 30 分钟 · 百度与高德</p></div>
+             <div id="window-picker" class="tab-row" role="group" aria-label="入库速度统计窗口">
+               <button type="button" data-window="10" aria-pressed="false">近 10 分钟</button>
+@@ -169,8 +169,8 @@
+
+       <section class="panel round-overview" aria-labelledby="round-title">
+-        <div class="panel-head"><div><h2 id="round-title">采集轮次与补采</h2><p>按原任务归属查看今日覆盖与轮次用时</p></div></div>
+-        <div class="platform-overview" id="platform-overview" aria-label="各平台今日覆盖与轮次耗时"></div>
++        <div class="panel-head"><div><h2 id="round-title">采集轮次与补采</h2><p>固定名单全部由百度首采，缺失的电价或枪位交腾讯补采，仍有缺项再交高德。</p></div></div>
++        <div class="platform-overview" id="platform-overview" aria-label="固定站点今日覆盖与轮次耗时"></div>
+         <div class="supplement-overview">
+-          <div class="overview-subhead"><h3>跨端补采</h3><p>补采入库已计入上方今日站点数</p></div>
++          <div class="overview-subhead"><h3>高德兜底</h3><p>腾讯与高德的入库均已计入今日覆盖</p></div>
+           <div class="cross-rows" id="cross-rows"></div>
+           <p class="section-note">待领取、采集中包含上一轮的未结束补采；失败按今日结束的任务计数。</p>
+@@ -180,9 +180,9 @@
+           <div id="yesterday-breakdown" class="yesterday-breakdown"></div>
+         </details>
+-        <p class="panel-foot" id="collection-note">今日与昨日覆盖均按北京时间自然日和本期正式名单统计。百度、高德分别从本批次第一次开轮起计数。每轮耗时包含休息和暂停，结束时仍可能有站点未入库。</p>
++        <p class="panel-foot" id="collection-note">今日与昨日覆盖均按北京时间自然日和本期正式名单统计。轮次从百度统一名单首次开轮起计数。每轮耗时包含休息和暂停，结束时仍可能有站点未入库。</p>
+       </section>
+       <section class="panel tx-panel" aria-labelledby="tx-title">
+         <div class="panel-head">
+-          <div><h2 id="tx-title">腾讯补采</h2><p>已有数据先入库。有跨端任务时，等高德、百度都结束后，腾讯只补剩余缺项。待领取和采集中含往轮，其余按今日结束计。</p></div>
++          <div><h2 id="tx-title">腾讯补采</h2><p>百度已有数据先入库。腾讯只补缺项，仍缺的部分由高德兜底。待领取和采集中含往轮，其余按今日结束计。</p></div>
+           <select id="tx-filter" aria-label="筛选腾讯补采状态" disabled>
+             <option value="">全部状态</option><option value="PENDING">待领取</option><option value="RUNNING">采集中</option>
+@@ -224,5 +224,5 @@
+           </table>
+         </div>
+-        <div id="device-foot" class="panel-foot">百度开始设备调度，高德开始重点站点详情采集。速度按实际入库快照折算。</div>
++        <div id="device-foot" class="panel-foot">固定采集：百度首采，腾讯补缺，高德兜底。速度按实际入库快照折算。</div>
+       </div>
+     </section>
+@@ -243,4 +243,13 @@
+         </div>
+         <div class="hf-detail"><span id="hf-context"></span><span id="hf-timer"></span></div>
++        <form id="hf-interval-form" class="hf-interval" hidden>
++          <label for="hf-interval">高频间隔</label>
++          <div class="hf-controls">
++            <input type="number" id="hf-interval" min="1" max="1440" step="1" required inputmode="numeric" aria-describedby="hf-interval-help">
++            <span>分钟</span><button type="submit" id="hf-interval-save" disabled>保存间隔</button>
++          </div>
++          <span class="quiet" id="hf-interval-help">1–1440 分钟，从本轮开始计时。未结束不重叠，不影响固定采集。</span>
++          <span id="hf-interval-status" role="status"></span>
++        </form>
+       </section>
+       <section id="hf-report" class="panel" aria-labelledby="hf-report-title" hidden>
+diff --git a/collector-monitor/monitor.css b/collector-monitor/monitor.css
+index 3925426..39ed12c 100644
+--- a/collector-monitor/monitor.css
++++ b/collector-monitor/monitor.css
+@@ -535,4 +535,9 @@ dialog .form-error { color: var(--danger); }
+ .hf-summary, .hf-detail { justify-content: space-between; }
+ .hf-controls { gap: 8px; }
++.hf-interval { display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--rule); font-size: 13px; }
++.hf-interval label { font-weight: 600; }
++#hf-interval { width: 82px; min-height: 36px; background: var(--surface); border: 1px solid var(--control); border-radius: 6px; padding: 6px 8px; font: inherit; color: var(--ink); }
++#hf-interval-status { color: var(--accent); }
++.hf-interval .hf-controls { width: auto; }
+ .hf-controls select { max-width: 100%; font-variant-numeric: tabular-nums; }
+ .hf-detail, #hf-workers { margin-top: 6px; color: var(--muted); font-size: 13px; }
+diff --git a/collector-monitor/monitor.js b/collector-monitor/monitor.js
+index a0adab1..a2289ed 100644
+--- a/collector-monitor/monitor.js
++++ b/collector-monitor/monitor.js
+@@ -137,7 +137,8 @@ function showTencent(data) {
+     const name = cell(row.name, '任务站点');
+     if (row.matchedName && row.matchedName !== row.name) name.append(element('small', `腾讯：${row.matchedName}`));
+-    const route = [row.platform, row.crossPlatform].filter(Boolean).map(key => platformNames[key]).join(' → ');
++    const route = row.afterTencent ? '百度 → 腾讯 → 高德'
++      : [row.platform, row.crossPlatform].filter(Boolean).map(key => platformNames[key]).concat('腾讯').join(' → ');
+     cell(route, '来源').append(element('small', `批次 ${row.batch} / 第 ${row.roundNo} 轮`));
+-    const reason = row.crossPlatform ? (row.reason === 'NO_MATCH' ? '跨端未匹配' :
++    const reason = row.crossPlatform && !row.afterTencent ? (row.reason === 'NO_MATCH' ? '跨端未匹配' :
+       row.crossStatus === 4 ? '跨端失败' : '跨端未补齐') : txReasons[row.reason];
+     cell(reason, '转入原因').append(element('small', txFields[row.missing]));
+@@ -145,5 +146,7 @@ function showTencent(data) {
+     if (row.status === 'FAILED') state.append(element('small', txOutcomes[row.outcome] || '无有效回传'));
+     if (row.status === 'PARTIAL') state.append(element('small', `已补${txFields[row.filled]}`));
+-    cell(txFields[row.remaining], '仍缺'); cell(row.device?.slice(-6) || '—', '设备尾号');
++    const gap = cell(txFields[row.afterTencent && row.crossStatus === 3 ? 0 : row.remaining], '仍缺');
++    if (row.afterTencent) gap.append(element('small', ['高德待领取', '高德已领取', '高德采集中', '高德已补齐', '高德未补齐'][row.crossStatus]));
++    cell(row.device?.slice(-6) || '—', '设备尾号');
+     cell(at(row.updatedAt, roundTime), '更新于'); body.append(tr);
+   }
+@@ -325,5 +328,5 @@ function queueDetails(platform, report) {
+     details.append(element('p', title + ' · 待领取 ' + digits(phase.pending) + ' 单，执行中 ' + digits(phase.running) + ' 单 · 阶段用时 ' + duration(phase.elapsedSeconds), 'cell-note digits'));
+   }
+-  details.append(element('p', '送往另一端的补采 · 本轮剩 ' + digits(report.currentCross) + ' 单，前轮遗留 ' + digits(report.previousCross) + ' 单。主任务结束估时按近 30 / 60 分钟实际完成量计算。', 'cell-note digits'));
++  details.append(element('p', '高德兜底 · 本轮剩 ' + digits(report.currentCross) + ' 单，前轮遗留 ' + digits(report.previousCross) + ' 单。主任务结束估时按近 30 / 60 分钟实际完成量计算。', 'cell-note digits'));
+   details.open = queueExpanded.has(platform);
+   summary.addEventListener('click', () => { if (details.open) queueExpanded.delete(platform); else queueExpanded.add(platform); });
+@@ -360,5 +363,8 @@ function renderOverview(ingestion) {
+   const platformBox = $('platform-overview');
+   platformBox.replaceChildren();
+-  for (const [platform, name] of Object.entries(platformNames)) {
++  const dispatch = ingestion?.fixedDispatch;
++  const primaryLabels = dispatch?.unified || !ingestion ? { BAIDU: '百度首采' }
++    : { BAIDU: '原百度分区', AMAP: '原高德分区（百度接手）' };
++  for (const [platform, name] of Object.entries(primaryLabels)) {
+     const daily = ingestion?.platforms?.[platform]?.today;
+     const coverage = ingestion?.roundCoverage?.platforms?.[platform];
+@@ -397,12 +403,12 @@ function renderOverview(ingestion) {
+   const crossBox = $('cross-rows');
+   crossBox.replaceChildren();
+-  for (const [platform, name] of Object.entries(platformNames)) {
+-    const target = platform === 'BAIDU' ? '高德' : '百度';
+-    const actual = ingestion?.supplement?.[platform]?.today;
++  {
++    const platform = 'BAIDU';
++    const actual = dispatch?.fallbackToday ?? ingestion?.supplement?.BAIDU?.today;
+     const tasks = ingestion?.supplementTasks?.[platform];
+     const row = element('div', null, 'cross-row');
+     row.dataset.origin = platform;
+     const direction = element('div', null, 'cross-direction');
+-    direction.append(element('strong', name + ' → ' + target), element('span', name + '任务交给' + target + '采集', 'cell-note'));
++    direction.append(element('strong', '腾讯 → 高德'), element('span', '仅补腾讯仍缺的电价或枪位', 'cell-note'));
+     row.append(direction);
+     for (const [label, value, unit] of [['今日补采入库', actual?.stations, '站'], ['待领取', tasks?.pending, '单'], ['采集中', tasks?.running, '单'], ['今日失败', tasks?.failedToday, '单']]) {
+@@ -418,5 +424,5 @@ function renderOverview(ingestion) {
+   const breakdown = $('yesterday-breakdown');
+   breakdown.replaceChildren();
+-  for (const [platform, name] of Object.entries(platformNames)) {
++  for (const [platform, name] of Object.entries(primaryLabels)) {
+     const stats = ingestion?.platforms?.[platform]?.yesterday;
+     breakdown.append(element('p', name + '：' + digits(stats?.stations) + ' / ' + digits(stats?.stationsInScope) + ' 站入库，' + digits(stats?.outstanding) + ' 站未入库，' + digits(stats?.snapshots) + ' 条记录', 'digits'));
+@@ -634,4 +640,6 @@ function clearCompetitors() {
+   setText('competitor-description', '');
+   $('hf-round').hidden = true;
++  intervalDirty = intervalSaving = false;
++  setText('hf-interval-status', '');
+   for (const id of ['hf-progress', 'hf-timer', 'hf-workers']) setText(id, '');
+   $('competitor-list').replaceChildren();
+@@ -784,5 +792,54 @@ function updateRoundTimer() {
+ }
+
++let intervalDirty = false, intervalSaving = false;
++function renderInterval() {
++  const round = competitorData?.round;
++  const readonly = !connected || demoMode || previewMode || snapshot?.preview;
++  $('hf-interval-form').hidden = !round || Boolean(hfSelected);
++  if (!round) return;
++  const input = $('hf-interval');
++  if (!intervalDirty) input.value = String(round.intervalSeconds / 60);
++  input.disabled = Boolean(readonly || intervalSaving);
++  $('hf-interval-save').disabled = input.disabled || !intervalDirty;
++}
++$('hf-interval').addEventListener('input', () => {
++  intervalDirty = true;
++  setText('hf-interval-status', '');
++  renderInterval();
++});
++$('hf-interval-form').addEventListener('submit', async event => {
++  event.preventDefault();
++  if ($('hf-interval-save').disabled || !isCompetitorPage() || hfSelected || $('competitor-list').inert) return;
++  const minutes = Number($('hf-interval').value);
++  if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) {
++    setText('hf-interval-status', '请输入 1–1440 之间的整数。');
++    return;
++  }
++  const serial = ++competitorSerial;
++  intervalSaving = competitorBusy = true;
++  renderInterval();
++  setText('hf-interval-status', '保存中…');
++  try {
++    const saved = await request('/high-frequency/interval', { method: 'POST', body: { minutes } });
++    if (serial !== competitorSerial) return;
++    Object.assign(competitorData.round, saved);
++    intervalDirty = false;
++    setText('hf-interval-status', '已保存');
++    renderCompetitorStatus();
++    nextCompetitorCheck = 0;
++  } catch (error) {
++    if (serial !== competitorSerial) return;
++    if (error.status === 401) { logout(); showAuth(); return; }
++    setText('hf-interval-status', '保存未确认，请刷新核对或重试。');
++  } finally {
++    if (serial === competitorSerial) {
++      intervalSaving = competitorBusy = false;
++      renderInterval();
++    }
++  }
++});
++
+ function renderRound(round) {
++  renderInterval();
+   $('hf-round').hidden = !round;
+   if (!round) return;
+@@ -830,5 +887,5 @@ function renderCompetitorStatus() {
+   renderRound(hfRound());
+   const explanation = hfSelected ? '正在回看历史记录，名单操作仅在实时视图可用。'
+-    : data?.round?.number ? '每 30 分钟一轮，百度首采，腾讯补缺，高德兜底。' : '首轮前显示最近入库记录。';
++    : data?.round?.number ? `每 ${data.round.intervalSeconds / 60} 分钟一轮，百度首采，腾讯补缺，高德兜底。` : '首轮前显示最近入库记录。';
+   setText('finding', data ? `${digits(centers.length)} 个自营站，${data.radiusMeters / 1000} 公里内共 ${digits(count)} 个竞品站。${explanation}`
+     : '查看自营站周边 5 公里内的重卡竞品站点及采集情况。');
+@@ -866,5 +923,5 @@ async function loadCompetitors(automatic = false) {
+ async function changeCompetitor(change) {
+   const list = $('competitor-list');
+-  if (!change || hfSelected || list.inert || !connected || !isCompetitorPage() || previewMode || snapshot?.preview) return;
++  if (!change || intervalSaving || hfSelected || list.inert || !connected || !isCompetitorPage() || previewMode || snapshot?.preview) return;
+   const serial = ++competitorSerial; // An earlier GET must not put a removed row back.
+   competitorBusy = list.inert = true;
+@@ -1420,5 +1477,5 @@ function renderDevices(view, ingestion, operations) {
+   setText('device-summary', operations ? `${devices.length} 个采集客户端 · ${online} 个心跳在线 · ${pending} 个指令待回执` : '等待设备数据');
+   setText('device-window', `近 ${intervalMinutes} 分钟速度`);
+-  setText('device-foot', '百度开始设备调度，高德开始重点站点详情采集。心跳超过 90 秒标记超时；速度按正式站点的实际入库快照折算（站次/小时）。'
++  setText('device-foot', '固定采集：百度首采，腾讯补缺，高德兜底。心跳超过 90 秒标记超时；速度按正式站点的实际入库快照折算（站次/小时）。'
+     + (view?.inventoryError ? ' 手机名单读取失败。' : ''));
+   for (const body of [...table.tBodies]) body.remove();
+@@ -1758,5 +1815,5 @@ function render() {
+   setText('finding', devicesPage ? '查看设备速度、心跳与运行状态，逐台启停采集。'
+     : today ? `今日 ${digits(today.stations)} 个站点已有新数据，${digits(today.outstanding)} 个站点尚未入库。`
+-      : '百度与高德采集的今日覆盖、轮次和跨端补采情况。');
++      : '固定站点由百度首采，腾讯补缺，高德兜底。');
+   renderOverview(ingestion);
+   renderOutstanding();
+@@ -1766,6 +1823,6 @@ function render() {
+   renderRecovery(operations);
+   let note = '今日覆盖按站点去重，速度按执行采集的 App 统计；同站多次入库计入站次。';
+-  const cross = ingestion?.supplement;
+-  if (cross) note += ` 今日补采入库 · 百度 → 高德 ${digits(cross.BAIDU.today.stations)} 站 · 高德 → 百度 ${digits(cross.AMAP.today.stations)} 站。`;
++  const dispatch = ingestion?.fixedDispatch;
++  if (dispatch) note += ` 今日补采入库 · 腾讯 ${digits(dispatch.tencentToday.stations)} 站 · 高德 ${digits(dispatch.fallbackToday?.stations)} 站。速度图仅统计百度与高德。`;
+   const unclassified = measure(ingestion?.speed?.unclassified, intervalMinutes);
+   if (unclassified?.snapshots) note += ` 另有 ${digits(unclassified.snapshots)} 条正式站点快照的采集端待核实。`;
+@@ -1775,5 +1832,5 @@ function render() {
+   }
+   if (ingestion?.unassignedStations) note += ` ${digits(ingestion.unassignedStations)} 个站点归属待核实，今日收到 ${digits(ingestion.unassigned.today.snapshots)} 条快照。`;
+-  if (ingestion && !ingestion.total) note += ' 未能核实两个平台均有唯一活动批次。';
++  if (ingestion && !ingestion.total) note += ' 未能核实固定站点名单和活动批次。';
+   if (competitorPage) {
+     renderCompetitorStatus();
+diff --git a/collector_diagnostics.py b/collector_diagnostics.py
+index 4f7b0ab..04a368f 100644
+--- a/collector_diagnostics.py
++++ b/collector_diagnostics.py
+@@ -117,6 +117,7 @@ def read_tasks(cur, scopes, cutoff, day_start, has_cross):
+             JOIN station_monitor_round r ON r.id=s.origin_round_id AND r.batch_id=b.id
+             JOIN station_monitor_task t ON t.local_task_id=s.origin_task_id AND t.round_id=r.id AND t.batch_id=b.id
+-            WHERE b.status='ACTIVE' AND b.scope_key IN (%s,%s) AND s.target_scope_key IN (%s,%s)
+-              AND s.target_scope_key<>b.scope_key AND r.round_no<=b.current_round
++            WHERE b.status IN ('ACTIVE','DRAINED') AND b.scope_key IN (%s,%s) AND s.target_scope_key IN (%s,%s)
++              AND s.reason<>'MOVED_TO_TENCENT'
++              AND (s.target_scope_key<>b.scope_key OR s.reason IN ('TX_GAP_1','TX_GAP_2','TX_GAP_3')) AND r.round_no<=b.current_round
+               AND (s.status IN (0,1,2) OR s.finished_at>=%s)""", (*scopes, *scopes, since))
+         for row in cur.fetchall():
+@@ -126,5 +127,6 @@ def read_tasks(cur, scopes, cutoff, day_start, has_cross):
+         row['progress'] = obj(row['progress'])
+         row['owner'] = scopes[row['scope_key']]
+-        row['executor'] = scopes[row.get('target_scope_key') or row['scope_key']]
++        row['executor'] = (scopes[row['target_scope_key']] if row.get('target_scope_key')
++                           else row['progress'].get('_fixedExecutor', row['owner']))
+     return rows
+
+diff --git a/collector_monitor.py b/collector_monitor.py
+index 8e3cdc8..d8b13f5 100644
+--- a/collector_monitor.py
++++ b/collector_monitor.py
+@@ -9,4 +9,5 @@ import time
+ import collector_diagnostics as diagnostics
+ import collector_health
++import priority_station_scopes
+ import fleet_control
+ import device_control
+@@ -128,5 +129,5 @@ def read_ingestion(connect, history_table, result_table=DEFAULT_RESULT_TABLE):
+             # receipts before midnight. Supplement IDs are in a separate table.
+             cursor.execute(f"""
+-                SELECT b.id AS batch_id, b.scope_key, s.source_key, s.station_name,
++                SELECT b.id AS batch_id, b.scope_key, b.station_count, s.source_key, s.station_name,
+                        s.city, s.station_address, s.sequence_no, r.id AS round_id,
+                        TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', r.started_at) AS round_started_at,
+@@ -139,5 +140,5 @@ def read_ingestion(connect, history_table, result_table=DEFAULT_RESULT_TABLE):
+                                       AND h.received_at > 0 AND h.received_at < %s
+                  WHERE b.status = 'ACTIVE' AND b.scope_key IN (%s, %s)
+-                 GROUP BY b.id, b.scope_key, s.source_key, s.station_name,
++                 GROUP BY b.id, b.scope_key, b.station_count, s.source_key, s.station_name,
+                           s.city, s.station_address, s.sequence_no, r.id, r.started_at
+             """, (cutoff, *SCOPES))
+@@ -153,5 +154,8 @@ def read_ingestion(connect, history_table, result_table=DEFAULT_RESULT_TABLE):
+                 LEFT JOIN station_monitor_batch b ON b.id = t.batch_id
+             """
+-            scope = "b.scope_key"
++            primary_scope = """CASE WHEN b.scope_key='AMAP_MIN240_647'
++                         AND JSON_UNQUOTE(JSON_EXTRACT(t.progress,'$._fixedExecutor'))='BAIDU'
++                         THEN 'BAIDU_MIN240_499' ELSE b.scope_key END"""
++            scope = primary_scope
+             supplement_batch = "NULL"
+             if has_supplements:
+@@ -163,6 +167,6 @@ def read_ingestion(connect, history_table, result_table=DEFAULT_RESULT_TABLE):
+                     LEFT JOIN station_monitor_batch ob ON ob.id = origin.batch_id
+                 """
+-                scope = """CASE WHEN s.local_task_id IS NULL THEN b.scope_key
+-                           WHEN ob.scope_key IN (%s, %s) AND s.target_scope_key <> ob.scope_key
++                scope = f"""CASE WHEN s.local_task_id IS NULL THEN {primary_scope}
++                           WHEN ob.scope_key IN (%s, %s) AND (s.target_scope_key <> ob.scope_key OR s.reason IN ('TX_GAP_1','TX_GAP_2','TX_GAP_3'))
+                            THEN s.target_scope_key END"""
+                 supplement_batch = "origin.batch_id"
+@@ -175,5 +179,5 @@ def read_ingestion(connect, history_table, result_table=DEFAULT_RESULT_TABLE):
+                        JSON_LENGTH(h.pile_json) AS pile_items, JSON_EXTRACT(h.pile_json, '$[*].status') AS pile_statuses
+                   FROM {table} h {task_joins}
+-                 WHERE h.received_at >= %s AND h.received_at < %s
++                 WHERE COALESCE(h.task_id,'') NOT LIKE 'HF-%%' AND h.received_at >= %s AND h.received_at < %s
+             """, (*scope_args, earliest, cutoff))
+             receipts = cursor.fetchall()
+@@ -181,5 +185,5 @@ def read_ingestion(connect, history_table, result_table=DEFAULT_RESULT_TABLE):
+                 SELECT h.source_key, h.device_id, {scope} AS collector_scope, MAX(h.received_at) AS received_at
+                   FROM {table} h {task_joins}
+-                 WHERE h.received_at > 0 AND h.received_at < %s
++                 WHERE COALESCE(h.task_id,'') NOT LIKE 'HF-%%' AND h.received_at > 0 AND h.received_at < %s
+                  GROUP BY h.source_key, h.device_id, collector_scope
+             """, (*scope_args, cutoff))
+@@ -189,5 +193,5 @@ def read_ingestion(connect, history_table, result_table=DEFAULT_RESULT_TABLE):
+             if has_supplements:
+                 cursor.execute("""
+-                    SELECT b.id AS batch_id, b.scope_key, s.target_scope_key,
++                    SELECT b.id AS batch_id, b.scope_key, b.status AS batch_status, s.target_scope_key,
+                            SUM(s.status = 0) AS pending,
+                            SUM(s.status IN (1, 2)) AS running,
+@@ -197,9 +201,10 @@ def read_ingestion(connect, history_table, result_table=DEFAULT_RESULT_TABLE):
+                       JOIN station_monitor_task origin ON origin.local_task_id = s.origin_task_id
+                            AND origin.batch_id = b.id AND origin.round_id = s.origin_round_id
+-                     WHERE b.status = 'ACTIVE' AND b.scope_key IN (%s, %s)
+-                       AND s.target_scope_key IN (%s, %s) AND s.target_scope_key <> b.scope_key
++                     WHERE b.status IN ('ACTIVE','DRAINED') AND b.scope_key IN (%s, %s)
++                       AND s.target_scope_key IN (%s, %s) AND s.reason <> 'MOVED_TO_TENCENT'
++                       AND (s.target_scope_key <> b.scope_key OR s.reason IN ('TX_GAP_1','TX_GAP_2','TX_GAP_3'))
+                        AND s.created_at < %s
+                        AND (s.status IN (0, 1, 2) OR (s.finished_at >= %s AND s.finished_at < %s))
+-                     GROUP BY b.id, b.scope_key, s.target_scope_key
++                     GROUP BY b.id, b.scope_key, b.status, s.target_scope_key
+                 """, (midnight(cutoff), cutoff, *SCOPES, *SCOPES, cutoff, midnight(cutoff), cutoff))
+                 supplement_tasks = cursor.fetchall()
+@@ -231,6 +236,7 @@ def summarize_round_coverage(membership, confirmed, ready):
+             stats["snapshots"] += row["round_snapshots"]
+     total = None
+-    if all(stats is not None for stats in platforms.values()):
+-        total = {key: sum(stats[key] for stats in platforms.values())
++    expected = [platforms[p] for p in PLATFORMS if confirmed[p] or not ready[p]]
++    if expected and all(stats is not None for stats in expected):
++        total = {key: sum(stats[key] for stats in expected)
+                  for key in ("stations", "stationsInScope", "outstanding", "snapshots")}
+     return {"platforms": platforms, "total": total}
+@@ -264,7 +270,11 @@ def summarize_supplement_tasks(rows, batches, ready):
+         owner = SCOPES.get(row["scope_key"])
+         target = SCOPES.get(row["target_scope_key"])
+-        if owner and target and target != owner and row["batch_id"] in batches[owner]:
++        if not owner or (row["batch_id"] not in batches[owner] and row.get('batch_status') != 'DRAINED'):
++            continue
++        if target == "AMAP" or (owner == "AMAP" and target == "BAIDU"):
++            # Old, already leased AMap → Baidu jobs remain separately attributable.
++            lane = "BAIDU" if target == "AMAP" else "AMAP"
+             for output, field in (("pending", "pending"), ("running", "running"), ("failedToday", "failed_today")):
+-                result[owner][output] += int(row[field] or 0)
++                result[lane][output] += int(row[field] or 0)
+     return result
+
+@@ -280,4 +290,10 @@ def summarize_ingestion(cutoff, membership, receipts, latest, has_supplements, *
+             members[platform].add(row["source_key"])
+     ready = {platform: len(batches[platform]) == 1 for platform in PLATFORMS}
++    # A unified batch has no separate AMap primary. An old, incomplete pair
++    # must still raise an availability warning instead of hiding lost stations.
++    unified = (ready['BAIDU'] and not batches['AMAP'] and
++               membership[0].get('station_count') == priority_station_scopes.fixed_count())
++    if unified:
++        ready['AMAP'] = True
+     overlap = set.intersection(*members.values())
+     confirmed = {platform: members[platform] - overlap if ready[platform] else set() for platform in PLATFORMS}
+@@ -292,4 +308,5 @@ def summarize_ingestion(cutoff, membership, receipts, latest, has_supplements, *
+     by_device = defaultdict(list)
+     supplement_rows = defaultdict(list)
++    fallback_rows, tencent_rows = [], []
+     for row in receipts:
+         stamp = row["received_at"]
+@@ -304,6 +321,9 @@ def summarize_ingestion(cutoff, membership, receipts, latest, has_supplements, *
+         # Do not label it as an unknown AMap/Baidu client or inflate their rates.
+         if (row.get("device_id") or "").startswith("tx-"):
++            tencent_rows.append(row)
+             continue
+         collector = SCOPES.get(row["collector_scope"])
++        if collector == 'AMAP' and row.get('supplement_batch') is not None:
++            fallback_rows.append(row)
+         collector_rows[collector].append(row)
+         by_device[row["device_id"] or ""].append((collector, row))
+@@ -390,4 +410,6 @@ def summarize_ingestion(cutoff, membership, receipts, latest, has_supplements, *
+         "cutoff": cutoff, "dayStart": today_start, "yesterdayStart": yesterday_start,
+         "batches": {p: sorted(batches[p]) for p in PLATFORMS},
++        "fixedDispatch": {"unified": unified, "tencentToday": today(tencent_rows),
++                          "fallbackToday": today(fallback_rows) if has_supplements else None},
+         "platforms": {p: section(platform_rows[p], len(confirmed[p])) if ready[p] else None for p in PLATFORMS},
+         "total": section(all_formal_rows, len(ownership)) if all_ready else None,
+diff --git a/collector_name_review.py b/collector_name_review.py
+index 4543a3c..c5fd3f0 100644
+--- a/collector_name_review.py
++++ b/collector_name_review.py
+@@ -6,5 +6,5 @@ import pymysql
+ import collector_map_names as maps
+ from collector_monitor import DAY_SECONDS, SCOPES, midnight, name_review_version
+-from priority_station_scopes import NAME_REVIEW_TABLE as TABLE
++from priority_station_scopes import NAME_REVIEW_TABLE as TABLE, fixed_count
+ from site_exploration_bridge import quote_identifier
+
+@@ -41,19 +41,21 @@ def eligible_list(cursor, table):
+     cutoff = int(cursor.fetchone()['cutoff'])
+     day = midnight(cutoff)
+-    cursor.execute("SELECT id,scope_key FROM station_monitor_batch WHERE status='ACTIVE' AND scope_key IN (%s,%s)", tuple(SCOPES))
++    cursor.execute("SELECT id,scope_key,station_count FROM station_monitor_batch WHERE status='ACTIVE' AND scope_key IN (%s,%s)", tuple(SCOPES))
+     batches = {platform: [] for platform in SCOPES.values()}
+-    for row in cursor.fetchall():
++    active = cursor.fetchall()
++    for row in active:
+         batches[SCOPES[row['scope_key']]].append(row['id'])
+-    if any(len(ids) != 1 for ids in batches.values()):
++    unified = len(active) == 1 and batches['BAIDU'] and active[0]['station_count'] == fixed_count()
++    if not unified and any(len(ids) != 1 for ids in batches.values()):
+         raise ReviewConflict('MONITOR_STATION_LIST_UNAVAILABLE')
+-    batch_ids = tuple(ids[0] for ids in batches.values())
++    batch_ids = tuple(row['id'] for row in active)
+     cursor.execute(f"""SELECT s.source_key,s.station_name,s.batch_id,b.scope_key
+         FROM station_monitor_batch_station s JOIN station_monitor_batch b ON b.id=s.batch_id
+-        WHERE s.batch_id IN (%s,%s) AND NOT EXISTS (
++        WHERE s.batch_id IN %s AND NOT EXISTS (
+            SELECT 1 FROM station_monitor_batch_station other
+-           WHERE other.batch_id IN (%s,%s) AND other.source_key=s.source_key AND other.batch_id<>s.batch_id
+-        ) AND NOT EXISTS (SELECT 1 FROM {table} h WHERE h.source_key=s.source_key
++           WHERE other.batch_id IN %s AND other.source_key=s.source_key AND other.batch_id<>s.batch_id
++        ) AND NOT EXISTS (SELECT 1 FROM {table} h WHERE h.source_key=s.source_key AND COALESCE(h.task_id,'') NOT LIKE 'HF-%%'
+                           AND h.received_at >= %s AND h.received_at <= %s)
+-        ORDER BY s.batch_id,s.sequence_no""", (*batch_ids, *batch_ids, day - 2 * DAY_SECONDS, cutoff))
++        ORDER BY s.batch_id,s.sequence_no""", (batch_ids, batch_ids, day - 2 * DAY_SECONDS, cutoff))
+     rows = [{'sourceKey': r['source_key'], 'name': r['station_name'] or '未登记站名', 'oldName': r['station_name'],
+              'platform': SCOPES[r['scope_key']], 'batchId': r['batch_id']} for r in cursor.fetchall()]
+@@ -102,5 +104,5 @@ def submit(connect, history_table, version, job, background, invalidate, *, allo
+ def still_missing(table):
+     # Use the database clock and Shanghai midnight again at write time, including the current second.
+-    return f"""NOT EXISTS (SELECT 1 FROM {table} h WHERE h.source_key=s.source_key
++    return f"""NOT EXISTS (SELECT 1 FROM {table} h WHERE h.source_key=s.source_key AND COALESCE(h.task_id,'') NOT LIKE 'HF-%%'
+         AND h.received_at BETWEEN UNIX_TIMESTAMP()-MOD(UNIX_TIMESTAMP()+28800,86400)-172800 AND UNIX_TIMESTAMP())"""
+
+@@ -176,5 +178,5 @@ def recovery_after_rename(cur, table, job, rows):
+     cur.execute(f"""SELECT i.source_key, MIN(h.received_at) AS recovered FROM {TABLE} i
+         JOIN {table} h ON h.source_key=i.source_key COLLATE utf8mb4_general_ci AND h.received_at>i.checked_at
+-            AND h.received_at<=UNIX_TIMESTAMP() WHERE {where} GROUP BY i.source_key""", args)
++            AND h.received_at<=UNIX_TIMESTAMP() AND COALESCE(h.task_id,'') NOT LIKE 'HF-%%' WHERE {where} GROUP BY i.source_key""", args)
+     recovered = {r['source_key']: int(r['recovered']) for r in cur.fetchall()}
+     last_claim = "GREATEST(COALESCE(TIMESTAMPDIFF(SECOND,'1970-01-01 00:00:00',t.started_at),0),COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(t.progress,'$._monitorClaimAt')) AS UNSIGNED),0))"
+diff --git a/cross_platform_monitor.py b/cross_platform_monitor.py
+index efda63d..b420f27 100644
+--- a/cross_platform_monitor.py
++++ b/cross_platform_monitor.py
+@@ -9,4 +9,5 @@ import json
+ import uuid
+ import nonformal_collection as nonformal
++import priority_station_scopes as formal
+ from datetime import datetime, timezone
+
+@@ -15,5 +16,5 @@ PREFIX = "XPL-"
+ SCOPES = {
+     "BAIDU_MIN240_499": "AMAP_MIN240_647",
+-    "AMAP_MIN240_647": "BAIDU_MIN240_499",
++    "AMAP_MIN240_647": "AMAP_MIN240_647",  # legacy primary drained by Baidu
+     nonformal.BAIDU_SCOPE: nonformal.AMAP_SCOPE,
+ }
+@@ -60,4 +61,5 @@ def metadata(row):
+         "targetScopeKey": row["target_scope_key"],
+         "reason": row["reason"],
++        **({"missing": int(row["reason"][-1])} if row["reason"] in ("TX_GAP_1", "TX_GAP_2", "TX_GAP_3") else {}),
+         "maxAttempts": 1,
+     }
+@@ -77,5 +79,5 @@ def get_row(cursor, task_id, lock=False, skip_locked=False):
+
+
+-def enqueue(cursor, origin, reason, now):
++def enqueue(cursor, origin, reason, now, *, after_tencent=False):
+     """Use the caller's transaction so terminal handling and enqueue are atomic."""
+     if origin.get("_supplement"):
+@@ -83,5 +85,9 @@ def enqueue(cursor, origin, reason, now):
+     cursor.execute("SELECT scope_key,status FROM station_monitor_batch WHERE id=%s", (origin["batch_id"],))
+     batch = cursor.fetchone()
+-    target = SCOPES.get(batch.get("scope_key")) if batch and batch.get("status") == "ACTIVE" else None
++    if not batch or batch["status"] not in ("ACTIVE", "DRAINED"):
++        return None
++    if batch["scope_key"] in formal.EXPECTED_SCOPES and not after_tencent:
++        return None  # Tencent's committed-snapshot scanner owns the second stage.
++    target = SCOPES.get(batch["scope_key"])
+     if not target:
+         return None
+@@ -95,4 +101,10 @@ def enqueue(cursor, origin, reason, now):
+          reason, stamp, stamp, stamp),
+     )
++    if after_tencent:
++        # Reuse a never-leased handoff parked by scan() during rollout.
++        cursor.execute(f"""UPDATE {TABLE} SET target_scope_key=%s,reason=%s,status=0,
++                         available_at=%s,updated_at=%s,finished_at=0 WHERE origin_task_id=%s
++                         AND reason='MOVED_TO_TENCENT' AND attempt=0""",
++                       (target, reason, stamp, stamp, origin["local_task_id"]))
+     return task_id
+
+@@ -139,5 +151,6 @@ def claim(cursor, device, scope_key, now, token):
+         "JOIN station_monitor_round r ON r.id=s.origin_round_id AND r.batch_id=b.id "
+         "WHERE s.target_scope_key=%s AND s.status=0 AND s.attempt=0 AND s.available_at<=%s "
+-        "AND b.status='ACTIVE' AND r.round_no<=b.current_round "
++        "AND b.status IN ('ACTIVE','DRAINED') AND r.round_no<=b.current_round "
++        "AND (b.scope_key NOT IN ('BAIDU_MIN240_499','AMAP_MIN240_647') OR s.reason IN ('TX_GAP_1','TX_GAP_2','TX_GAP_3')) "
+         "AND r.status IN ('RUNNING','COMPLETED') ORDER BY s.available_at,s.id LIMIT 20",
+         (scope_key, stamp),
+diff --git a/high_frequency.py b/high_frequency.py
+index 8f858e8..c009d94 100644
+--- a/high_frequency.py
++++ b/high_frequency.py
+@@ -24,10 +24,26 @@ from tencent_recovery import TARIFF, PILES, BOTH
+ PLATFORMS = ('BAIDU', 'TENCENT', 'AMAP')
+ MODES = {f'MONITOR_{p}_HIGH_FREQUENCY': p for p in ('BAIDU', 'AMAP')}
+-INTERVAL, LEASE, HARD_LIMIT, OFFLINE = 1800, 300, 900, 180
++INTERVAL, LEASE, HARD_LIMIT, OFFLINE = 600, 300, 900, 180
++
++
++def _schedule(state):
++    # Recompute the old 30-minute deadline on upgrade and when an operator
++    # changes the cadence. Never open a round from a monitor read or write.
++    state.setdefault('intervalSeconds', INTERVAL)
++    if state.get('finishedAt') and not state.get('stopped'):
++        state['nextAt'] = max(state['finishedAt'], state['startedAt'] + state['intervalSeconds'])
++    return state
++
++
++def set_interval(conn, minutes):
++    with _change(conn) as state:
++        state['intervalSeconds'] = minutes * 60
++        _schedule(state)
++        return dict(intervalSeconds=state['intervalSeconds'], nextAt=state.get('nextAt'))
+
+
+ def _read(conn):
+     row = conn.execute('SELECT hf_state FROM collector_runtime WHERE id=1').fetchone()
+-    return json.loads(row[0]) if row else {'number': 0, 'seen': {}, 'jobs': {}}
++    return _schedule(json.loads(row[0]) if row else {'number': 0, 'seen': {}, 'jobs': {}})
+
+
+@@ -66,5 +82,6 @@ def _open(state, roster, now):
+ def _finish(state, now):
+     if state['jobs'] and not state.get('finishedAt') and not any(j['stage'] for j in state['jobs'].values()):
+-        state.update(finishedAt=now, nextAt=max(now, state['startedAt'] + INTERVAL))
++        state['finishedAt'] = now
++        _schedule(state)
+
+
+@@ -368,5 +385,5 @@ def view(conn, now):
+     pending = conn.execute('SELECT COUNT(*) FROM collector_hf_outbox').fetchone()[0]
+     return dict(history.snapshot(state), nextAt=state.get('nextAt'), history=state.get('history', []),
+-                pendingWrites=pending, intervalSeconds=INTERVAL,
++                pendingWrites=pending, intervalSeconds=state['intervalSeconds'],
+                 tencentWorker=_tx_view(state, now),
+                 online={p: now - state['seen'].get(p, 0) < OFFLINE for p in PLATFORMS})
+diff --git a/monitor_scheduler.py b/monitor_scheduler.py
+index beb5ccf..8d1e4a1 100644
+--- a/monitor_scheduler.py
++++ b/monitor_scheduler.py
+@@ -601,9 +601,10 @@ def close_active_batches(db_config):
+ def create_batch(db_config, size=DEFAULT_BATCH_SIZE, target_rounds=DEFAULT_TARGET_ROUNDS,
+                  interval_minutes=DEFAULT_INTERVAL_MINUTES, city="", collection_mode="DETAIL",
+-                 reuse_batch_ids=None, all_stations=None, scope_key=""):
+-    init_tables(db_config)
++                 reuse_batch_ids=None, all_stations=None, scope_key="", *, batch_transaction=None):
++    if batch_transaction is None:
++        init_tables(db_config)
+     now = _now()
+     code = "MON-" + datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S") + "-" + secrets.token_hex(3)
+-    conn = _conn(db_config)
++    conn = batch_transaction or _conn(db_config)
+     try:
+         if all_stations is None:
+@@ -669,5 +670,52 @@ def create_batch(db_config, size=DEFAULT_BATCH_SIZE, target_rounds=DEFAULT_TARGE
+         raise
+     finally:
+-        conn.close()
++        if batch_transaction is None:
++            conn.close()
++
++
++def _drain_formal_batches(conn):
++    """Called under the Baidu creation lock. Keep old IDs, counters and leases intact.
++
++    Both legacy partitions are now read exclusively by Baidu. Never start a
++    second legacy round. Archive together, leaving their late recovery jobs
++    addressable, before creating the single 1218-member batch.
++    """
++    with conn.cursor() as cursor:
++        cursor.execute("""SELECT id,scope_key,current_round,station_count FROM station_monitor_batch
++                        WHERE status='ACTIVE' AND scope_key IN (%s,%s) ORDER BY id FOR UPDATE""",
++                       (priority_station_scopes.BAIDU, priority_station_scopes.AMAP))
++        rows = cursor.fetchall()
++        if not rows:
++            return None
++        if len(rows) == 1 and rows[0]['scope_key'] == priority_station_scopes.BAIDU and (
++                rows[0]['station_count'] == priority_station_scopes.fixed_count()):
++            return rows[0]['id']
++        if len({r['scope_key'] for r in rows}) != len(rows):
++            raise RuntimeError('AMBIGUOUS_FORMAL_BATCHES')
++        # A delayed retry must not block ready work in the other partition.
++        now = _now()
++        waiting = None
++        for row in rows:
++            if not row['current_round']:
++                return row['id']
++            cursor.execute("""SELECT status,available_at FROM station_monitor_task
++                WHERE batch_id=%s AND round_no=%s AND status IN ('PENDING','LEASED','RUNNING')
++                ORDER BY (status='PENDING' AND available_at<=%s) DESC LIMIT 1""",
++                (row['id'], row['current_round'], now))
++            active = cursor.fetchone()
++            if active:
++                if active['status'] == 'PENDING' and _as_utc(active['available_at']) <= _as_utc(now):
++                    return row['id']
++                waiting = row['id']
++        if waiting:
++            return waiting
++        for row in rows:
++            cursor.execute("""UPDATE station_monitor_round SET status='COMPLETED',finished_at=%s,updated_at=%s
++                            WHERE batch_id=%s AND round_no=%s AND status='RUNNING'""",
++                           (now, now, row['id'], row['current_round']))
++            cursor.execute("UPDATE station_monitor_batch SET status='DRAINED',finished_at=%s,updated_at=%s WHERE id=%s",
++                           (now, now, row['id']))
++        # create_batch commits these changes together with the new roster.
++        return None
+
+
+@@ -687,7 +735,10 @@ def _ensure_active_batch(db_config, scope_key=""):
+                 if previous:
+                     return int(previous["id"])
+-        batch_id = _active_batch_id(db_config, scope_key)
++        batch_id = (_drain_formal_batches(lock_conn) if scope_key == priority_station_scopes.BAIDU
++                    else _active_batch_id(db_config, scope_key))
+         if batch_id:
+             return batch_id
++        if scope_key == priority_station_scopes.BAIDU:
++            return create_batch(db_config, scope_key=scope_key, batch_transaction=lock_conn)
+         return create_batch(db_config, scope_key=scope_key)
+     finally:
+@@ -781,4 +832,9 @@ def _start_next_round(db_config, batch_id):
+                         (now, now, current_round_row["id"]),
+                     )
++                if batch.get("scope_key") in priority_station_scopes.EXPECTED_SCOPES and (
++                        batch["scope_key"] == priority_station_scopes.AMAP or
++                        batch.get("station_count") != priority_station_scopes.fixed_count()):
++                    conn.commit()
++                    return None  # The next Baidu claim retires both legacy partitions together.
+                 if current_round and current_round_row and current_round_row.get("started_at"):
+                     interval = batch.get("target_interval_minutes")
+@@ -854,4 +910,6 @@ def _claim_primary_task(cursor, device, batch_id, round_no, now):
+     # started_at stays the first claim. Preserve the actual retry lease separately for monitor diagnostics.
+     progress_value = _json_object(row.get("progress"))
++    if row.get("scope_key") == priority_station_scopes.AMAP:
++        progress_value["_fixedExecutor"] = "BAIDU"  # legacy partition, not an AMap receipt
+     progress_value["_monitorClaimAt"] = supplements.unix_time(now)
+     if row.get("attempt"):
+@@ -868,22 +926,4 @@ def _claim_primary_task(cursor, device, batch_id, round_no, now):
+
+
+-def _lock_dispatch_order(cursor, scope_key, now):
+-    # The no-op upsert takes an exclusive row lock, including on first use.
+-    # Keeping this lock through the lease commit shares one turn across workers
+-    # and phones. INSERT IGNORE could deadlock on duplicate-key lock upgrades.
+-    cursor.execute(
+-        "INSERT INTO station_monitor_dispatch_turn (scope_key,next_kind,updated_at) "
+-        "VALUES (%s,'PRIMARY',%s) ON DUPLICATE KEY UPDATE next_kind=next_kind",
+-        (scope_key, now),
+-    )
+-    cursor.execute(
+-        "SELECT next_kind FROM station_monitor_dispatch_turn WHERE scope_key=%s FOR UPDATE",
+-        (scope_key,),
+-    )
+-    if cursor.fetchone()["next_kind"] == "SUPPLEMENT":
+-        return ("SUPPLEMENT", "PRIMARY")
+-    return ("PRIMARY", "SUPPLEMENT")
+-
+-
+ def claim(db_config, device, scope_key=""):
+     init_tables(db_config)
+@@ -891,5 +931,5 @@ def claim(db_config, device, scope_key=""):
+     if scope_key in (nonformal.BAIDU_SCOPE, nonformal.AMAP_SCOPE) and not nonformal.capable(device):
+         return None, "NONFORMAL_APP_UPDATE_REQUIRED"
+-    if scope_key == nonformal.AMAP_SCOPE:
++    if scope_key in (nonformal.AMAP_SCOPE, priority_station_scopes.AMAP):
+         conn = _conn(db_config)
+         try:
+@@ -904,22 +944,10 @@ def claim(db_config, device, scope_key=""):
+         if row:
+             return task_payload(row), "CROSS_PLATFORM_CLAIMED"
++        if scope_key == priority_station_scopes.AMAP:
++            return None, "AMAP_WAITING_FOR_TENCENT"
+         status = nonformal_status(db_config)
+         if status and status["status"] == "COMPLETED":
+             return None, "NONFORMAL_COMPLETED"
+         return None, "NONFORMAL_WAITING_FOR_BAIDU"
+-    alternating = scope_key == "AMAP_MIN240_647"
+-    if scope_key in supplements.SCOPES and not alternating:
+-        conn = _conn(db_config)
+-        try:
+-            with conn.cursor() as cursor:
+-                extra = supplements.claim(cursor, device, scope_key, _now(), secrets.token_urlsafe(24))
+-            conn.commit()
+-            if extra:
+-                return task_payload(extra), "CROSS_PLATFORM_CLAIMED"
+-        except Exception:
+-            conn.rollback()
+-            raise
+-        finally:
+-            conn.close()
+     try:
+         batch_id = _ensure_active_batch(db_config, scope_key)
+@@ -927,12 +955,9 @@ def claim(db_config, device, scope_key=""):
+         if str(error) != "NO_ELIGIBLE_MONITOR_STATIONS":
+             raise
+-        if not alternating:
+-            return None, "ALL_BATCHES_COMPLETED"
+-        batch_id = None
++        return None, "ALL_BATCHES_COMPLETED"
+     for _ in range(4):
+-        # Advance main rounds before taking the dispatch lock; rollover has its
+-        # own batch transaction. Incoming supplements remain usable on their own.
++        # Rollover serializes on the batch, not on the mobile connection.
+         round_no = _start_next_round(db_config, batch_id) if batch_id is not None else None
+-        if round_no is None and not alternating:
++        if round_no is None:
+             return None, "NONFORMAL_BAIDU_COMPLETED" if scope_key == nonformal.BAIDU_SCOPE else "QUEUE_EMPTY"
+         now = _now()
+@@ -941,22 +966,8 @@ def claim(db_config, device, scope_key=""):
+             conn.begin()
+             with conn.cursor() as cursor:
+-                order = _lock_dispatch_order(cursor, scope_key, now) if alternating else ("PRIMARY",)
+-                for kind in order:
+-                    if kind == "SUPPLEMENT":
+-                        row = supplements.claim(cursor, device, scope_key, now, secrets.token_urlsafe(24))
+-                        reason = "CROSS_PLATFORM_CLAIMED"
+-                    else:
+-                        row = _claim_primary_task(cursor, device, batch_id, round_no, now) if round_no is not None else None
+-                        reason = "MONITOR_CLAIMED"
+-                    if row is not None:
+-                        if alternating:
+-                            # Flip only after a real lease, and in the same
+-                            # transaction. An empty/delayed lane never idles a phone.
+-                            cursor.execute(
+-                                "UPDATE station_monitor_dispatch_turn SET next_kind=%s,updated_at=%s WHERE scope_key=%s",
+-                                ("SUPPLEMENT" if kind == "PRIMARY" else "PRIMARY", now, scope_key),
+-                            )
+-                        conn.commit()
+-                        return task_payload(row), reason
++                row = _claim_primary_task(cursor, device, batch_id, round_no, now)
++                if row is not None:
++                    conn.commit()
++                    return task_payload(row), "MONITOR_CLAIMED"
+                 if round_no is not None:
+                     cursor.execute(
+@@ -1216,4 +1227,12 @@ def _has_valid_task_result(cursor, row):
+                        "WHERE task_id=%s AND source_key=%s", (row["local_task_id"], row["source_key"]))
+         return any(nonformal.valid_snapshot(snapshot) for snapshot in cursor.fetchall())
++    if row.get("_supplement") and (gap := supplements.metadata(row).get("missing")):
++        # Only the fields still missing after Tencent matter for this attempt.
++        import tencent_recovery as tx
++        cursor.execute(f"SELECT {tx.FIELDS} FROM site_exploration_charging_station_dynamic_history h "
++                       "WHERE h.task_id=%s AND h.source_key=%s", (row["local_task_id"], row["source_key"]))
++        for snapshot in cursor.fetchall():
++            gap &= ~tx.observed(snapshot)
++        return not gap
+     cursor.execute(
+         "SELECT current_price,pile_total,pile_idle,pile_busy,pile_unknown,price_json "
+@@ -1238,7 +1257,6 @@ def _has_valid_task_result(cursor, row):
+         if row.get("_supplement"):
+             return row.get("target_scope_key") == "AMAP_MIN240_647"
+-        cursor.execute("SELECT scope_key FROM station_monitor_batch WHERE id=%s", (row["batch_id"],))
+-        batch = cursor.fetchone()
+-        return bool(batch and batch.get("scope_key") == "AMAP_MIN240_647")
++        # A former AMap list is no longer evidence of an AMap attempt.
++        return False
+     return False
+
+@@ -1340,12 +1358,11 @@ def complete(db_config, task_id, device_id, lease_token, result_summary):
+             valid = _has_valid_task_result(cursor, row) if supported else None
+             can_retry = int(row.get("attempt") or 0) < int(row.get("max_attempts") or MAX_ATTEMPTS)
+-            # Baidu's incomplete uploads go straight to the existing one-shot
+-            # Amap supplement. NO_MATCH and reported execution errors retain
+-            # their retry, as do all Amap and legacy task policies.
++            # Both former lists are claimed by Baidu. Let Tencent inspect the
++            # committed snapshots; retain search/execution retries.
+             skip_incomplete_retry = False
+             if can_retry and supported and not valid and skip_reason != "NO_MATCH":
+                 cursor.execute("SELECT scope_key FROM station_monitor_batch WHERE id=%s", (row["batch_id"],))
+                 batch = cursor.fetchone()
+-                skip_incomplete_retry = bool(batch and batch.get("scope_key") == "BAIDU_MIN240_499")
++                skip_incomplete_retry = bool(batch and batch.get("scope_key") in priority_station_scopes.EXPECTED_SCOPES)
+             legacy_retry = not supported and skip_reason == "NO_MATCH" and not _json_object(row.get("progress")).get("_noMatchRetryScheduled") and _has_historical_data(db_config, row.get("source_key"))
+             if can_retry and ((supported and not valid and not skip_incomplete_retry) or legacy_retry):
+diff --git a/priority_station_scopes.py b/priority_station_scopes.py
+index 381ab5d..87459c3 100644
+--- a/priority_station_scopes.py
++++ b/priority_station_scopes.py
+@@ -10,4 +10,7 @@ SCOPE_MODES = {
+     "MONITOR_AMAP_MIN240_647": "AMAP_MIN240_647",
+ }
++BAIDU = "BAIDU_MIN240_499"
++AMAP = "AMAP_MIN240_647"
++# These keys identify the signed-off source lists, not two independent dispatch queues.
+ EXPECTED_SCOPES = {
+     "BAIDU_MIN240_499": ("BAIDU", "DETAIL", 1080),
+@@ -20,5 +23,5 @@ def load_scopes():
+     path = Path(__file__).resolve().parent / "config" / "priority_station_scopes.json"
+     scopes = json.loads(path.read_text(encoding="utf-8"))["scopes"]
+-    all_pois = set()
++    all_pois, all_keys = set(), set()
+     for key, (collector, mode, count) in EXPECTED_SCOPES.items():
+         scope = scopes[key]
+@@ -29,13 +32,19 @@ def load_scopes():
+                 or scope["count"] != count or len(stations) != count
+                 or len(pois) != count or len(keys) != count
+-                or "" in pois or "" in keys or all_pois.intersection(pois)
++                or "" in pois or "" in keys or all_pois.intersection(pois) or all_keys.intersection(keys)
+                 or any(not station["station_name"].strip() for station in stations)):
+             raise RuntimeError(f"INVALID_PRIORITY_STATION_SCOPE: {key}")
+         all_pois.update(pois)
++        all_keys.update(keys)
+     return scopes
+
+
++def fixed_count():
++    return sum(scope["count"] for scope in load_scopes().values())
++
++
+ def scope_counts():
+-    return {key: scope["count"] for key, scope in load_scopes().items()}
++    # Older AMap clients require a nonzero *eligible* pool before polling.
++    return {BAIDU: fixed_count(), AMAP: fixed_count()}
+
+
+@@ -54,5 +63,7 @@ def _verified_names(cursor, platform):
+ def candidate_rows(conn, scope_key):
+     scope = load_scopes()[scope_key]
+-    stations = scope["stations"]
++    if scope_key != BAIDU:
++        raise ValueError("AMAP_FALLBACK_ONLY")
++    stations = scope["stations"] + load_scopes()[AMAP]["stations"]
+     keys = [station["source_key"] for station in stations]
+     with conn.cursor() as cursor:
+@@ -65,5 +76,5 @@ def candidate_rows(conn, scope_key):
+         rows = {row["source_key"]: row for row in cursor.fetchall()}
+         verified_names = _verified_names(cursor, scope["collector"])
+-    if len(rows) != scope["count"]:
++    if len(rows) != fixed_count():
+         raise RuntimeError(f"PRIORITY_STATION_RESULTS_MISSING: {scope_key}")
+     candidates = []
+diff --git a/site_exploration_bridge.py b/site_exploration_bridge.py
+index 7d8eb08..0dd30a4 100644
+--- a/site_exploration_bridge.py
++++ b/site_exploration_bridge.py
+@@ -879,4 +879,19 @@ class SiteExplorationBridge:
+         matched_name = str(payload.get("stationName") or requested_name)
+         formal_key = task.get("_formal_source_key") if isinstance(task, dict) else None
++        gap = (task.get("cross_platform") or {}).get("missing") if formal_key else None
++        if gap:
++            # The server-side lease, not the client, decides which groups are
++            # still missing. Do not overwrite or re-count Baidu/Tencent data.
++            payload = dict(payload)
++            if not gap & 1:
++                for field in ("currentPrice", "fastPrices", "slowPrices", "priceTrendTitle", "uniformPriceConfirmed",
++                              "priceScheduleMode", "priceSchedulePlatform", "priceScheduleCapturedAt"):
++                    payload.pop(field, None)
++            if not gap & 2:
++                for prefix in ("fast", "super", "slow"):
++                    for suffix in ("Available", "Total", "Power"):
++                        payload.pop(prefix + suffix, None)
++                for field in ("chargingPiles", "chargingPileTotal", "chargingPileCount", "pileStatusSource"):
++                    payload.pop(field, None)
+         source_key = recovery_key or formal_key or station_source_key(source_station_id, matched_name or requested_name)
+         if recovery_key:
+@@ -915,5 +930,5 @@ class SiteExplorationBridge:
+             )
+             origin = (task.get("cross_platform") or {}).get("originTaskId", task["id"]) if formal_key else None
+-            dynamic_only = bool(recovery_key) or str(task["id"]).startswith("HF-")
++            dynamic_only = bool(recovery_key or gap) or str(task["id"]).startswith("HF-")
+             merged_payload = self._merge_latest_result_payload(
+                 conn, source_key, payload, recovery=dynamic_only, formal_origin=origin,
+diff --git a/tencent_recovery.py b/tencent_recovery.py
+index d2f8399..09913ed 100644
+--- a/tencent_recovery.py
++++ b/tencent_recovery.py
+@@ -111,6 +111,8 @@ def scan(bridge, now):
+             return  # connection close releases the session lock after commit
+         expire(cur, now)
++        cross.expire(cur, now)
+         cur.execute("""SELECT id,current_round,scope_key,status FROM station_monitor_batch
+-                    WHERE scope_key IN (%s,%s) AND (status='ACTIVE' OR id IN
++                    WHERE scope_key IN (%s,%s) AND (status='ACTIVE' OR (status='DRAINED' AND id NOT IN
++                    (SELECT batch_id FROM station_monitor_tencent_cursor)) OR id IN
+                     (SELECT batch_id FROM station_monitor_tencent_cursor WHERE closed=0))""", tuple(SCOPES))
+         for batch in cur.fetchall():
+@@ -130,6 +132,11 @@ def scan(bridge, now):
+                 start = min(cur.fetchone()['oldest'] or current, current)
+                 first, opened = current, now
++            # Pre-upgrade, unclaimed AMap/Baidu handoffs cannot jump the new
++            # queue. Keep their IDs for reuse if Tencent still leaves a gap.
++            cur.execute("""UPDATE station_monitor_supplement_task SET status=4,reason='MOVED_TO_TENCENT',
++                        finished_at=%s,updated_at=%s WHERE origin_batch_id=%s AND status=0 AND attempt=0
++                        AND reason NOT IN ('TX_GAP_1','TX_GAP_2','TX_GAP_3')""", (now, now, batch_id))
+             cur.execute(f"""SELECT t.id,t.round_no,t.local_task_id,t.source_key,t.status,t.result_summary,t.last_error,
+-                    x.local_task_id AS cross_id,x.status AS cross_status,x.result_summary AS cross_summary,
++                    IF(x.reason='MOVED_TO_TENCENT',NULL,x.local_task_id) AS cross_id,x.status AS cross_status,x.result_summary AS cross_summary,
+                     x.last_error AS cross_error
+                 FROM station_monitor_round r JOIN station_monitor_task t ON t.round_id=r.id AND t.batch_id=r.batch_id
+@@ -144,6 +151,5 @@ def scan(bridge, now):
+             deferred = None
+             for task in cur.fetchall():
+-                # _finish_primary and enqueue are one transaction. Do not treat
+-                # an unfinished cross-end attempt as an empty observation.
++                # A pre-upgrade handoff may still be leased. Wait for its receipt.
+                 if task['cross_id'] and task['cross_status'] not in (cross.COMPLETED, cross.FAILED):
+                     deferred = min(deferred or current, task['round_no'])
+@@ -180,5 +186,5 @@ def scan(bridge, now):
+                 cur.execute(f"""INSERT INTO {TABLE}(origin_id,source_key,platform,reason,missing,remaining,created_at,updated_at)
+                             VALUES(%s,%s,%s,%s,%s,%s,%s,%s)""",
+-                            (task['id'], task['source_key'], SCOPES[batch['scope_key']], why, missing, missing, now, now))
++                            (task['id'], task['source_key'], 'BAIDU', why, missing, missing, now, now))
+             cur.execute("""INSERT INTO station_monitor_tencent_cursor(batch_id,round_no,first_round,opened_at,scanned_at,closed)
+                         VALUES(%s,%s,%s,%s,%s,%s)
+@@ -230,8 +236,8 @@ def refresh_gap(cur, bridge, row, now):
+         LEFT JOIN station_monitor_supplement_task x ON x.origin_task_id=t.local_task_id
+         WHERE t.source_key=%s AND b.scope_key IN (%s,%s) AND
+-        (t.id>=%s OR (b.scope_key<>%s AND b.status='ACTIVE' AND t.round_no=b.current_round
++        (t.id>=%s OR (b.id<>%s AND b.status='ACTIVE' AND t.round_no=b.current_round
+                       AND COALESCE(t.finished_at,t.created_at)>=%s))""",
+         (row['source_key'], *SCOPES, row['origin_id'],
+-         next(scope for scope, platform in SCOPES.items() if platform == row['platform']), task['created_at']))
++         task['batch_id'], task['created_at']))
+     ids = {task['local_task_id']}
+     for pair in cur.fetchall():
+@@ -400,4 +406,6 @@ def action(bridge, req, op, now):
+                     expires_at=0,updated_at=%s WHERE origin_id=%s""",
+                     (status, filled, remaining, req.outcome, req.matchedName, now, req.taskId))
++        if remaining:
++            cross.enqueue(cur, task, f'TX_GAP_{remaining}', now, after_tencent=True)
+         return {'status': status, 'filled': filled, 'remaining': remaining}
+
+@@ -425,5 +433,6 @@ def report(bridge, now, status='', page=1):
+                 q.platform,q.status,q.reason,q.missing,q.remaining,q.filled,q.device_id AS device,
+                 q.matched_name AS matchedName,q.outcome,q.updated_at AS updatedAt,
+-                x.target_scope_key AS crossScope,x.status AS crossStatus
++                IF(x.reason='MOVED_TO_TENCENT',NULL,x.target_scope_key) AS crossScope,x.status AS crossStatus,
++                x.reason IN ('TX_GAP_1','TX_GAP_2','TX_GAP_3') AS afterTencent
+                 FROM {TABLE} q JOIN station_monitor_task t ON t.id=q.origin_id
+                 LEFT JOIN station_monitor_supplement_task x ON x.origin_task_id=t.local_task_id WHERE {scope}

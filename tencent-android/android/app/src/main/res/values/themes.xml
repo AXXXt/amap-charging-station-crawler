@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.EvCollector" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/console_accent</item>
+        <item name="colorOnPrimary">@color/console_on_accent</item>
+        <item name="colorSurface">@color/console_paper</item>
+        <item name="colorOnSurface">@color/console_ink</item>
+        <item name="colorOnSurfaceVariant">@color/console_muted</item>
+        <item name="android:windowBackground">@color/console_ground</item>
+        <item name="android:fontFamily">sans</item>
+    </style>
+</resources>

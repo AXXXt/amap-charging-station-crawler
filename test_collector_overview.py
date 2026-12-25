@@ -118,6 +118,21 @@ class OverviewAggregationTests(unittest.TestCase):
         self.assertEqual({"pending": 0, "running": 1, "failedToday": 4}, stats["supplementTasks"]["AMAP"])
         self.assertIsNone(monitor.summarize_ingestion(CUTOFF, members(), [], [], False)["supplementTasks"])
 
+    def test_unified_primary_and_drained_fallback_counts_are_separate(self):
+        roster = [dict(row, station_count=2) for row in members() if row['scope_key'] == BAIDU]
+        received = [dict(receipt('B1', CUTOFF-3, None, None), device_id='tx-123'), receipt('B1', CUTOFF-2)]
+        backlog = [dict(batch_id=7, scope_key=AMAP, target_scope_key=AMAP, batch_status='DRAINED',
+                        pending=2, running=0, failed_today=1)]
+        with patch.object(monitor.priority_station_scopes, 'fixed_count', return_value=2):
+            stats = monitor.summarize_ingestion(CUTOFF, roster, received, received, True, supplement_tasks=backlog)
+        self.assertTrue(stats['fixedDispatch']['unified'])
+        self.assertEqual(1, stats['fixedDispatch']['tencentToday']['stations'])
+        self.assertEqual(1, stats['fixedDispatch']['fallbackToday']['stations'])
+        self.assertEqual(1, stats['total']['today']['stations'])
+        self.assertEqual(2, stats['roundCoverage']['total']['stationsInScope'])
+        self.assertEqual(2, stats['supplementTasks']['BAIDU']['pending'])
+        self.assertNotIn('tx-123', stats['devices'])
+
     def test_read_only_queries_include_names_rounds_and_all_round_supplement_backlog(self):
         connection = MagicMock()
         cursor = connection.cursor.return_value.__enter__.return_value

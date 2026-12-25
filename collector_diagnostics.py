@@ -116,8 +116,9 @@ def read_tasks(cur, scopes, cutoff, day_start, has_cross):
             FROM station_monitor_supplement_task s JOIN station_monitor_batch b ON b.id=s.origin_batch_id
             JOIN station_monitor_round r ON r.id=s.origin_round_id AND r.batch_id=b.id
             JOIN station_monitor_task t ON t.local_task_id=s.origin_task_id AND t.round_id=r.id AND t.batch_id=b.id
-            WHERE b.status='ACTIVE' AND b.scope_key IN (%s,%s) AND s.target_scope_key IN (%s,%s)
-              AND s.target_scope_key<>b.scope_key AND r.round_no<=b.current_round
+            WHERE b.status IN ('ACTIVE','DRAINED') AND b.scope_key IN (%s,%s) AND s.target_scope_key IN (%s,%s)
+              AND s.reason<>'MOVED_TO_TENCENT'
+              AND (s.target_scope_key<>b.scope_key OR s.reason IN ('TX_GAP_1','TX_GAP_2','TX_GAP_3')) AND r.round_no<=b.current_round
               AND (s.status IN (0,1,2) OR s.finished_at>=%s)""", (*scopes, *scopes, since))
         for row in cur.fetchall():
             row['status'] = ('PENDING', 'LEASED', 'RUNNING', 'COMPLETED', 'FAILED')[row['cross_status']]
@@ -125,7 +126,8 @@ def read_tasks(cur, scopes, cutoff, day_start, has_cross):
     for row in rows:
         row['progress'] = obj(row['progress'])
         row['owner'] = scopes[row['scope_key']]
-        row['executor'] = scopes[row.get('target_scope_key') or row['scope_key']]
+        row['executor'] = (scopes[row['target_scope_key']] if row.get('target_scope_key')
+                           else row['progress'].get('_fixedExecutor', row['owner']))
     return rows
 
 
